@@ -1,0 +1,219 @@
+// Downloads: GeoTIFF (EPSG:3857, tiled, overviews), PNG + world file, KMZ ground overlay,
+// elevation model (UTM GeoTIFF), map tiles (ZIP), camera positions (CSV), quality report (HTML).
+import { writeTiff, deflateFloatTile } from './tiff.js';
+import { writeZip } from './zip.js';
+import { pxToMerc, pxToLonLat, MERC_MAX, worldPx, LocalFrame, toUTM, fromUTM, utmZone, utmEpsg, convexHull, pointInPolygonXY } from './geo.js';
+import { heightFn } from './surface.js';
+import { enabledImages, timeOrder } from './dataset.js';
+import { yprFromRotation } from './camera.js';
+import { decodeTile } from './tiles.js';
+
+export const WKT_3857 = 'PROJCS["WGS 84 / Pseudo-Mercator",GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],PROJECTION["Mercator_1SP"],PARAMETER["central_meridian",0],PARAMETER["scale_factor",1],PARAMETER["false_easting",0],PARAMETER["false_northing",0],UNIT["metre",1],AXIS["Easting",EAST],AXIS["Northing",NORTH],EXTENSION["PROJ4","+proj=merc +a=6378137 +b=6378137 +lat_ts=0 +lon_0=0 +x_0=0 +y_0=0 +k=1 +units=m +nadgrids=@null +wktext +no_defs"]]';
+
+export function download(blob, name) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = name;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+}
+
+const baseName = (project) => {
+  const d = project.ds?.images?.[0]?.meta?.time;
+  const date = d ? new Date(d).toISOString().slice(0, 10) : 'map';
+  return `orthomap_${date}`;
+};
+
+/** Tiled GeoTIFF straight from the map tiles: level 0 = render zoom, overviews from lower zooms. */
+export async function exportGeoTIFF(project, onProgress = () => {}) {
+  const { z } = project.map;
+  const [bx0, by0, bx1, by1] = project.map.bounds;
+  // overview count: until the image is ≤ 512 px; origin aligned so every level maps to whole tiles
+  let levels = 0;
+  while (levels < z - project.map.minZ && Math.max(bx1 - bx0 + 1, by1 - by0 + 1) * 256 / 2 ** (levels + 1) >= 256) levels++;
+  const A = 2 ** levels;
+  const tx0 = Math.floor(bx0 / A) * A, ty0 = Math.floor(by0 / A) * A;
+  const nx = Math.ceil((bx1 + 1 - tx0) / A) * A, ny = Math.ceil((by1 + 1 - ty0) / A) * A;
+  const empty = await (await import('./tiff.js')).deflateTile(new Uint8ClampedArray(256 * 256 * 4), 256, 256, 4);
+  const out = [];
+  let total = 0, done = 0;
+  for (let l = 0; l <= levels; l++) total += (nx >> l) * (ny >> l);
+  for (let l = 0; l <= levels; l++) {
+    const zl = z - l, ax = tx0 >> l, ay = ty0 >> l, cx = nx >> l, cy = ny >> l;
+    const jobs = [];
+    for (let j = 0; j < cy; j++) for (let i = 0; i < cx; i++) {
+      const blob = project.store.get(zl, ax + i, ay + j);
+      jobs.push(blob ? project.pool.run('tiffTile', { blob }).then((r) => { onProgress(++done / total); return r; }) : (onProgress(++done / total), null));
+    }
+    out.push({ width: cx * 256, height: cy * 256, tiles: await Promise.all(jobs) });
+  }
+  const [mx, my] = pxToMerc(tx0 * 256, ty0 * 256, z);
+  const blob = writeTiff({
+    width: nx * 256, height: ny * 256, tile: 256, samples: 4, bits: 8, photometric: 2, extraSamples: [2], predictor: 2,
+    levels: out, emptyTile: empty, geo: { epsg: 3857, x0: mx, y0: my, res: (2 * MERC_MAX) / worldPx(z) }, software: 'OrthoMapper',
+  });
+  download(blob, `${baseName(project)}_3857.tif`);
+  return blob.size;
+}
+
+/** Compose the map at the largest zoom that fits `maxPx` on each side. Returns { canvas, z, px0, py0 }. */
+async function compose(project, maxPx, maxMP = 160) {
+  const [bx0, by0, bx1, by1] = project.map.bounds;
+  let z = project.map.z, s = 1;
+  while (z > project.map.minZ && ((bx1 - bx0 + 1) * 256 / s > maxPx || (by1 - by0 + 1) * 256 / s > maxPx || ((bx1 - bx0 + 1) * (by1 - by0 + 1) * 65536) / (s * s) > maxMP * 1e6)) { z--; s *= 2; }
+  const tx0 = Math.floor(bx0 / s), ty0 = Math.floor(by0 / s), tx1 = Math.floor(bx1 / s), ty1 = Math.floor(by1 / s);
+  const W = (tx1 - tx0 + 1) * 256, H = (ty1 - ty0 + 1) * 256;
+  const canvas = document.createElement('canvas');
+  canvas.width = W; canvas.height = H;
+  const ctx = canvas.getContext('2d');
+  for (let y = ty0; y <= ty1; y++) for (let x = tx0; x <= tx1; x++) {
+    const b = project.store.get(z, x, y);
+    if (!b) continue;
+    const bmp = await createImageBitmap(b);
+    ctx.drawImage(bmp, (x - tx0) * 256, (y - ty0) * 256);
+    bmp.close();
+  }
+  // crop to content
+  const crop = contentBox(ctx, W, H);
+  const out = document.createElement('canvas');
+  out.width = crop[2]; out.height = crop[3];
+  out.getContext('2d').drawImage(canvas, crop[0], crop[1], crop[2], crop[3], 0, 0, crop[2], crop[3]);
+  return { canvas: out, z, px0: tx0 * 256 + crop[0], py0: ty0 * 256 + crop[1] };
+}
+
+function contentBox(ctx, W, H) {
+  const step = 4, a = ctx.getImageData(0, 0, W, H).data;
+  let x0 = W, y0 = H, x1 = 0, y1 = 0;
+  for (let y = 0; y < H; y += step) for (let x = 0; x < W; x += step) if (a[(y * W + x) * 4 + 3]) { if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
+  if (x1 < x0) return [0, 0, W, H];
+  x0 = Math.max(0, x0 - step); y0 = Math.max(0, y0 - step); x1 = Math.min(W - 1, x1 + step); y1 = Math.min(H - 1, y1 + step);
+  return [x0, y0, x1 - x0 + 1, y1 - y0 + 1];
+}
+
+const toBlob = (canvas, type, q) => new Promise((res) => canvas.toBlob(res, type, q));
+
+export async function exportPNG(project) {
+  const { canvas, z, px0, py0 } = await compose(project, 16384);
+  const png = await toBlob(canvas, 'image/png');
+  const res = (2 * MERC_MAX) / worldPx(z);
+  const [mx, my] = pxToMerc(px0, py0, z);
+  const world = [res, 0, 0, -res, mx + res / 2, my - res / 2].map((v) => v.toFixed(10)).join('\n') + '\n';
+  const name = baseName(project);
+  const zip = await writeZip([
+    { name: `${name}.png`, data: new Uint8Array(await png.arrayBuffer()) },
+    { name: `${name}.pgw`, data: world },
+    { name: `${name}.prj`, data: WKT_3857 },
+    { name: 'README.txt', data: `Orthomosaic as PNG with a world file in EPSG:3857 (Web Mercator).\nPixel size ${res.toFixed(4)} Mercator units (zoom ${z}).\nOpen the PNG in QGIS/ArcGIS: the .pgw and .prj next to it place it on the map.\n` },
+  ], { compress: false });
+  download(zip, `${name}_png.zip`);
+  return { z, size: zip.size, w: canvas.width, h: canvas.height };
+}
+
+export async function exportKMZ(project) {
+  const { canvas, z, px0, py0 } = await compose(project, 8192, 48);
+  const png = await toBlob(canvas, 'image/png');
+  const nw = pxToLonLat(px0, py0, z), se = pxToLonLat(px0 + canvas.width, py0 + canvas.height, z);
+  const name = baseName(project);
+  const kml = `<?xml version="1.0" encoding="UTF-8"?>
+<kml xmlns="http://www.opengis.net/kml/2.2"><Document><name>${name}</name>
+<GroundOverlay><name>${name}</name><Icon><href>files/map.png</href></Icon>
+<LatLonBox><north>${nw[1]}</north><south>${se[1]}</south><east>${se[0]}</east><west>${nw[0]}</west></LatLonBox>
+</GroundOverlay></Document></kml>
+`;
+  const zip = await writeZip([{ name: 'doc.kml', data: kml }, { name: 'files/map.png', data: new Uint8Array(await png.arrayBuffer()) }], { mime: 'application/vnd.google-earth.kmz' });
+  download(zip, `${name}.kmz`);
+  return { z, size: zip.size };
+}
+
+/** Elevation model in UTM metres as Float32 GeoTIFF (heights relative to the take-off point). */
+export async function exportDSM(project) {
+  const r = project.recon, ds = project.ds;
+  const S = r.surface;
+  const frame = new LocalFrame(ds.frame.lat0, ds.frame.lon0, ds.frame.h0);
+  const zone = utmZone(frame.lat0, frame.lon0), south = frame.lat0 < 0;
+  const hf = heightFn(S);
+  const ims = enabledImages(ds).filter((im) => im.aligned && im.footprint);
+  const hull = convexHull(ims.flatMap((im) => im.footprint));
+  const res = Math.max(0.25, S.cell || 1);
+  const corners = hull.map((p) => { const g = frame.toGeodetic(p[0], p[1], 0); const u = toUTM(g[0], g[1], zone, south); return [u.e, u.n]; });
+  const E0 = Math.floor(Math.min(...corners.map((c) => c[0])) / res) * res, N1 = Math.ceil(Math.max(...corners.map((c) => c[1])) / res) * res;
+  const E1 = Math.max(...corners.map((c) => c[0])), N0 = Math.min(...corners.map((c) => c[1]));
+  const W = Math.ceil((E1 - E0) / res), H = Math.ceil((N1 - N0) / res);
+  const tx = Math.ceil(W / 256), ty = Math.ceil(H / 256);
+  const tiles = [];
+  for (let j = 0; j < ty; j++) for (let i = 0; i < tx; i++) {
+    const t = new Float32Array(256 * 256).fill(-9999);
+    for (let y = 0; y < 256; y++) for (let x = 0; x < 256; x++) {
+      const gx = i * 256 + x, gy = j * 256 + y;
+      if (gx >= W || gy >= H) continue;
+      const E = E0 + (gx + 0.5) * res, N = N1 - (gy + 0.5) * res;
+      const g = fromUTM(E, N, zone, south);
+      const e = frame.toENU(g[0], g[1], frame.h0);
+      if (!pointInPolygonXY(hull, e[0], e[1])) continue;
+      t[y * 256 + x] = hf(e[0], e[1]);
+    }
+    tiles.push(await deflateFloatTile(t, 256, 256));
+  }
+  const blob = writeTiff({
+    width: W, height: H, tile: 256, samples: 1, bits: 32, sampleFormat: 3, photometric: 1, predictor: 3,
+    levels: [{ width: W, height: H, tiles }], geo: { epsg: utmEpsg(zone, south), x0: E0, y0: N1, res }, nodata: -9999, software: 'OrthoMapper',
+  });
+  download(blob, `${baseName(project)}_dsm_utm${zone}${south ? 'S' : 'N'}_rel_takeoff.tif`);
+  return { size: blob.size, res, zone };
+}
+
+export async function exportTiles(project) {
+  const files = [];
+  const ext = (b) => (b.type === 'image/webp' ? 'webp' : b.type === 'image/jpeg' ? 'jpg' : 'png');
+  for (const [k, b] of project.store.tiles) files.push({ name: `tiles/${k}.${ext(b)}`, data: new Uint8Array(await b.arrayBuffer()) });
+  const b = project.mapBounds();
+  files.push({ name: 'tiles/metadata.json', data: JSON.stringify({ scheme: 'xyz', minzoom: project.map.minZ, maxzoom: project.map.z, bounds: [b[0][1], b[0][0], b[1][1], b[1][0]], format: ext(project.store.tiles.values().next().value) }, null, 1) });
+  const zip = await writeZip(files, { compress: false });
+  download(zip, `${baseName(project)}_tiles.zip`);
+  return { size: zip.size, count: files.length - 1 };
+}
+
+export function exportCameras(project) {
+  const ds = project.ds;
+  const frame = new LocalFrame(ds.frame.lat0, ds.frame.lon0, ds.frame.h0);
+  const rows = [['name', 'lat', 'lon', 'height_rel_takeoff_m', 'yaw_deg', 'pitch_deg', 'roll_deg', 'aligned', 'reprojection_px', 'gps_correction_m', 'gps_lat', 'gps_lon']];
+  for (const im of timeOrder(ds)) {
+    const g = frame.toGeodetic(im.C[0], im.C[1], frame.h0);
+    const ypr = yprFromRotation(im.R);
+    rows.push([im.name, g[0].toFixed(8), g[1].toFixed(8), im.C[2].toFixed(3), ypr.yaw.toFixed(2), ypr.pitch.toFixed(2), ypr.roll.toFixed(2), im.aligned ? 1 : 0,
+      im.reproj != null ? im.reproj.toFixed(3) : '', im.gpsShift != null ? im.gpsShift.toFixed(3) : '', im.meta.lat?.toFixed(8) ?? '', im.meta.lon?.toFixed(8) ?? '']);
+  }
+  const csv = rows.map((r) => r.map((v) => (/[",\n]/.test(String(v)) ? `"${String(v).replace(/"/g, '""')}"` : v)).join(',')).join('\n') + '\n';
+  download(new Blob([csv], { type: 'text/csv' }), `${baseName(project)}_cameras.csv`);
+}
+
+export async function exportReport(project) {
+  const a = project.analysis, r = project.recon, m = project.map;
+  const esc = (s) => String(s).replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' })[c]);
+  let preview = '';
+  if (m) {
+    const { canvas } = await compose(project, 1400, 2);
+    preview = `<img alt="Map preview" src="${canvas.toDataURL('image/jpeg', 0.85)}">`;
+  }
+  const s = a?.summary || {};
+  const row = (k, v) => `<tr><th>${esc(k)}</th><td>${esc(v)}</td></tr>`;
+  const flagged = a ? [...a.photos.entries()].filter(([, p]) => p.flags.length).map(([id, p]) => `<tr><td>${esc(project.ds.images[id].name)}</td><td>${p.flags.map((f) => esc(f.text)).join('; ')}</td></tr>`).join('') : '';
+  const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Orthomosaic quality report</title>
+<style>body{font:15px/1.45 system-ui,sans-serif;max-width:900px;margin:2em auto;padding:0 1em;color:#10262b}table{border-collapse:collapse;width:100%;margin:1em 0}th,td{border-bottom:1px solid #ddd;padding:4px 8px;text-align:left;vertical-align:top}th{width:40%}img{max-width:100%;border:1px solid #ccc}li.bad{color:#c62828}li.warn{color:#b86e00}li.ok{color:#1a8f3c}</style></head><body>
+<h1>Orthomosaic quality report</h1><p>Generated ${new Date().toLocaleString()} by OrthoMapper.</p>${preview}
+<h2>Capture</h2><table>${row('Photos (usable)', `${s.photos} (${s.usable})`)}${row('Cameras', (s.cameras || []).join(', '))}
+${row('Height above ground (median)', s.agl ? `${s.agl.toFixed(1)} m` : '–')}${row('Photo ground resolution', s.gsd ? `${(s.gsd * 100).toFixed(2)} cm/px` : '–')}
+${row('Area covered', s.area ? `${(s.area / 10000).toFixed(2)} ha` : '–')}${row('Front overlap (median)', a?.overlap.front != null ? `${Math.round(a.overlap.front * 100)}%` : '–')}
+${row('Side overlap (median)', a?.overlap.side != null ? `${Math.round(a.overlap.side * 100)}%` : '–')}${row('Photos per ground point (median)', a?.coverage.median ?? '–')}</table>
+<h2>Recommendations</h2><ul>${(a?.advice || []).map((x) => `<li class="${x.level}">${esc(x.text)}</li>`).join('')}</ul>
+${r ? `<h2>Alignment</h2><table>${row('Aligned photos', `${r.aligned} of ${s.usable}`)}${row('Reprojection error (RMS)', `${r.rms.toFixed(2)} px`)}${row('Tie points', r.tracks?.tracks?.toLocaleString?.() ?? '')}${row('GPS correction (median)', `${r.gpsResidualMedian.toFixed(2)} m`)}${row('Lens model', (r.intrinsics || []).map((k) => `${k.key}: f=${k.K.f.toFixed(1)} px, k1=${k.K.k1.toFixed(4)}, k2=${k.K.k2.toFixed(4)}`).join(' | '))}</table>` : ''}
+${m ? `<h2>Map</h2><table>${row('Zoom level', m.z)}${row('Map pixel size', `${(m.pixel * 100).toFixed(2)} cm`)}${row('Quality preset', m.preset)}${row('Tiles', project.store.count)}</table>` : ''}
+${flagged ? `<h2>Flagged photos</h2><table>${flagged}</table>` : ''}
+<h2>Processing log</h2><ol>${(project.logLines || []).map((l) => `<li>${esc(l)}</li>`).join('')}</ol>
+</body></html>`;
+  download(new Blob([html], { type: 'text/html' }), `${baseName(project)}_report.html`);
+}
+
+export { decodeTile };

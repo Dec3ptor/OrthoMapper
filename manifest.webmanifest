@@ -1,0 +1,15 @@
+{
+  "name": "OrthoMapper",
+  "short_name": "OrthoMapper",
+  "description": "Make orthomosaic maps from DJI drone photos in the browser and plan mapping missions for DJI Fly and DJI Pilot 2.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#12343b",
+  "theme_color": "#12343b",
+  "icons": [
+    { "src": "icons/icon-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "icons/icon-512.png", "sizes": "512x512", "type": "image/png" },
+    { "src": "icons/icon.svg", "sizes": "any", "type": "image/svg+xml" }
+  ]
+}

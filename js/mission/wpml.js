@@ -1,0 +1,194 @@
+// DJI WPML (KMZ) writer for waypoint missions: DJI Pilot 2 (dji.com namespace) and DJI Fly
+// (uav.com namespace). With a placeholder KMZ exported from the user's own DJI Fly, its exact
+// document is reused and only the waypoints are replaced, so model codes and app-specific fields match.
+import { writeZip, readZip } from '../zip.js';
+import { haversine } from '../geo.js';
+
+const esc = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+const f6 = (x) => (+x).toFixed(7).replace(/0+$/, '').replace(/\.$/, '');
+const fx = (x, d = 2) => String(+(+x).toFixed(d));
+
+/** Read a DJI KMZ (placeholder or any mission). */
+export async function readMissionKmz(buffer, fileName = '') {
+  const files = await readZip(buffer);
+  const dec = new TextDecoder();
+  const get = (re) => { for (const [k, v] of files) if (re.test(k)) return dec.decode(v); return null; };
+  const template = get(/(^|\/)template\.kml$/i), waylines = get(/(^|\/)waylines\.wpml$/i);
+  if (!template && !waylines) throw new Error('This KMZ has no wpmz/template.kml or waylines.wpml — is it a DJI waypoint mission?');
+  const src = template || waylines;
+  const ns = (/xmlns:(\w+)="(http:\/\/www\.(?:dji|uav)\.com\/wpmz\/[\d.]+)"/.exec(src) || [])[2] || null;
+  const prefix = (/xmlns:(\w+)="http:\/\/www\.(?:dji|uav)\.com\/wpmz/.exec(src) || [])[1] || 'wpml';
+  const tag = (name, text = src) => { const m = new RegExp(`<${prefix}:${name}>([^<]*)</${prefix}:${name}>`).exec(text); return m ? m[1].trim() : null; };
+  const uuid = (/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i.exec(fileName) || [])[1] || null;
+  return {
+    files, template, waylines, ns, prefix, uuid, fileName,
+    drone: tag('droneEnumValue') != null ? { drone: +tag('droneEnumValue'), droneSub: +(tag('droneSubEnumValue') ?? 0) } : null,
+    payload: tag('payloadEnumValue') != null ? +tag('payloadEnumValue') : null,
+    waypoints: (src.match(/<Placemark>/g) || []).length,
+    app: ns && /uav\.com/.test(ns) ? 'fly' : 'pilot2',
+  };
+}
+
+/**
+ * Build a mission KMZ.
+ * mission: { waypointsLL: [{ lat, lon, lineStart, lineEnd }] }
+ * plan: planMission() result (height, speed, pitch, trigger, distanceInterval, timeInterval)
+ * drone: profile; placeholder: readMissionKmz() result or null
+ */
+export async function buildMissionKmz(mission, plan, drone, placeholder = null, { name = 'OrthoMapper mapping' } = {}) {
+  const wps = mission.waypointsLL;
+  const P = placeholder?.prefix || 'wpml';
+  const ns = placeholder?.ns || drone.wpml.ns;
+  const now = Date.now();
+  const H = plan.height, v = plan.speed;
+  let distance = 0;
+  for (let i = 1; i < wps.length; i++) distance += haversine(wps[i - 1].lat, wps[i - 1].lon, wps[i].lat, wps[i].lon);
+  const duration = distance / v + (plan.trigger === 'waypoint' ? wps.length * 2.5 : 0);
+  const pilot2 = !/uav\.com/.test(ns);
+  const t = (n, val) => `<${P}:${n}>${val}</${P}:${n}>`;
+
+  // ----- action groups -----
+  let groupId = 0;
+  const gimbal = (id) => `<${P}:action>${t('actionId', id)}${t('actionActuatorFunc', 'gimbalRotate')}<${P}:actionActuatorFuncParam>` +
+    t('gimbalHeadingYawBase', 'aircraft') + t('gimbalRotateMode', 'absoluteAngle') + t('gimbalPitchRotateEnable', 1) + t('gimbalPitchRotateAngle', plan.pitch) +
+    t('gimbalRollRotateEnable', 0) + t('gimbalRollRotateAngle', 0) + t('gimbalYawRotateEnable', 0) + t('gimbalYawRotateAngle', 0) +
+    t('gimbalRotateTimeEnable', 0) + t('gimbalRotateTime', 0) + t('payloadPositionIndex', 0) + `</${P}:actionActuatorFuncParam></${P}:action>`;
+  const photo = (id) => `<${P}:action>${t('actionId', id)}${t('actionActuatorFunc', 'takePhoto')}<${P}:actionActuatorFuncParam>` +
+    t('payloadPositionIndex', 0) + t('fileSuffix', 'map') + (pilot2 && drone.wpml.lens ? t('payloadLensIndex', drone.wpml.lens) : '') + t('useGlobalPayloadLensIndex', 0) +
+    `</${P}:actionActuatorFuncParam></${P}:action>`;
+  const group = (start, end, trigger, actions) => `<${P}:actionGroup>${t('actionGroupId', groupId++)}${t('actionGroupStartIndex', start)}${t('actionGroupEndIndex', end)}` +
+    `${t('actionGroupMode', 'sequence')}<${P}:actionTrigger>${trigger}</${P}:actionTrigger>${actions}</${P}:actionGroup>`;
+  const actionsFor = (i) => {
+    const w = wps[i];
+    let out = '';
+    let aid = 0;
+    const acts = [];
+    if (i === 0) acts.push(gimbal(aid++));
+    if (plan.trigger === 'waypoint') acts.push(photo(aid++));
+    if (acts.length) out += group(i, i, t('actionTriggerType', 'reachPoint'), acts.join(''));
+    if (plan.trigger !== 'waypoint' && w.lineStart) {
+      // shoot along this line until its last waypoint
+      let end = i;
+      while (end < wps.length - 1 && !wps[end].lineEnd) end++;
+      const trig = plan.trigger === 'distance'
+        ? t('actionTriggerType', 'multipleDistance') + t('actionTriggerParam', fx(plan.distanceInterval, 1))
+        : t('actionTriggerType', 'multipleTiming') + t('actionTriggerParam', fx(Math.max(plan.timeInterval, drone.minInterval), 1));
+      out += group(i, end, trig, photo(0));
+    }
+    return out;
+  };
+
+  const turnMode = 'toPointAndStopWithDiscontinuityCurvature';
+  const headingParam = (full) => `<${P}:waypointHeadingParam>${t('waypointHeadingMode', 'followWayline')}${t('waypointHeadingAngle', 0)}` +
+    `${t('waypointPoiPoint', '0.000000,0.000000,0.000000')}${full ? t('waypointHeadingAngleEnable', 0) : ''}${t('waypointHeadingPathMode', 'followBadArc')}${t('waypointHeadingPoiIndex', 0)}</${P}:waypointHeadingParam>`;
+
+  const missionConfig = () => {
+    let s = `<${P}:missionConfig>${t('flyToWaylineMode', 'safely')}${t('finishAction', 'goHome')}${t('exitOnRCLost', 'executeLostAction')}${t('executeRCLostAction', 'goBack')}` +
+      `${t('takeOffSecurityHeight', 20)}${t('globalTransitionalSpeed', fx(Math.min(v * 1.5, drone.maxSpeed), 1))}${t('globalRTHHeight', Math.max(30, Math.ceil(H + 10)))}` +
+      `<${P}:droneInfo>${t('droneEnumValue', drone.wpml.drone)}${t('droneSubEnumValue', drone.wpml.droneSub)}</${P}:droneInfo>`;
+    if (drone.wpml.payload != null) s += `<${P}:payloadInfo>${t('payloadEnumValue', drone.wpml.payload)}${t('payloadSubEnumValue', drone.wpml.payloadSub || 0)}${t('payloadPositionIndex', 0)}</${P}:payloadInfo>`;
+    return s + `</${P}:missionConfig>`;
+  };
+
+  // ----- placemarks -----
+  const templatePm = (i) => {
+    const w = wps[i];
+    return `<Placemark><Point><coordinates>${f6(w.lon)},${f6(w.lat)}</coordinates></Point>${t('index', i)}${t('ellipsoidHeight', fx(H))}${t('height', fx(H))}` +
+      `${t('useGlobalHeight', 1)}${t('useGlobalSpeed', 1)}${t('useGlobalHeadingParam', 1)}${t('useGlobalTurnParam', 1)}${t('useStraightLine', 1)}` +
+      `${t('gimbalPitchAngle', plan.pitch)}${actionsFor(i)}</Placemark>`;
+  };
+  const waylinePm = (i) => {
+    const w = wps[i];
+    return `<Placemark><Point><coordinates>${f6(w.lon)},${f6(w.lat)}</coordinates></Point>${t('index', i)}${t('executeHeight', fx(H))}${t('waypointSpeed', fx(v, 1))}` +
+      `${headingParam(true)}<${P}:waypointTurnParam>${t('waypointTurnMode', turnMode)}${t('waypointTurnDampingDist', 0)}</${P}:waypointTurnParam>` +
+      `${t('useStraightLine', 1)}${actionsFor(i)}</Placemark>`;
+  };
+
+  let template, waylines;
+  if (placeholder && placeholder.template && placeholder.waylines) {
+    // keep the user's own documents: each waypoint is a copy of their first Placemark with our
+    // position, height, speed and actions, so app-specific fields stay exactly as DJI Fly wrote them
+    const fill = (model, i, wayline) => {
+      const w = wps[i];
+      let pm = model.replace(/<coordinates>[^<]*<\/coordinates>/, `<coordinates>${f6(w.lon)},${f6(w.lat)}</coordinates>`);
+      const set = (k, val) => { pm = pm.replace(new RegExp(`(<${P}:${k}>)[^<]*(</${P}:${k}>)`), `$1${val}$2`); };
+      set('index', i); set('ellipsoidHeight', fx(H)); set('height', fx(H)); set('executeHeight', fx(H));
+      set('waypointSpeed', fx(v, 1)); set('gimbalPitchAngle', plan.pitch); set('waypointTurnMode', turnMode);
+      set('useGlobalHeight', 1); set('useGlobalSpeed', 1);
+      pm = pm.replace(new RegExp(`<${P}:actionGroup>[\\s\\S]*?</${P}:actionGroup>`, 'g'), '');
+      if (wayline && !new RegExp(`<${P}:executeHeight>`).test(pm)) pm = pm.replace('</Placemark>', `${t('executeHeight', fx(H))}</Placemark>`);
+      return pm.replace(/<\/Placemark>\s*$/, `${actionsFor(i)}</Placemark>`);
+    };
+    const model = (doc) => { const a = doc.indexOf('<Placemark'), b = doc.indexOf('</Placemark>', a); return a >= 0 && b > a ? doc.slice(a, b + 12) : null; };
+    const mt = model(placeholder.template), mw = model(placeholder.waylines);
+    groupId = 0;
+    const tp = wps.map((_, i) => (mt ? fill(mt, i, false) : templatePm(i))).join('\n');
+    groupId = 0;
+    const wl = wps.map((_, i) => (mw ? fill(mw, i, true) : waylinePm(i))).join('\n');
+    const common = { autoFlightSpeed: fx(v, 1), updateTime: now, heightMode: 'relativeToStartPoint', executeHeightMode: 'relativeToStartPoint', globalWaypointTurnMode: turnMode, gimbalPitchMode: 'usePointSetting' };
+    template = replacePlacemarks(placeholder.template, tp, P, { ...common, globalHeight: fx(H) });
+    waylines = replacePlacemarks(placeholder.waylines, wl, P, { ...common, distance: fx(distance, 1), duration: fx(duration, 1) });
+  } else {
+    const head = `<?xml version="1.0" encoding="UTF-8"?>\n<kml xmlns="http://www.opengis.net/kml/2.2" xmlns:${P}="${ns}">\n<Document>\n`;
+    groupId = 0;
+    template = head + t('author', 'OrthoMapper') + t('createTime', now) + t('updateTime', now) + '\n' + missionConfig() + '\n<Folder>' +
+      t('templateType', 'waypoint') + t('templateId', 0) +
+      `<${P}:waylineCoordinateSysParam>${t('coordinateMode', 'WGS84')}${t('heightMode', 'relativeToStartPoint')}</${P}:waylineCoordinateSysParam>` +
+      t('autoFlightSpeed', fx(v, 1)) + t('globalHeight', fx(H)) + t('caliFlightEnable', 0) + t('gimbalPitchMode', 'usePointSetting') +
+      `<${P}:globalWaypointHeadingParam>${t('waypointHeadingMode', 'followWayline')}${t('waypointHeadingAngle', 0)}${t('waypointPoiPoint', '0.000000,0.000000,0.000000')}${t('waypointHeadingPathMode', 'followBadArc')}${t('waypointHeadingPoiIndex', 0)}</${P}:globalWaypointHeadingParam>` +
+      t('globalWaypointTurnMode', turnMode) + t('globalUseStraightLine', 1) +
+      (pilot2 && drone.wpml.lens ? `<${P}:payloadParam>${t('payloadPositionIndex', 0)}${t('imageFormat', drone.wpml.lens)}</${P}:payloadParam>` : '') + '\n' +
+      wps.map((_, i) => templatePm(i)).join('\n') + '\n</Folder>\n</Document>\n</kml>\n';
+    groupId = 0;
+    waylines = head + missionConfig() + '\n<Folder>' + t('templateId', 0) + t('executeHeightMode', 'relativeToStartPoint') + t('waylineId', 0) +
+      t('distance', fx(distance, 1)) + t('duration', fx(duration, 1)) + t('autoFlightSpeed', fx(v, 1)) + '\n' +
+      wps.map((_, i) => waylinePm(i)).join('\n') + '\n</Folder>\n</Document>\n</kml>\n';
+  }
+  const blob = await writeZip([
+    { name: 'wpmz/template.kml', data: template },
+    { name: 'wpmz/waylines.wpml', data: waylines },
+    { name: 'wpmz/res/', data: new Uint8Array(0) },
+  ], { mime: 'application/vnd.google-earth.kmz' });
+  return { blob, template, waylines, distance, duration, name: esc(name) };
+}
+
+/** Replace all Placemarks in a WPML document and update a few scalar fields. */
+export function replacePlacemarks(doc, placemarks, P, fields = {}) {
+  const first = doc.indexOf('<Placemark');
+  const last = doc.lastIndexOf('</Placemark>');
+  let out;
+  if (first >= 0 && last > first) out = doc.slice(0, first) + placemarks + doc.slice(last + '</Placemark>'.length);
+  else out = doc.replace(/<\/Folder>/, placemarks + '\n</Folder>');
+  for (const [k, v] of Object.entries(fields)) {
+    const re = new RegExp(`(<${P}:${k}>)[^<]*(</${P}:${k}>)`, 'g');
+    out = out.replace(re, `$1${v}$2`);
+  }
+  return out;
+}
+
+/** Area polygon as KML (DJI Pilot 2 can turn it into a Mapping route). */
+export function areaKml(area, name = 'Mapping area') {
+  const ring = area.concat([area[0]]).map(([la, lo]) => `${f6(lo)},${f6(la)},0`).join(' ');
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<kml xmlns="http://www.opengis.net/kml/2.2"><Document><name>${esc(name)}</name>
+<Placemark><name>${esc(name)}</name><Polygon><outerBoundaryIs><LinearRing><coordinates>${ring}</coordinates></LinearRing></outerBoundaryIs></Polygon></Placemark>
+</Document></kml>
+`;
+}
+
+/** Parse a KML/KMZ polygon (first Polygon or LineString) to [[lat, lon], ...]. */
+export async function readAreaFile(file) {
+  let text;
+  if (/\.kmz$/i.test(file.name)) {
+    const files = await readZip(await file.arrayBuffer());
+    for (const [k, v] of files) if (/\.(kml|wpml)$/i.test(k)) { text = new TextDecoder().decode(v); break; }
+  } else text = await file.text();
+  if (!text) throw new Error('No KML found');
+  const m = /<Polygon[\s\S]*?<coordinates>([\s\S]*?)<\/coordinates>/i.exec(text) || /<LineString[\s\S]*?<coordinates>([\s\S]*?)<\/coordinates>/i.exec(text);
+  let pts;
+  if (m) pts = m[1].trim().split(/\s+/).map((s) => s.split(',').map(Number)).filter((a) => a.length >= 2 && a.every(isFinite)).map((a) => [a[1], a[0]]);
+  else pts = [...text.matchAll(/<coordinates>\s*([-\d.]+),([-\d.]+)/g)].map((x) => [+x[2], +x[1]]);
+  if (pts.length > 1 && pts[0][0] === pts[pts.length - 1][0] && pts[0][1] === pts[pts.length - 1][1]) pts.pop();
+  if (pts.length < 3) throw new Error('Need at least three points for an area');
+  return pts;
+}
