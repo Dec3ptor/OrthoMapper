@@ -108,6 +108,27 @@ details > summary { margin: 6px 0; }
 .cam-dot { background: #fff; border: 2px solid var(--accent); border-radius: 50%; }
 .vertex { background: #fff; border: 2px solid #d81b60; border-radius: 50%; cursor: move; }
 
+/* choosing the photo for a spot */
+#map.picking { cursor: crosshair; }
+.pick-panel { position: absolute; z-index: 1000; left: 50%; bottom: 28px; transform: translateX(-50%); width: min(460px, calc(100% - 20px)); max-height: calc(100% - 90px); overflow-y: auto; background: var(--paper); border-radius: 12px; box-shadow: 0 6px 24px rgba(0,0,0,.35); padding: 10px; cursor: default; font-size: 14px; }
+.pick-panel header { display: flex; align-items: center; gap: 8px; font-weight: 700; margin-bottom: 6px; }
+.pick-panel header button { margin-left: auto; border: 0; background: transparent; font-size: 20px; line-height: 1; padding: 2px 6px; }
+.pick-panel .seg { display: flex; gap: 4px; margin: 4px 0 8px; }
+.pick-panel .seg button { flex: 1; padding: 5px 4px; border-radius: 8px; border: 1px solid var(--line); background: var(--panel); font-size: 13px; }
+.pick-panel .seg button.on { background: var(--accent); border-color: var(--accent); color: #fff; }
+.pick-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(96px, 1fr)); gap: 6px; }
+.pick-grid > * { display: flex; flex-direction: column; align-items: stretch; gap: 2px; padding: 3px; border: 2px solid var(--line); border-radius: 9px; background: var(--panel); font-size: 11px; text-align: center; overflow: hidden; }
+.pick-grid button:not(:disabled):hover { border-color: var(--accent); }
+.pick-grid > .current { border-color: var(--good); }
+.pick-grid > .now { border-style: dashed; }
+.pick-grid button:disabled { opacity: .55; }
+.pick-grid .img { aspect-ratio: 1; border-radius: 6px; background: #dde5e6 center / cover no-repeat; display: grid; place-items: center; color: var(--ink2); position: relative; }
+/* the spot: a preview covers five times its radius */
+.pick-grid .img::after { content: ''; position: absolute; left: 30%; top: 30%; width: 40%; height: 40%; border: 1.5px solid #ffd600; border-radius: 50%; box-shadow: 0 0 0 1px rgba(0,0,0,.35); pointer-events: none; }
+.pick-grid .name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pick-status { margin: 8px 0 0; color: var(--ink2); font-size: 13px; }
+.pick-panel .row { margin-top: 8px; }
+
 @media (max-width: 800px) {
   :root { --side: 100%; }
   .iconbtn { display: block; }
@@ -117,4 +138,7 @@ details > summary { margin: 6px 0; }
   #side { width: 100%; height: 55%; border-right: 0; border-top: 1px solid var(--line); }
   main.sheet-hidden #side { display: none; }
   #map { min-height: 45%; }
+  /* one scrolling row of previews, so the panel leaves most of the map visible */
+  .pick-panel { bottom: 22px; padding: 8px; }
+  .pick-grid { grid-template-columns: none; grid-auto-flow: column; grid-auto-columns: 88px; overflow-x: auto; padding-bottom: 4px; }
 }

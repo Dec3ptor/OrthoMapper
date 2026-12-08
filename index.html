@@ -107,6 +107,9 @@
           <label class="check"><input type="checkbox" id="optPixel"> Show pixels when zoomed in (no smoothing)</label>
           <label class="field">Opacity <input type="range" id="orthoOpacity" min="0" max="1" step="0.05" value="1"></label>
         </div>
+        <h3>Fix a spot</h3>
+        <p id="pickNote" class="muted small">Where something looks broken at a join between photos (a pipe, a fence, a car), tap it and choose which photo to use there. The join moves around that spot, to where the photos agree.</p>
+        <div class="row wrap"><button id="btnPick" class="btn">Choose photo for a spot</button><button id="btnPickUndo" class="btn" disabled>Undo last choice</button></div>
         <h3>Download</h3>
         <div class="exports">
           <button class="btn" data-export="geotiff">GeoTIFF <small>full resolution, for GIS</small></button>

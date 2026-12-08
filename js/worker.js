@@ -13,7 +13,7 @@ import { downsampleRGBA, encodeTile, decodeTile } from './tiles.js';
 import { deflateTile } from './tiff.js';
 
 const handlers = {
-  prep, match, shift, recon, render, pyramid, tiffTile, fillGaps,
+  prep, match, shift, recon, render, preview, pyramid, tiffTile, fillGaps,
   seamSamples: (a) => { const r = seamSamples(a); return { result: r, transfer: [r.idx.buffer, r.cost.buffer, r.samp.buffer] }; },
   seams: ({ grid, photos, opts }) => { const ids = solveSeams(grid, photos, opts); return { result: ids, transfer: [ids.buffer] }; },
 };
@@ -158,7 +158,7 @@ function seenBy(ims, cameras, surface) {
  * payload: { job (renderChunk job without pixels), sources: [{ id, file, sx, sy, sw, sh, dw, dh }],
  *            z, tx0, ty0, nx, ny, down (extra levels to produce from this block), format, quality }
  */
-async function render({ job, sources, z, tx0, ty0, nx, ny, down = 2, format, quality }) {
+async function loadSources(sources) {
   const pixels = new Map();
   for (const s of sources) {
     const bmp = await createImageBitmap(s.file, s.sx, s.sy, s.sw, s.sh, {
@@ -169,6 +169,18 @@ async function render({ job, sources, z, tx0, ty0, nx, ny, down = 2, format, qua
     bmp.close();
     pixels.set(s.id, { data: ctx.getImageData(0, 0, s.dw, s.dh).data, w: s.dw, h: s.dh, ox: s.sx, oy: s.sy, s: s.dw / s.sw });
   }
+  return pixels;
+}
+
+/** Render a small window of the map (job.w × job.h) to a PNG, for previews. */
+async function preview({ job, sources }) {
+  const rgba = renderChunk(job, await loadSources(sources));
+  const px = rgba instanceof Uint8ClampedArray ? rgba : new Uint8ClampedArray(rgba.buffer, rgba.byteOffset, job.w * job.h * 4);
+  return { result: await encodeTile(px, 'image/png', 1, job.w, job.h) };
+}
+
+async function render({ job, sources, z, tx0, ty0, nx, ny, down = 2, format, quality }) {
+  const pixels = await loadSources(sources);
   let rgba = renderChunk(job, pixels);
   const gapFlags = rgba.gapFlags || null;
   pixels.clear();

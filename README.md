@@ -33,6 +33,14 @@ through it, and run along roads and lawns. The choice is solved by alpha-expansi
 on an 8-connected grid (as in *Interactive Digital Photomontage*, Agarwala et al. 2004), then blended
 across the border. *Advanced → Place seams where the photos agree* turns it off.
 
+**Fix a spot by hand.** Some joins cannot be hidden: a pipe or fence that stands off the ground is
+seen from two places, so it shifts between neighbouring photos (see *Raised things* below). After a
+build, *Choose photo for a spot* lets you tap the problem, see that spot in each photo that covers it,
+and pick the one where it looks right. That photo is used inside a circle (3, 8 or 20 m across) and
+the join to the photos around it is placed again in a ring outside the circle, again where they agree.
+Only the tiles it touches are drawn again (a few seconds), *Undo* puts it back, and the choices are
+kept if you build the same map again (for example at another quality).
+
 **Map edges and gaps.** The map is trimmed to the area the tie points cover and the photos see, so
 the stretched, doubled edges of the outermost photos are left out (*Map edges* can keep everything
 instead), and small detached pieces are dropped. Holes inside the map that no photo covers well can be
@@ -133,6 +141,12 @@ waypoint limit, battery). The *Custom* profile covers other cameras.
 - **Tall objects**: the surface model comes from tie points, so very tall trees and building edges
   can show cut lines where two photos see them from different sides. High and Max pick one photo
   there rather than blending two into a ghost.
+- **Raised things shift between photos.** Something h metres above the ground moves h × B / H
+  between two photos taken B metres apart from H metres up (parallax). Only overlap changes B / H:
+  flying higher moves the photos apart by the same proportion. With a Mini 5 Pro at 70% side overlap,
+  a pipe 1 m off the ground moves about 43 cm between neighbouring flight lines, so it can look broken
+  where a join crosses it; at 80% it is about 29 cm. *Check photos* and the planner say how far it is
+  for your flight, and *Choose photo for a spot* fixes the places where it shows.
 - **Memory**: everything runs in the browser. Hundreds of photos are fine on a desktop with 16 GB;
   for very large jobs, build at Standard first. Phones are much tighter: iPhone Safari allows a tab
   about 1.5–3 GB, workers included. On phones the app uses fewer workers, matches fewer photos at

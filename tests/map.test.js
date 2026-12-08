@@ -73,6 +73,22 @@ test('seams go around an object one photo shows and the other does not', async (
   // without the car the seam is a straight line near the middle
   const L2 = solveSeams(grid, [photo(7, 0, 32, (i) => i / 100, false), B]);
   for (let j = 0; j < grid.h; j++) { const row = Array.from(L2.subarray(j * grid.w, (j + 1) * grid.w)); const sw = row.indexOf(9); assert.ok(sw >= 17 && sw <= 23, `row ${j} seam at ${sw}`); }
+
+  // choosing the other photo by hand for a spot on the car: the whole car follows, the rest is kept
+  const was = at(20, 15), other = was === 7 ? 9 : 7;
+  const E = 20.5, N = 15.5, R = 2.5, outer = 12;
+  const pin = new Int32Array(grid.w * grid.h).fill(-1);
+  for (let j = 0; j < grid.h; j++) for (let i = 0; i < grid.w; i++) {
+    const d = Math.hypot(i + 0.5 - E, j + 0.5 - N);
+    if (d <= R) pin[j * grid.w + i] = other; else if (d > outer) pin[j * grid.w + i] = at(i, j);
+  }
+  const L3 = solveSeams(grid, [A, B], { init: L, pin });
+  for (let j = 0; j < grid.h; j++) for (let i = 0; i < grid.w; i++) {
+    const k = j * grid.w + i, d = Math.hypot(i + 0.5 - E, j + 0.5 - N);
+    if (d <= R) assert.equal(L3[k], other, `cell ${i},${j} inside the spot`);
+    else if (d > outer) assert.equal(L3[k], L[k], `cell ${i},${j} beyond the ring`);
+  }
+  for (let j = 10; j <= 20; j++) for (let i = 15; i <= 25; i++) assert.equal(L3[j * grid.w + i], other, `car cell ${i},${j}`);
 });
 
 test('minimum cut matches brute force on small graphs', async () => {

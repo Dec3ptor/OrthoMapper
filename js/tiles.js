@@ -144,6 +144,15 @@ export function storeLayer(L, store, opts = {}) {
       if (!layer._map) return;
       for (const t of Object.values(layer._tiles || {})) {
         const c = t.coords;
+        if (t.el.tagName === 'CANVAS' && nativeZ != null && c.z > nativeZ) {
+          // magnified tile: draw again if any native tile it reads from changed
+          const S = 256 / 2 ** (c.z - nativeZ), X0 = Math.floor(c.x * S) - 2, Y0 = Math.floor(c.y * S) - 2, W = Math.ceil(S) + 5;
+          let hit = false;
+          for (let ty = Math.floor(Y0 / 256); ty <= Math.floor((Y0 + W - 1) / 256) && !hit; ty++)
+            for (let tx = Math.floor(X0 / 256); tx <= Math.floor((X0 + W - 1) / 256); tx++) if (keys.has(nativeZ + '/' + tx + '/' + ty)) { hit = true; break; }
+          if (hit) overzoom(c, t.el).catch(() => {});
+          continue;
+        }
         if (keys.has(c.z + '/' + c.x + '/' + c.y) && t.el.tagName === 'IMG') {
           const blob = store.get(c.z, c.x, c.y);
           if (!blob) continue;

@@ -68,6 +68,7 @@ function setBusy(b) {
   $('btnCancel').hidden = !b;
   if (!b) $('prog').hidden = true;
   document.querySelectorAll('[data-export]').forEach((el) => { el.disabled = b; });
+  updatePickButtons();
 }
 window.addEventListener('beforeunload', (e) => { if (busy) { e.preventDefault(); e.returnValue = ''; } });
 
@@ -122,7 +123,9 @@ async function addFiles(files) {
 function resetResults() {
   for (const p of project.prep.values()) if (p.thumbURL) URL.revokeObjectURL(p.thumbURL);
   project.prep.clear();
+  setPicking(false);
   project.analysis = null; project.recon = null; project.map = null; project.store.clear();
+  project.seams = null; project.seamEdits = []; project.seamUndo = [];
   project.stage = 'files';
   $('cardQuality').hidden = true; $('cardResult').hidden = true;
 }
@@ -141,6 +144,7 @@ function showInputSummary() {
 $('btnClear').addEventListener('click', () => {
   if (busy) return;
   resetResults();
+  setPicking(false);
   project.destroy();
   project = newProject();
   for (const g of Object.values(layers)) g.clearLayers();
@@ -338,6 +342,7 @@ mapOptsChanged();
 
 async function build() {
   if (busy || !project.ds?.ok) return;
+  setPicking(false);
   setBusy(true);
   const t0 = performance.now();
   try {
@@ -380,7 +385,202 @@ function showResult() {
     stat('tiles', fmt(project.store.count)) +
     stat('size', `${fmt(project.store.bytes / 1048576, 1)} MB`);
   $('cardResult').hidden = false;
+  updatePickButtons();
 }
+
+// ---------------- choosing the photo for a spot ----------------
+// Tap a spot, see it from each photo that covers it, and pick one: the photo is used inside a
+// circle there and the join to the photos around is placed again (see Project.applySeamEdit).
+const PICK_SIZES = [['Small', 1.5], ['Medium', 4], ['Large', 10]];
+let pickR = +localStorage.getItem('om.pickR');
+if (!PICK_SIZES.some(([, r]) => r === pickR)) pickR = 4;
+let picking = false, pickBusy = false, pickSpot = null, pickCircle = null, pickSeq = 0, camsHidden = false;
+let pickURLs = [];
+const pickNoteText = $('pickNote').textContent;
+const pickPanel = document.createElement('div');
+pickPanel.className = 'pick-panel';
+pickPanel.hidden = true;
+map.getContainer().appendChild(pickPanel);
+L.DomEvent.disableClickPropagation(pickPanel);
+L.DomEvent.disableScrollPropagation(pickPanel);
+
+function updatePickButtons() {
+  const ok = project.canEditSeams;
+  $('btnPick').disabled = !ok || busy;
+  $('btnPick').textContent = picking ? 'Done choosing' : 'Choose photo for a spot';
+  $('btnPickUndo').disabled = !ok || busy || pickBusy || !project.seamUndo?.length;
+  $('pickNote').textContent = project.map && !project.seams
+    ? 'Needs seams placed between the photos: build again with “Place seams where the photos agree” ticked (under Advanced).'
+    : pickNoteText;
+  const u = pickPanel.querySelector('[data-act="undo"]');
+  if (u) u.disabled = busy || pickBusy || !project.seamUndo?.length;
+}
+
+function setPicking(on) {
+  on = !!on && project.canEditSeams;
+  if (on === picking) { if (!on) closePickSpot(); return; }
+  picking = on;
+  $('map').classList.toggle('picking', on);
+  if (on) {
+    // camera dots would catch the taps
+    camsHidden = procLayers.hasLayer(layers.cams);
+    if (camsHidden) procLayers.removeLayer(layers.cams);
+    if (matchMedia('(max-width: 800px)').matches) { document.querySelector('main').classList.add('sheet-hidden'); setTimeout(() => map.invalidateSize(), 50); }
+    pickSpot = null;
+    renderPickPanel();
+  } else {
+    closePickSpot();
+    pickPanel.hidden = true;
+    if (camsHidden && $('lyrCams').checked) layers.cams.addTo(procLayers);
+    camsHidden = false;
+  }
+  updatePickButtons();
+}
+
+function closePickSpot() {
+  pickSeq++;
+  pickSpot = null;
+  if (pickCircle) { map.removeLayer(pickCircle); pickCircle = null; }
+  for (const u of pickURLs) URL.revokeObjectURL(u);
+  pickURLs = [];
+}
+
+function renderPickPanel(status) {
+  const s = pickSpot;
+  for (const u of pickURLs) URL.revokeObjectURL(u);
+  pickURLs = [];
+  let h = `<header><span>${s ? 'Choose the photo for this spot' : 'Tap the map where the photo should change'}</span><button data-act="close" aria-label="Close" title="Close">✕</button></header>`;
+  h += `<div class="seg" role="group" aria-label="Size of the spot">${PICK_SIZES.map(([l, r]) => `<button data-r="${r}" class="${r === pickR ? 'on' : ''}">${l} · ${fmt(r * 2)} m</button>`).join('')}</div>`;
+  if (s?.photos?.length) {
+    h += '<div class="pick-grid">';
+    h += '<div class="now"><span class="img" data-pv="now">…</span><span class="name">Map now</span></div>';
+    for (const p of s.photos) {
+      const cur = p.id === s.current;
+      h += `<button data-id="${p.id}" class="${cur ? 'current' : ''}" title="${esc(p.name)}"><span class="img" data-pv="${p.id}">…</span><span class="name">${cur ? '✓ ' : ''}${esc(p.name)}</span></button>`;
+    }
+    h += '</div>';
+  }
+  h += `<p class="pick-status">${esc(status || (s?.photos?.length
+    ? 'Each preview shows the spot in one photo alone (the circle is in the middle). Tap the one where it looks right; the ✓ marks the photo used now.'
+    : 'The circle shows the size of the spot; a larger one moves the join further away.'))}</p>`;
+  h += '<div class="row"><button class="btn" data-act="undo">Undo last choice</button><button class="btn" data-act="close">Done</button></div>';
+  pickPanel.innerHTML = h;
+  pickPanel.hidden = false;
+  updatePickButtons();
+}
+
+/** Pan the map so the spot is not under the panel. */
+function keepSpotVisible() {
+  if (!pickSpot || pickPanel.hidden) return;
+  const p = map.latLngToContainerPoint(pickSpot.latlng);
+  const e = map.latLngToContainerPoint(pickCircle.getBounds().getNorthEast());
+  const r = Math.max(8, p.y - e.y) + 12, top = pickPanel.offsetTop;
+  const y = Math.max(r, Math.min(p.y, top - r));
+  if (Math.abs(y - p.y) > 2) map.panBy([0, p.y - y]);
+}
+
+function pickStatus(msg) { const el = pickPanel.querySelector('.pick-status'); if (el) el.textContent = msg; }
+
+async function loadPreviews(ids) {
+  const s = pickSpot, seq = pickSeq;
+  if (!s) return;
+  try {
+    await project.spotPreviews(s.E, s.N, pickR, ids, (key, blob) => {
+      if (seq !== pickSeq) return;
+      const el = pickPanel.querySelector(`[data-pv="${key}"]`);
+      if (!el) return;
+      if (!blob) { el.textContent = '–'; return; }
+      const url = URL.createObjectURL(blob);
+      pickURLs.push(url);
+      el.style.backgroundImage = `url(${url})`;
+      el.textContent = '';
+    });
+  } catch (e) { report(e); }
+}
+
+async function pickAt(latlng) {
+  if (!picking || pickBusy || busy) return;
+  closePickSpot();
+  const F = project.rctx.frame;
+  const [E, N] = F.toENU(latlng.lat, latlng.lng, F.h0);
+  const { photos, current } = project.spotCandidates(E, N);
+  pickSpot = { E, N, latlng, photos, current };
+  pickCircle = L.circle(latlng, { radius: pickR, color: '#ffd600', weight: 2, fill: false, interactive: false }).addTo(map);
+  if (!photos.length) { renderPickPanel('No photo sees that spot well. Tap inside the map.'); return; }
+  renderPickPanel();
+  keepSpotVisible();
+  await loadPreviews(photos.map((p) => p.id));
+}
+
+async function choosePhoto(id) {
+  const s = pickSpot;
+  if (!s || pickBusy || busy) return;
+  pickBusy = true;
+  setBusy(true);
+  pickPanel.querySelectorAll('.pick-grid button').forEach((b) => { b.disabled = true; });
+  pickStatus('Moving the join and drawing this part of the map again…');
+  const t0 = performance.now();
+  try {
+    const { changed } = await project.applySeamEdit({ E: s.E, N: s.N, R: pickR, id });
+    if (s !== pickSpot) return;
+    s.current = project.spotCandidates(s.E, s.N).current;
+    pickPanel.querySelectorAll('.pick-grid button').forEach((b) => {
+      const cur = +b.dataset.id === s.current;
+      b.classList.toggle('current', cur);
+      const n = b.querySelector('.name');
+      n.textContent = (cur ? '✓ ' : '') + n.textContent.replace(/^✓ /, '');
+    });
+    pickStatus(changed
+      ? `Done in ${fmt((performance.now() - t0) / 1000, 1)} s. Check the map; Undo puts it back. Tap another spot or another photo to carry on.`
+      : 'Nothing changed: that photo is already used there, or it does not see the spot.');
+    if (changed) await loadPreviews([]);
+  } catch (e) { report(e); pickStatus('That did not work; see the log.'); }
+  finally {
+    pickBusy = false;
+    setBusy(false);
+    pickPanel.querySelectorAll('.pick-grid button').forEach((b) => { b.disabled = false; });
+    updatePickButtons();
+  }
+}
+
+async function undoPick() {
+  if (pickBusy || busy || !project.seamUndo?.length) return;
+  pickBusy = true;
+  setBusy(true);
+  pickStatus('Undoing…');
+  try {
+    await project.undoSeamEdit();
+    addLog('Undid the last photo choice.');
+    const s = pickSpot;
+    if (s?.photos?.length) {
+      s.current = project.spotCandidates(s.E, s.N).current;
+      pickPanel.querySelectorAll('.pick-grid button').forEach((b) => {
+        const cur = +b.dataset.id === s.current;
+        b.classList.toggle('current', cur);
+        const n = b.querySelector('.name');
+        n.textContent = (cur ? '✓ ' : '') + n.textContent.replace(/^✓ /, '');
+      });
+      await loadPreviews([]);
+    }
+    pickStatus('Undone.');
+  } catch (e) { report(e); } finally { pickBusy = false; setBusy(false); updatePickButtons(); }
+}
+
+pickPanel.addEventListener('click', (e) => {
+  const b = e.target.closest('button');
+  if (!b || b.disabled) return;
+  if (b.dataset.act === 'close') setPicking(false);
+  else if (b.dataset.act === 'undo') undoPick();
+  else if (b.dataset.r) {
+    pickR = +b.dataset.r;
+    localStorage.setItem('om.pickR', pickR);
+    if (pickSpot && !pickBusy) pickAt(pickSpot.latlng);
+    else { pickPanel.querySelectorAll('.seg button').forEach((x) => x.classList.toggle('on', +x.dataset.r === pickR)); pickCircle?.setRadius(pickR); }
+  } else if (b.dataset.id) choosePhoto(+b.dataset.id);
+});
+map.on('click', (e) => { if (picking) pickAt(e.latlng); });
+$('btnPick').addEventListener('click', () => setPicking(!picking));
+$('btnPickUndo').addEventListener('click', undoPick);
 
 function report(e) {
   if (e?.cancelled) return;

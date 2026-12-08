@@ -69,8 +69,10 @@ function disagree(a, oa, b, ob) {
 /**
  * Choose a photo per grid cell. photos: seamSamples() results.
  * Returns Uint16Array of photo ids per cell (65535 where no photo sees the cell).
+ * For local edits: init (photo id per cell) is the starting point; pin (photo id per cell, or -1)
+ * makes a cell take that photo wherever the photo sees it.
  */
-export function solveSeams(grid, photos, { K = 6, lambda = 1.5, eps = 0.04, texture = 0.25, consensus = 0.6, iters = 4, shouldStop } = {}) {
+export function solveSeams(grid, photos, { K = 6, lambda = 1.5, eps = 0.04, texture = 0.25, consensus = 0.6, iters = 4, shouldStop, init = null, pin = null } = {}) {
   const n = grid.w * grid.h, w = grid.w;
   const cid = new Int32Array(n * K).fill(-1), cc = new Float32Array(n * K), cs = new Uint8Array(n * K * NS), cnt = new Uint8Array(n);
   // candidates: the K photos with the best view of each cell
@@ -133,9 +135,22 @@ export function solveSeams(grid, photos, { K = 6, lambda = 1.5, eps = 0.04, text
     return wt * lambda * (eps + texture * (tex[p] + tex[q]) / 2 + dd);
   };
   const Uof = (p, pi) => U[p * K + slot(p, pi)];
-  // start from each cell's best photo on its own
+  if (pin) {
+    // a pinned cell may only take its photo (where that photo is a candidate there)
+    const BIG = 1e4;
+    for (let p = 0; p < n; p++) {
+      if (!(pin[p] >= 0) || !cnt[p]) continue;
+      let ok = false;
+      for (let k = 0; k < cnt[p]; k++) if (photos[cid[p * K + k]].id === pin[p]) ok = true;
+      if (ok) for (let k = 0; k < cnt[p]; k++) if (photos[cid[p * K + k]].id !== pin[p]) U[p * K + k] += BIG;
+    }
+  }
+  // start from the given labels, or each cell's best photo on its own
   const f = new Int32Array(n).fill(-1);
+  const index = new Map(photos.map((ph, i) => [ph.id, i]));
   for (let p = 0; p < n; p++) {
+    const given = init ? index.get(init[p]) : undefined;
+    if (given !== undefined && slot(p, given) >= 0) { f[p] = given; continue; }
     let best = Infinity;
     for (let k = 0; k < cnt[p]; k++) if (U[p * K + k] < best) { best = U[p * K + k]; f[p] = cid[p * K + k]; }
   }

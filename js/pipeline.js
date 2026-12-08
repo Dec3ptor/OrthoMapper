@@ -8,7 +8,7 @@ import { TileStore } from './tiles.js';
 import { LocalFrame, zoomForGsd, lonLatToPx, pxToLonLat, mercPixelSize, clipConvex, polygonAreaXY } from './geo.js';
 import { project, validR2 } from './camera.js';
 import { heightFn, subSurface } from './surface.js';
-import { subSeams } from './seams.js';
+import { subSeams, seamShare } from './seams.js';
 import { analyse } from './analysis.js';
 import { median } from './linalg.js';
 
@@ -59,6 +59,8 @@ export class Project {
     this.logFiles = [];
     this.ds = null;
     this.prep = new Map();
+    this.seamEdits = []; // photos chosen by hand for spots of the map: { E, N, R, id }
+    this.seamUndo = [];
     this.analysis = null;
     this.recon = null;
     this.store = new TileStore();
@@ -360,8 +362,17 @@ export class Project {
       const K = ds.cameras[im.cam].K;
       return { im, K, r2: validR2(K), penalty: (im.aligned ? 0 : 0.6) + (im.ypr0.pitch > -75 ? 0.3 : 0) };
     });
+    const ctx = { P, RO, z, pixel, margin, BT, frame, hf, zmin, zmax, info, blocks: [] };
+    this.rctx = ctx;
+    this.seamUndo = [];
     this.seams = P.seams && RO.seams !== false ? await this.computeSeams(info, RO.edges !== 'all') : null;
-    const blocks = [];
+    // photos chosen by hand for earlier builds of this map
+    if (this.seams && this.seamEdits.length) {
+      let n = 0;
+      for (const e of this.seamEdits) if ((await this.applySeamEdit(e, { render: false, record: false, undo: true })).changed) n++;
+      if (n) this.log(`Kept ${n} photo choice(s) made by hand.`);
+    }
+    const blocks = ctx.blocks;
     for (let by = by0; by <= by1; by++) for (let bx = bx0; bx <= bx1; bx++) {
       const px0 = bx * BT * 256, py0 = by * BT * 256, size = BT * 256;
       // block outline in ENU (with margin)
@@ -378,32 +389,8 @@ export class Project {
     this.log(`Rendering ${blocks.length} blocks at zoom ${z} (${(pixel * 100).toFixed(1)} cm/px)…`);
     const t0 = performance.now();
     let done = 0;
-    const surfBounds = (cs) => { const xs = cs.map((c) => c[0]), ys = cs.map((c) => c[1]); return [Math.min(...xs) - 5, Math.min(...ys) - 5, Math.max(...xs) + 5, Math.max(...ys) + 5]; };
     await Promise.all(blocks.map(async (b) => {
-      const sources = [];
-      const images = [];
-      for (const d of b.cand) {
-        const crop = cropFor(d, b.corners, hf, zmin, zmax);
-        if (!crop) continue;
-        const gsdImg = Math.max(1e-3, (d.im.C[2] - r.groundZ) / d.K.f);
-        const sc = Math.min(1, (gsdImg / pixel) * 1.25);
-        sources.push({ id: d.im.id, file: this.files.get(d.im.id), sx: crop[0], sy: crop[1], sw: crop[2], sh: crop[3], dw: Math.max(2, Math.round(crop[2] * sc)), dh: Math.max(2, Math.round(crop[3] * sc)) });
-        images.push({ id: d.im.id, K: d.K, R: d.im.R, C: d.im.C, rad: d.im.rad, penalty: d.penalty });
-      }
-      if (!images.length) return;
-      const sb = surfBounds(b.corners);
-      const job = {
-        z, px0: b.px0, py0: b.py0, w: b.size, h: b.size, frame: { lat0: frame.lat0, lon0: frame.lon0, h0: frame.h0 },
-        surface: subSurface(r.surface, sb[0], sb[1], sb[2], sb[3]), beta: r.beta, images,
-        mask: r.coverage ? subSurface(r.coverage, sb[0], sb[1], sb[2], sb[3]) : null,
-        labels: subSeams(this.seams, sb[0], sb[1], sb[2], sb[3]),
-        opts: { blend: P.blend, sharp: P.sharp, interp: P.interp, margin, levels: 5, trim: RO.edges !== 'all', gapColor: RO.gaps === 'color' ? hexRGB(RO.gapColor) : null, seamSoft: P.seamSoft },
-      };
-      const res = await this.pool.run('render', { job, sources, z, tx0: b.bx * BT, ty0: b.by * BT, nx: BT, ny: BT, down: 2, format: P.format, quality: P.quality });
-      for (const t of res.tiles) {
-        if (t.blob) this.store.set(t.z, t.x, t.y, t.blob);
-        if (t.gap) gapTiles.add(t.x + ',' + t.y);
-      }
+      for (const g of await this.renderBlock(ctx, b)) gapTiles.add(g);
       this.progress({ stage: 'render', f: ++done / blocks.length });
     }));
     this.checkCancel();
@@ -417,6 +404,205 @@ export class Project {
     this.pool.recycle();
     this.stage = 'rendered';
     return this.map;
+  }
+
+  /**
+   * Photo crops and render job for a window of the map: px0, py0, w, h in pixels at zoom z, corners
+   * its outline in ENU (with any blending margin). only: just this photo, as it alone shows the window.
+   */
+  windowJob(ctx, { corners, px0, py0, w, h, z, pixel }, cand, { only = null, opts = {} } = {}) {
+    const r = this.recon, { P, RO, frame, hf, zmin, zmax } = ctx;
+    const sources = [], images = [];
+    for (const d of cand) {
+      if (only != null && d.im.id !== only) continue;
+      const crop = cropFor(d, corners, hf, zmin, zmax);
+      if (!crop) continue;
+      const gsdImg = Math.max(1e-3, (d.im.C[2] - r.groundZ) / d.K.f);
+      const sc = Math.min(1, (gsdImg / pixel) * 1.25);
+      sources.push({ id: d.im.id, file: this.files.get(d.im.id), sx: crop[0], sy: crop[1], sw: crop[2], sh: crop[3], dw: Math.max(2, Math.round(crop[2] * sc)), dh: Math.max(2, Math.round(crop[3] * sc)) });
+      images.push({ id: d.im.id, K: d.K, R: d.im.R, C: d.im.C, rad: d.im.rad, penalty: d.penalty });
+    }
+    if (!images.length) return null;
+    const sb = surfBounds(corners);
+    const job = {
+      z, px0, py0, w, h, frame: { lat0: frame.lat0, lon0: frame.lon0, h0: frame.h0 },
+      surface: subSurface(r.surface, sb[0], sb[1], sb[2], sb[3]), beta: r.beta, images,
+      mask: r.coverage ? subSurface(r.coverage, sb[0], sb[1], sb[2], sb[3]) : null,
+      labels: only == null ? subSeams(this.seams, sb[0], sb[1], sb[2], sb[3]) : null,
+      opts: { blend: P.blend, sharp: P.sharp, interp: P.interp, margin: ctx.margin, levels: 5, trim: RO.edges !== 'all', gapColor: RO.gaps === 'color' ? hexRGB(RO.gapColor) : null, seamSoft: P.seamSoft, ...opts },
+    };
+    return { job, sources };
+  }
+
+  /** Render one block into tiles at the map zoom and two levels below; returns tiles with gaps ("x,y"). */
+  async renderBlock(ctx, b) {
+    const wj = this.windowJob(ctx, { corners: b.corners, px0: b.px0, py0: b.py0, w: b.size, h: b.size, z: ctx.z, pixel: ctx.pixel }, b.cand);
+    if (!wj) return [];
+    const res = await this.pool.run('render', { ...wj, z: ctx.z, tx0: b.bx * ctx.BT, ty0: b.by * ctx.BT, nx: ctx.BT, ny: ctx.BT, down: 2, format: ctx.P.format, quality: ctx.P.quality });
+    const gaps = [];
+    for (const t of res.tiles) {
+      if (t.blob) this.store.set(t.z, t.x, t.y, t.blob);
+      if (t.gap) gaps.push(t.x + ',' + t.y);
+    }
+    return gaps;
+  }
+
+  // ---------------- choosing the photo for a spot by hand ----------------
+
+  /** Whether the map can be edited by hand: it has placed seams and is still in memory. */
+  get canEditSeams() { return !!(this.seams && this.rctx && this.map && this.stage === 'rendered'); }
+
+  /** Photos that see the ground at (E, N), best view first, and the one the map uses there now. */
+  spotCandidates(E, N) {
+    const ctx = this.rctx, Z = ctx.hf(E, N);
+    const out = [];
+    for (const d of ctx.info) {
+      const { im, K } = d;
+      if (!im.C || !im.R) continue;
+      const p = project(K, im.R, im.C, E, N, Z, d.r2);
+      const inset = Math.max(2, K.w * 0.03);
+      if (!p || Math.min(p[0], K.w - p[0], p[1], K.h - p[1]) < inset) continue;
+      out.push({ id: im.id, name: im.name, cost: Math.hypot(E - im.C[0], N - im.C[1]) / Math.max(1, im.C[2] - Z) + d.penalty });
+    }
+    out.sort((a, b) => a.cost - b.cost);
+    const ids = new Int32Array(16), w = new Float64Array(16);
+    let current = null, best = 0;
+    const m = this.seams ? seamShare(this.seams, E, N, ids, w) : 0;
+    for (let k = 0; k < m; k++) if (w[k] > best) { best = w[k]; current = ids[k]; }
+    return { photos: out.slice(0, 8), current };
+  }
+
+  /**
+   * Previews of the spot: the map as it is ('now') and each candidate photo on its own, size×size
+   * pixels covering about 5R metres. onEach(id | 'now', blob) is called as each one is ready.
+   */
+  async spotPreviews(E, N, R, ids, onEach, size = 192) {
+    const ctx = this.rctx, F = ctx.frame;
+    const g = F.toGeodetic(E, N, F.h0);
+    const mpp0 = 156543.03392 * Math.cos((g[0] * Math.PI) / 180);
+    const zp = Math.min(ctx.z, Math.max(ctx.z - 6, Math.round(Math.log2((mpp0 * size) / (5 * R)))));
+    const [cx, cy] = lonLatToPx(g[1], g[0], zp);
+    const px0 = Math.round(cx - size / 2), py0 = Math.round(cy - size / 2), pixel = mpp0 / 2 ** zp;
+    const win = (margin) => ({ corners: winCorners(px0, py0, size, zp, margin, F), px0, py0, w: size, h: size, z: zp, pixel });
+    const cand = ctx.info.filter((d) => d.im.footprint);
+    this.pool.limit('preview', this.mobile ? 1 : 3);
+    const jobs = [['now', this.windowJob(ctx, win(ctx.margin), cand)]];
+    for (const id of ids) jobs.push([id, this.windowJob(ctx, win(0), cand, { only: id, opts: { blend: 'feather', trim: false, gapColor: null, margin: 0 } })]);
+    await Promise.all(jobs.map(async ([key, wj]) => {
+      if (!wj) { onEach(key, null); return; }
+      try { onEach(key, await this.pool.run('preview', wj)); } catch { onEach(key, null); }
+    }));
+    return { z: zp, px0, py0, pixel };
+  }
+
+  /**
+   * Use photo `id` within R metres of (E, N). The cells there are pinned to the photo; around them,
+   * a ring as wide again is solved afresh so the new border also runs where the photos agree.
+   * Returns { changed } (cells that changed). The edit is kept for later builds of the same map.
+   */
+  async applySeamEdit(edit, { render = true, record = true, undo = record } = {}) {
+    const S = this.seams, ctx = this.rctx, r = this.recon;
+    const { E, N, R, id } = edit;
+    const d0 = ctx.info.find((d) => d.im.id === id);
+    if (!S || !d0) return { changed: 0 };
+    const cell = S.cell, outer = R + Math.max(R, 6 * cell);
+    const i0 = Math.max(0, Math.floor((E - outer - S.x0) / cell) - 1), i1 = Math.min(S.w - 1, Math.ceil((E + outer - S.x0) / cell) + 1);
+    const j0 = Math.max(0, Math.floor((N - outer - S.y0) / cell) - 1), j1 = Math.min(S.h - 1, Math.ceil((N + outer - S.y0) / cell) + 1);
+    if (i1 < i0 || j1 < j0) return { changed: 0 };
+    const w = i1 - i0 + 1, h = j1 - j0 + 1;
+    const grid = { x0: S.x0 + i0 * cell, y0: S.y0 + j0 * cell, cell, w, h };
+    const before = new Uint16Array(w * h);
+    for (let j = 0; j < h; j++) before.set(S.ids.subarray((j0 + j) * S.w + i0, (j0 + j) * S.w + i0 + w), j * w);
+    // inside R: the chosen photo; beyond the ring and on the border: as now; in between: free
+    const pin = new Int32Array(w * h).fill(-1);
+    for (let j = 0; j < h; j++) for (let i = 0; i < w; i++) {
+      const k = j * w + i, dist = Math.hypot(grid.x0 + (i + 0.5) * cell - E, grid.y0 + (j + 0.5) * cell - N);
+      if (dist <= R) pin[k] = id;
+      else if ((dist > outer || i === 0 || j === 0 || i === w - 1 || j === h - 1) && before[k] !== 65535) pin[k] = before[k];
+    }
+    const ids = new Set(before); ids.delete(65535); ids.add(id);
+    const infoById = new Map(ctx.info.map((d) => [d.im.id, d]));
+    const sub = subSurface(r.surface, grid.x0 - 5, grid.y0 - 5, grid.x0 + w * cell + 5, grid.y0 + h * cell + 5);
+    const photos = (await Promise.all([...ids].map(async (pid) => {
+      const d = infoById.get(pid), pr = this.prep.get(pid);
+      if (!d || !pr || !d.im.footprint) return null;
+      const res = await this.pool.run('seamSamples', {
+        grid, surface: sub, im: { id: pid, K: d.K, R: d.im.R, C: d.im.C, rad: d.im.rad, penalty: d.penalty, footprint: d.im.footprint },
+        beta: r.beta, grey: pr.grey, gw: pr.w, gh: pr.h,
+      });
+      return res.idx.length ? res : null;
+    }))).filter(Boolean);
+    if (!photos.some((ph) => ph.id === id)) return { changed: 0 };
+    const transfer = photos.flatMap((ph) => [ph.idx.buffer, ph.cost.buffer, ph.samp.buffer]);
+    const after = await this.pool.run('seams', { grid, photos, opts: { K: Math.min(16, photos.length), init: before, pin } }, transfer);
+    let changed = 0, bi0 = Infinity, bj0 = Infinity, bi1 = -Infinity, bj1 = -Infinity;
+    for (let j = 0; j < h; j++) for (let i = 0; i < w; i++) {
+      const k = j * w + i;
+      if (after[k] === 65535 || after[k] === before[k]) continue;
+      S.ids[(j0 + j) * S.w + i0 + i] = after[k];
+      changed++;
+      bi0 = Math.min(bi0, i0 + i); bi1 = Math.max(bi1, i0 + i); bj0 = Math.min(bj0, j0 + j); bj1 = Math.max(bj1, j0 + j);
+    }
+    if (!changed) return { changed: 0 };
+    if (undo) this.seamUndo.push({ i0, j0, w, h, before, edit });
+    if (record) {
+      this.seamEdits.push(edit);
+      this.log(`Used ${d0.im.name} within ${Math.round(R * 2)} m of the chosen spot (${changed.toLocaleString()} cells changed).`);
+    }
+    if (render) await this.rerenderCells(bi0, bj0, bi1, bj1);
+    return { changed };
+  }
+
+  /** Undo the last photo choice. */
+  async undoSeamEdit() {
+    const u = this.seamUndo.pop();
+    if (!u || !this.seams) return false;
+    const S = this.seams;
+    let bi0 = Infinity, bj0 = Infinity, bi1 = -Infinity, bj1 = -Infinity;
+    for (let j = 0; j < u.h; j++) for (let i = 0; i < u.w; i++) {
+      const k = (u.j0 + j) * S.w + u.i0 + i, v = u.before[j * u.w + i];
+      if (S.ids[k] === v) continue;
+      S.ids[k] = v;
+      bi0 = Math.min(bi0, u.i0 + i); bi1 = Math.max(bi1, u.i0 + i); bj0 = Math.min(bj0, u.j0 + j); bj1 = Math.max(bj1, u.j0 + j);
+    }
+    const at = this.seamEdits.lastIndexOf(u.edit);
+    if (at >= 0) this.seamEdits.splice(at, 1);
+    if (bi1 >= bi0) await this.rerenderCells(bi0, bj0, bi1, bj1);
+    return true;
+  }
+
+  /** Render again the blocks that seam cells i0..i1 × j0..j1 reach, then the levels below them. */
+  async rerenderCells(i0, j0, i1, j1) {
+    const S = this.seams, ctx = this.rctx, F = ctx.frame, { z, BT, P, RO } = ctx;
+    // a cell's photo reaches two cells further (the vote that smooths the borders)
+    const xs = [S.x0 + (i0 - 2) * S.cell, S.x0 + (i1 + 3) * S.cell], ys = [S.y0 + (j0 - 2) * S.cell, S.y0 + (j1 + 3) * S.cell];
+    let px0 = Infinity, py0 = Infinity, px1 = -Infinity, py1 = -Infinity;
+    for (const x of xs) for (const y of ys) {
+      const g = F.toGeodetic(x, y, F.h0), [px, py] = lonLatToPx(g[1], g[0], z);
+      px0 = Math.min(px0, px); px1 = Math.max(px1, px); py0 = Math.min(py0, py); py1 = Math.max(py1, py);
+    }
+    const m = ctx.margin + 1, size = BT * 256;
+    const bx0 = Math.floor((px0 - m) / size), bx1 = Math.floor((px1 + m) / size), by0 = Math.floor((py0 - m) / size), by1 = Math.floor((py1 + m) / size);
+    const blocks = ctx.blocks.filter((b) => b.bx >= bx0 && b.bx <= bx1 && b.by >= by0 && b.by <= by1);
+    const gaps = new Set();
+    this.stage = 'editing';
+    try {
+      await Promise.all(blocks.map(async (b) => { for (const g of await this.renderBlock(ctx, b)) gaps.add(g); }));
+      // the overview tiles above them
+      let keys = new Map(blocks.map((b) => [b.bx + ',' + b.by, [b.bx, b.by]]));
+      for (let L = z - 2; L > this.map.minZ; L--) {
+        const parents = new Map();
+        for (const [x, y] of keys.values()) parents.set((x >> 1) + ',' + (y >> 1), [x >> 1, y >> 1]);
+        await Promise.all([...parents.values()].map(async ([px, py]) => {
+          const children = [[0, 0], [1, 0], [0, 1], [1, 1]].map(([dx, dy]) => this.store.get(L, 2 * px + dx, 2 * py + dy));
+          const blob = await this.pool.run('pyramid', { children, format: P.format, quality: P.quality });
+          if (blob) this.store.set(L - 1, px, py, blob);
+        }));
+        keys = parents;
+      }
+      if (gaps.size && RO.gaps === 'fill') await this.fillGaps(gaps, P);
+    } finally { this.stage = 'rendered'; }
+    return blocks.length;
   }
 
   /** Overviews below the block levels, down to where the map fits in one or two tiles. */
@@ -533,6 +719,14 @@ function plainDataset(ds) {
 }
 
 /** Full-res pixel rectangle of a photo needed for a block (projected corners/edges at min and max height). */
+const surfBounds = (cs) => { const xs = cs.map((c) => c[0]), ys = cs.map((c) => c[1]); return [Math.min(...xs) - 5, Math.min(...ys) - 5, Math.max(...xs) + 5, Math.max(...ys) + 5]; };
+
+/** Outline in ENU of a size×size pixel window at zoom z, widened by margin pixels. */
+function winCorners(px0, py0, size, z, margin, frame) {
+  return [[px0 - margin, py0 - margin], [px0 + size + margin, py0 - margin], [px0 + size + margin, py0 + size + margin], [px0 - margin, py0 + size + margin]]
+    .map(([x, y]) => { const g = pxToLonLat(x, y, z); return frame.toENU(g[1], g[0], frame.h0).slice(0, 2); });
+}
+
 function cropFor(d, corners, hf, zmin, zmax) {
   const { im, K, r2 } = d;
   let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity, n = 0;
