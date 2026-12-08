@@ -79,7 +79,7 @@ export function analyse(ds, prep) {
     if (same) cur.push(im); else { if (cur.length >= 2) lines.push(cur); cur = [im]; }
   }
   if (cur.length >= 2) lines.push(cur);
-  const fronts = [];
+  const fronts = [], steps = [], offs = [];
   const lineInfo = lines.map((ln) => {
     const a = ln[0], b = ln[ln.length - 1];
     const dir = [b.C0[0] - a.C0[0], b.C0[1] - a.C0[1]];
@@ -90,6 +90,7 @@ export function analyse(ds, prep) {
       const step = Math.abs((q.C0[0] - p.C0[0]) * u[0] + (q.C0[1] - p.C0[1]) * u[1]);
       const ext = extentAlong(p.footprint, u);
       if (ext > 0) fronts.push(Math.max(0, 1 - step / ext));
+      if (step > 0.05) steps.push(step);
     }
     const mid = ln[Math.floor(ln.length / 2)];
     return { ims: ln, u, nrm, c: [(a.C0[0] + b.C0[0]) / 2, (a.C0[1] + b.C0[1]) / 2], len: L, width: extentAlong(mid.footprint, nrm), angle: Math.atan2(u[0], u[1]) };
@@ -104,11 +105,15 @@ export function analyse(ds, prep) {
       const along = Math.abs((lj.c[0] - li.c[0]) * li.u[0] + (lj.c[1] - li.c[1]) * li.u[1]);
       if (off > 1 && along < (li.len + lj.len) / 2 + li.width && off < best) best = off;
     }
-    if (isFinite(best) && li.width > 0) sides.push(Math.max(0, 1 - best / li.width));
+    if (isFinite(best) && li.width > 0) { sides.push(Math.max(0, 1 - best / li.width)); offs.push(best); }
   }
+  // parallax at seams: neighbouring photos taken B metres apart from height H see a thing h metres
+  // tall about h·B/H apart, so it can look broken where they meet. Only overlap changes B/H.
   const overlap = {
     front: fronts.length ? median(fronts) : null, frontLow: fronts.length ? quantile(fronts, 0.1) : null,
     side: sides.length ? median(sides) : null, lines: lines.length,
+    frontShift: steps.length && aglMed > 1 ? median(steps) / aglMed : null,
+    sideShift: offs.length && aglMed > 1 ? median(offs) / aglMed : null,
   };
 
   // ---- coverage: how many photos see each ground cell ----
@@ -128,6 +133,16 @@ export function analyse(ds, prep) {
     else if (overlap.side < 0.6) advice.push({ level: 'warn', text: `Side overlap is about ${pct(overlap.side)}; 65–75% is recommended.` });
     else advice.push({ level: 'ok', text: `Side overlap about ${pct(overlap.side)} — good.` });
   } else if (lines.length <= 1 && n > 4) advice.push({ level: 'info', text: 'Photos look like a single line or freehand capture; parallel lines with 65–75% side overlap give the best maps.' });
+  if (overlap.sideShift != null || overlap.frontShift != null) {
+    const cm = (x) => `${Math.round(x * 100)} cm`;
+    const worst = Math.max(overlap.sideShift ?? 0, overlap.frontShift ?? 0);
+    const parts = [overlap.sideShift != null && `${cm(overlap.sideShift)} between photos on neighbouring flight lines`, overlap.frontShift != null && `${cm(overlap.frontShift)} between photos along a line`].filter(Boolean).join(' and ');
+    advice.push({
+      level: worst > 0.35 ? 'warn' : 'info',
+      text: `Raised things shift between neighbouring photos: something 1 m tall (a fence, a car roof) moves about ${parts}, so it can look broken where a seam crosses it. ` +
+        (worst > 0.35 ? 'Next time, more overlap (80% side) reduces this; flying higher does not. ' : '') + 'You can choose the photo for a spot after building the map.',
+    });
+  }
   if (coverage.share5 != null) {
     const txt = `${pct(coverage.share5)} of the area is seen by 5+ photos (median ${coverage.median}).`;
     advice.push({ level: coverage.share5 < 0.5 ? 'warn' : 'ok', text: txt });

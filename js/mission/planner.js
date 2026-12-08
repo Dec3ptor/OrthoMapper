@@ -135,6 +135,15 @@ export function planMission(area, p) {
   }
   if (pattern === 'oblique') advice.push({ level: 'info', text: `Camera tilted to ${pitch}°: lines run ${Math.round(p.height * Math.tan((90 + pitch) * DEG))} m past the area so its edges are seen from all four sides. Good for 3D models; for a flat map, a grid at -90° is sharper.` });
   if (!orbit && (p.front < 0.7 || p.side < 0.6)) advice.push({ level: 'warn', text: 'Low overlap: 75–80% front and 65–75% side give much better maps (more over trees).' });
+  if (!orbit) {
+    // parallax at seams: photos B apart from height H see a thing h tall about h·B/H apart
+    const side = lineSpacing / p.height, front = photoSpacing / p.height, cm = (x) => Math.round(x * 100);
+    advice.push({
+      level: side > 0.35 ? 'warn' : 'info',
+      text: `Where photos meet, something 1 m tall (a fence, a car roof) shifts about ${cm(side)} cm between lines and ${cm(front)} cm along them, so raised things can look broken at a seam. ` +
+        (side > 0.35 ? `For sites with fences, posts or buildings, ${Math.ceil((1 - (0.3 * p.height) / fp.across) * 100 / 5) * 5}% side overlap brings it to about 30 cm. ` : '') + 'Flying higher does not reduce it; only more overlap does.',
+    });
+  }
   if (!terrain) advice.push({ level: 'info', text: 'Heights are relative to the take-off point and do not follow terrain. On slopes, turn on "Follow the ground", take off from the highest point, or raise the height.' });
 
   // split into missions
