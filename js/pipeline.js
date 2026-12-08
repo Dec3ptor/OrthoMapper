@@ -2,7 +2,7 @@
 // bundle adjustment -> map rendering -> tile pyramid. Heavy work runs in the worker pool.
 import { parseJpegMeta, normalizeMeta } from './exif.js';
 import { parseLog } from './logs.js';
-import { buildDataset, computeFootprints, findPairs, enabledImages } from './dataset.js';
+import { buildDataset, computeFootprints, findPairs, enabledImages, pairMap } from './dataset.js';
 import { Pool, mapLimit } from './pool.js';
 import { TileStore } from './tiles.js';
 import { LocalFrame, zoomForGsd, lonLatToPx, pxToLonLat, mercPixelSize, clipConvex, polygonAreaXY } from './geo.js';
@@ -10,6 +10,8 @@ import { project, validR2 } from './camera.js';
 import { heightFn, subSurface } from './surface.js';
 import { analyse } from './analysis.js';
 import { median } from './linalg.js';
+
+const DEG = Math.PI / 180;
 
 export const PRESETS = {
   draft: {
@@ -136,6 +138,7 @@ export class Project {
   async align(preset) {
     this.cancelled = false;
     const ds = this.ds;
+    await this.checkHeadings();
     computeFootprints(ds, ds.groundZ);
     const pairs = findPairs(ds, {});
     const ims = enabledImages(ds);
@@ -143,16 +146,20 @@ export class Project {
     const t0 = performance.now();
     let done = 0;
     const results = [];
-    await Promise.all(pairs.map(async (p) => {
+    const matchOne = async (p) => {
       const a = ds.images[p.i], b = ds.images[p.j];
       const pa = this.prep.get(a.id), pb = this.prep.get(b.id);
-      if (!pa || !pb) return;
+      if (!pa || !pb) return null;
       const cam = { KI: ds.cameras[a.cam].K, RI: a.R, CI: a.C, sI: pa.s, KJ: ds.cameras[b.cam].K, RJ: b.R, CJ: b.C, sJ: pb.s, groundZ: ds.groundZ };
       const r = await this.pool.run('match', {
         I: { grey: pa.grey, w: pa.w, h: pa.h, kp: pa.kp }, J: { grey: pb.grey, w: pb.w, h: pb.h }, cam,
         opts: { priorErrPx: 4 / (a.gsd / pa.s) },
       });
-      if (r.n) results.push({ i: p.i, j: p.j, matches: r.matches });
+      return r.n ? { i: p.i, j: p.j, matches: r.matches } : null;
+    };
+    await Promise.all(pairs.map(async (p) => {
+      const r = await matchOne(p);
+      if (r) results.push(r);
       this.progress({ stage: 'match', f: ++done / pairs.length });
     }));
     this.checkCancel();
@@ -182,6 +189,83 @@ export class Project {
     this.log(`Aligned ${r.aligned} of ${ims.length} photos, reprojection error ${r.rms.toFixed(2)} px; GPS corrections median ${r.gpsResidualMedian.toFixed(1)} m.`, r.unconnected ? 'warn' : 'ok');
     this.stage = 'aligned';
     return r;
+  }
+
+  /**
+   * Check each flight line's heading against the photos. Consecutive photos on a line overlap, and
+   * the direction the picture moves between them, compared with the GPS track, gives the camera's
+   * heading. Some drones record a heading that is wrong by up to 180° (a line flown backwards, the
+   * gimbal yaw of an older aircraft, a missing value); the guided matcher would then look in the
+   * wrong place. Lines whose heading is off by more than 15° are turned to match the photos.
+   */
+  async checkHeadings() {
+    const ds = this.ds;
+    const ims = enabledImages(ds).filter((im) => this.prep.has(im.id) && im.C && im.R);
+    ims.sort((a, b) => (a.meta?.time ?? 0) - (b.meta?.time ?? 0) || a.name.localeCompare(b.name, undefined, { numeric: true }));
+    const N = ims.length;
+    if (N < 3) return;
+    const ad = (x) => { x %= 2 * Math.PI; return x > Math.PI ? x - 2 * Math.PI : x < -Math.PI ? x + 2 * Math.PI : x; };
+    const course = [];
+    for (let k = 0; k + 1 < N; k++) course.push(Math.atan2(ims[k + 1].C[1] - ims[k].C[1], ims[k + 1].C[0] - ims[k].C[0]));
+    // pair k links photos k and k+1 into one line: headings agree and the track runs straight on
+    const link = course.map((c, k) => {
+      const a = ims[k], b = ims[k + 1];
+      if (a.yawKnown && b.yawKnown && Math.abs(ad((a.ypr0.yaw - b.ypr0.yaw) * DEG)) > 20 * DEG) return false;
+      if (Math.hypot(b.C[0] - a.C[0], b.C[1] - a.C[1]) < 0.5) return false;
+      return (k > 0 && Math.abs(ad(c - course[k - 1])) < 30 * DEG) || (k + 1 < course.length && Math.abs(ad(c - course[k + 1])) < 30 * DEG);
+    });
+    const K = (im) => ds.cameras[im.cam].K;
+    const predShift = (a, b, Ra, Rb) => {
+      const pa = this.prep.get(a.id), pb = this.prep.get(b.id);
+      const map = pairMap(K(a), Ra, a.C, pa.s, K(b), Rb, b.C, pb.s, ds.groundZ);
+      const cx = pa.w / 2, cy = pa.h / 2, q = map.ij(cx, cy);
+      return q ? [q[0] - cx, q[1] - cy] : null;
+    };
+    const meas = await mapLimit(course.map((_, k) => k), 4, async (k) => {
+      if (!link[k]) return null;
+      const a = ims[k], b = ims[k + 1], pa = this.prep.get(a.id), pb = this.prep.get(b.id);
+      const m = await this.pool.run('shift', { I: { grey: pa.grey, w: pa.w, h: pa.h }, J: { grey: pb.grey, w: pb.w, h: pb.h } });
+      if (!m || !(m.ratio >= 1.6)) return null;
+      const p = predShift(a, b, a.R, b.R);
+      if (!p) return null;
+      const lp = Math.hypot(p[0], p[1]), lm = Math.hypot(m.dx, m.dy);
+      if (lp < 8 || lm < 8 || lm / lp > 3 || lm / lp < 1 / 3) return null;
+      return { k, d: ad(Math.atan2(m.dy, m.dx) - Math.atan2(p[1], p[0])), w: m.ratio, m };
+    });
+    this.checkCancel();
+    // which way yawRotate turns the picture (fixed by the conventions; find it on the strongest pair)
+    const strong = meas.filter(Boolean).sort((x, y) => y.w - x.w)[0];
+    if (!strong) return;
+    const sgn = (() => {
+      const a = ims[strong.k], b = ims[strong.k + 1], deg = (strong.d * 180) / Math.PI;
+      const err = (s) => { const p = predShift(a, b, yawRotate(a.R, s * deg), yawRotate(b.R, s * deg)); return p ? Math.abs(ad(Math.atan2(strong.m.dy, strong.m.dx) - Math.atan2(p[1], p[0]))) : Infinity; };
+      return err(1) <= err(-1) ? 1 : -1;
+    })();
+    // lines = runs of linked photos; each gets the weighted circular median of its pairs
+    let fixed = 0, lines = 0;
+    const offs = [];
+    for (let k0 = 0; k0 < N;) {
+      let k1 = k0;
+      while (k1 < N - 1 && link[k1]) k1++;
+      const ms = meas.slice(k0, k1).filter(Boolean);
+      const wsum = ms.reduce((s2, m) => s2 + m.w, 0);
+      if (ms.length && (wsum >= 3 || ms.length >= 2)) {
+        let best = 0, bestC = Infinity;
+        for (const c of ms) { const cost = ms.reduce((s2, m) => s2 + m.w * Math.abs(ad(m.d - c.d)), 0); if (cost < bestC) { bestC = cost; best = c.d; } }
+        const deg = (best * 180) / Math.PI;
+        if (Math.abs(deg) > 15) {
+          for (let k = k0; k <= k1; k++) {
+            const im = ims[k];
+            im.R = yawRotate(im.R, sgn * deg); im.R0 = im.R.slice();
+            im.sigmaRot = { ...im.sigmaRot, yaw: 8 }; im.yawKnown = true; im.headingFix = deg;
+            fixed++;
+          }
+          lines++; offs.push(Math.round(deg));
+        }
+      }
+      k0 = k1 + 1;
+    }
+    if (fixed) this.log(`Heading check: turned ${fixed} photo(s) on ${lines} flight line(s) by ${[...new Set(offs)].map((d) => (d > 0 ? '+' : '') + d + '°').join(', ')} to match the photos (the recorded heading was wrong).`, 'warn');
   }
 
   /** Output zoom for a preset (or an explicit zoom). */
@@ -325,4 +409,13 @@ function cropFor(d, corners, hf, zmin, zmax) {
   x1 = Math.min(K.w, Math.ceil(x1 + pad)); y1 = Math.min(K.h, Math.ceil(y1 + pad));
   if (x1 - x0 < 4 || y1 - y0 < 4) return null;
   return [x0, y0, x1 - x0, y1 - y0];
+}
+
+/** Turn a camera (R: world→camera, row-major) about the vertical axis by `deg` degrees. */
+export function yawRotate(R, deg) {
+  const a = (deg * Math.PI) / 180, c = Math.cos(a), s = Math.sin(a);
+  const M = [c, -s, 0, s, c, 0, 0, 0, 1];
+  const out = new Array(9);
+  for (let r = 0; r < 3; r++) for (let k = 0; k < 3; k++) out[r * 3 + k] = R[r * 3] * M[k] + R[r * 3 + 1] * M[3 + k] + R[r * 3 + 2] * M[6 + k];
+  return out;
 }

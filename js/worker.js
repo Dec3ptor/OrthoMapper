@@ -1,6 +1,6 @@
 // Worker entry point: heavy jobs run here so the page stays responsive.
 import { rgbaToGray, buildPyramid, detectCorners, sharpnessScore, exposureStats } from './imgproc.js';
-import { matchPair } from './match.js';
+import { matchPair, imageShift } from './match.js';
 import { reconstruct } from './recon.js';
 import { computeFootprints, enabledImages, pairMap } from './dataset.js';
 import { buildSurface, fitPlane } from './surface.js';
@@ -10,7 +10,7 @@ import { downsampleRGBA, encodeTile, decodeTile } from './tiles.js';
 import { deflateTile } from './tiff.js';
 
 const handlers = {
-  prep, match, recon, render, pyramid, tiffTile,
+  prep, match, shift, recon, render, pyramid, tiffTile,
 };
 
 self.onmessage = async (e) => {
@@ -66,6 +66,18 @@ async function prep({ file, mw, mh, kpCell = 40, perCell = 2, thumb = 200 }) {
   const thumbBlob = await tc.convertToBlob({ type: 'image/jpeg', quality: 0.8 });
   bmp.close();
   return { result: { grey, w: mw, h: mh, kp, expo, sharp, energy, decodedW: W, decodedH: H, thumb: thumbBlob }, transfer: [grey.buffer] };
+}
+
+/** Plain image-to-image shift of two photos (phase correlation at a few coarse levels; best peak wins). */
+function shift({ I, J }) {
+  const pI = buildPyramid(I.grey, I.w, I.h), pJ = buildPyramid(J.grey, J.w, J.h);
+  let best = null;
+  for (const L of [2, 3, 4]) {
+    if (L >= pI.length || L >= pJ.length) break;
+    const m = imageShift(pI, pJ, L);
+    if (!best || m.ratio > best.ratio) best = { dx: m.dx, dy: m.dy, ratio: m.ratio, peak: m.peak, L };
+  }
+  return { result: best };
 }
 
 function match({ I, J, cam, opts }) {

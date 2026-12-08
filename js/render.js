@@ -89,6 +89,10 @@ export function renderChunk(job, pixels) {
   const sample = opts.interp === 'bicubic' ? sampleBicubicRGB : sampleBilinearRGB;
   const U = new Float64Array(n), V = new Float64Array(n), FU = new Float64Array(n), FV = new Float64Array(n);
   const Cst = new Float64Array(n), Tp = new Float64Array(n);
+  const CR = new Float64Array(n), CG = new Float64Array(n), CB = new Float64Array(n), WB = new Float64Array(n);
+  // colour agreement between two samples: 1 when equal, falling off over ~opts.agree grey levels
+  const s2 = 2 * (opts.agree ?? 24) ** 2;
+  const agree = (dr, dg, db) => Math.exp(-(dr * dr + dg * dg + db * db) / (3 * s2));
   const rgb = new Float64Array(3), f = new Float64Array(NPHI);
   // per-pixel ground coordinates (kept for the multi-band pass)
   const PE = multiband ? new Float64Array(W * H) : null, PN = multiband ? new Float64Array(W * H) : null, PZ = multiband ? new Float32Array(W * H) : null;
@@ -123,16 +127,33 @@ export function renderChunk(job, pixels) {
         bestIdx[pidx] = best; PE[pidx] = E; PN[pidx] = N; PZ[pidx] = Z;
         continue;
       }
-      let sr = 0, sg = 0, sb = 0, sw = 0;
+      // candidate colours (radiometrically corrected) and their seam weights
+      let m = 0;
       for (let i = 0; i < n; i++) {
         if (!(Tp[i] > 0)) continue;
         const dc = Cst[i] - cmin;
         if (dc > 12 * tau) continue;
-        const wgt = Tp[i] * Math.exp(-dc / tau);
         const im = imgs[i];
         sample(im.d, im.pw, im.ph, U[i], V[i], rgb);
         const g = correction(im.rad, beta, im.K, im.C, E, N, Z, FU[i], FV[i], f) * (im.gain || 1);
-        sr += wgt * rgb[0] * g; sg += wgt * rgb[1] * g; sb += wgt * rgb[2] * g; sw += wgt;
+        CR[m] = rgb[0] * g; CG[m] = rgb[1] * g; CB[m] = rgb[2] * g; WB[m] = Tp[i] * Math.exp(-dc / tau); m++;
+      }
+      // Photos are averaged only where they agree. Where they show different things (parallax at
+      // trees and buildings the surface model doesn't capture, moving objects), averaging would leave
+      // translucent ghosts: the colour backed by the most weight wins and the others fade out.
+      let ref = 0;
+      if (m > 1) {
+        let bestS = -1;
+        for (let a = 0; a < m; a++) {
+          let s = 0;
+          for (let b = 0; b < m; b++) s += WB[b] * agree(CR[a] - CR[b], CG[a] - CG[b], CB[a] - CB[b]);
+          if (s > bestS) { bestS = s; ref = a; }
+        }
+      }
+      let sr = 0, sg = 0, sb = 0, sw = 0;
+      for (let b = 0; b < m; b++) {
+        const wgt = WB[b] * (b === ref ? 1 : agree(CR[ref] - CR[b], CG[ref] - CG[b], CB[ref] - CB[b]));
+        sr += wgt * CR[b]; sg += wgt * CG[b]; sb += wgt * CB[b]; sw += wgt;
       }
       const o = ((y - margin) * w + (x - margin)) * 4;
       out[o] = sr / sw; out[o + 1] = sg / sw; out[o + 2] = sb / sw; out[o + 3] = 255;
