@@ -86,6 +86,37 @@ Zooming past the finest level does not stretch tiles: the viewer resamples the s
 tile edges (bicubic, or nearest-neighbour with *Show pixels when zoomed in*), so there are no tile seams
 or blurry borders at any magnification.
 
+**Measure and analyse.** After a build, the ruler button at the top left of the map (or *Measure
+and analyse* in the side panel) opens the tools. Tap the map to place points; drag a point to move it,
+*Undo point* takes the last one off, and *Finish* (or a double-click, or Enter) ends the shape.
+
+- **Point**: position (latitude/longitude and easting/northing) and height.
+- **Distance**: length on the map and along the ground, and the height change.
+- **Area and volume**: area, perimeter, area along the ground, and the volume above and below a base.
+  The base can be a plane through the edge of the shape (for a pile on sloping ground), level at the
+  lowest point of the edge (for a pit or a pond), or level at a height you set.
+- **Height profile**: a graph of height along a line, with length, climb, descent, the lowest and
+  highest points and the steepest stretch. Move along the graph and a marker follows on the map.
+  *Cross-sections* adds lines square to the profile at a set spacing and width (like chainages on a
+  road or a bank); an area can have *Transects* across it, evenly spaced, in the direction you choose
+  or across its long side. Each section has its own graph; step through them with the arrows.
+
+Measures are kept with the map, listed in the side panel, and included in the HTML report (with the
+profile graphs). Each can be saved: profiles and sections as CSV (distance, latitude, longitude,
+easting, northing, height), and all measures as GeoJSON.
+
+*Colour the map* shades the map by height (with hill shading), by slope, or by plant health
+(VARI or GLI, two greenness indices from ordinary colour photos: green leaves score high, bare soil
+and paving low; they are not NDVI, which needs a near-infrared camera). Contours can be drawn over
+any of them, at a chosen interval or one picked to suit the site, with every fifth line labelled, and
+saved as DXF (3D polylines, in the map's UTM zone or the GCPs' projection) or GeoJSON.
+
+Heights are relative to the take-off point, or in the GCPs' height system when the map uses GCPs.
+They come from the surface model, which is built from the tie points (on the Brighton Beach test set
+at High, about 8,600 points on a 3.2 m grid), so mounds, banks, buildings and slopes show, but small
+things such as kerbs, pipes and posts do not. Standard smooths the ground more, and Draft treats it
+as flat, so only lengths and areas are offered there.
+
 **Plan a mission**
 
 Draw an area, pick the drone, and start from a preset (quick or detailed 2D map, trees and crops, 3D
@@ -188,6 +219,11 @@ waypoint limit, battery). The *Custom* profile covers other cameras.
   a pipe 1 m off the ground moves about 43 cm between neighbouring flight lines, so it can look broken
   where a join crosses it; at 80% it is about 29 cm. *Check photos* and the planner say how far it is
   for your flight, and *Choose photo for a spot* fixes the places where it shows.
+- **Heights for measuring** come from the tie points, not from matching every pixel, so they are
+  spaced a few metres apart (about 2–5 m, depending on the photos and the quality). Volumes of piles,
+  banks and pits and the shape of slopes are good; features smaller than about twice the grid spacing
+  are smoothed away. Parts of a shape outside the mapped area have guessed heights, and the tools say
+  so.
 - **Memory**: everything runs in the browser. Hundreds of photos are fine on a desktop with 16 GB;
   for very large jobs, build at Standard first. Phones are much tighter: iPhone Safari allows a tab
   about 1.5–3 GB, workers included. On phones the app uses fewer workers, matches fewer photos at
@@ -212,6 +248,10 @@ written as a UTM table with northing first and no header. The coordinate system 
 found from the photos, the first guess in a photo was 177 px out, 10 px after one mark and under a
 pixel after two. After the second build the photos had moved by the offset and the check point was
 within 0.6 cm horizontally and 4 cm vertically.
+
+Measuring was checked on Brighton Beach at High: a distance and an area measured on the map agreed
+with the same points in UTM to 0.04% and 0.07%, and the volume above a level base equalled the area
+times the mean height above it.
 
 ## Development
 

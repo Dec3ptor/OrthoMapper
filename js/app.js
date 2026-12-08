@@ -6,6 +6,7 @@ import { timeOrder, enabledImages } from './dataset.js';
 import * as X from './exports.js';
 import { initPlanner } from './mission/ui.js';
 import { gcpCrsChoices } from './gcp.js';
+import { initTools } from './tools.js';
 
 const L = window.L;
 const $ = (id) => document.getElementById(id);
@@ -282,6 +283,7 @@ function resetResults() {
   project.seams = null; project.seamEdits = []; project.seamUndo = [];
   project.stage = 'files';
   $('cardQuality').hidden = true; $('cardResult').hidden = true;
+  tools.refresh();
 }
 
 function showInputSummary() {
@@ -306,6 +308,7 @@ $('btnClear').addEventListener('click', () => {
   if (orthoLayer) { procLayers.removeLayer(orthoLayer); orthoLayer = null; }
   $('inputSummary').textContent = ''; $('inputActions').hidden = true; $('cardBuild').hidden = true; $('log').innerHTML = '';
   showGcpCard();
+  tools.refresh();
   logLines.length = 0;
 });
 
@@ -504,6 +507,7 @@ mapOptsChanged();
 async function build() {
   if (busy || !project.ds?.ok) return;
   setPicking(false);
+  tools.close();
   setBusy(true);
   const t0 = performance.now();
   try {
@@ -550,6 +554,7 @@ function showResult() {
     (r.gcp?.check?.n ? stat(`check point error (${r.gcp.check.n})`, `${fmt(r.gcp.check.xy * 100, 1)} / ${fmt(r.gcp.check.z * 100, 1)} cm`, r.gcp.check.xy < 0.05 ? 'good' : r.gcp.check.xy < 0.15 ? 'warn' : 'bad') : '');
   $('cardResult').hidden = false;
   updatePickButtons();
+  tools.refresh();
 }
 
 // ---------------- choosing the photo for a spot ----------------
@@ -567,6 +572,8 @@ pickPanel.hidden = true;
 map.getContainer().appendChild(pickPanel);
 L.DomEvent.disableClickPropagation(pickPanel);
 L.DomEvent.disableScrollPropagation(pickPanel);
+// panels redraw on a click (detaching the button), so stop clicks here or Leaflet sees a map tap
+L.DomEvent.on(pickPanel, 'click', L.DomEvent.stopPropagation);
 
 function updatePickButtons() {
   const ok = project.canEditSeams;
@@ -586,6 +593,7 @@ function setPicking(on) {
   picking = on;
   $('map').classList.toggle('picking', on);
   if (on) {
+    tools.close();
     // camera dots would catch the taps
     camsHidden = procLayers.hasLayer(layers.cams);
     if (camsHidden) procLayers.removeLayer(layers.cams);
@@ -740,6 +748,7 @@ gcpPanel.hidden = true;
 map.getContainer().appendChild(gcpPanel);
 L.DomEvent.disableClickPropagation(gcpPanel);
 L.DomEvent.disableScrollPropagation(gcpPanel);
+L.DomEvent.on(gcpPanel, 'click', L.DomEvent.stopPropagation);
 let gcpOpen = null; // { g, pred, sel, zoom, view, seq, urls, thumbs }
 
 function gcpResults() { return new Map((project.recon?.gcp?.points || []).map((p) => [p.name, p])); }
@@ -794,7 +803,8 @@ function drawGcpMarkers() {
     });
     const r = res.get(g.name);
     if (r?.d) m.bindTooltip(`${esc(g.name)}${g.check ? ' (check)' : ''}: ${fmt(Math.hypot(r.d[0], r.d[1]) * 100, 1)} cm horizontal, ${fmt(r.d[2] * 100, 1)} cm vertical`, { direction: 'top', offset: [0, -8] });
-    m.on('click', () => openGcp(g));
+    // while measuring, a tap on a GCP puts the point exactly on it
+    m.on('click', () => { if (tools.drawing) tools.addPoint(m.getLatLng()); else openGcp(g); });
     m.addTo(gcpLayer);
   }
 }
@@ -840,6 +850,7 @@ function gcpRegion(id, source) {
 function openGcp(g) {
   if (!g || busy) { if (busy) toast('Wait for the current job to finish.'); return; }
   setPicking(false);
+  tools.close();
   const main = document.querySelector('main');
   // on phones the panel goes away while marking and comes back after, as it was
   const sheet = gcpOpen ? gcpOpen.sheet : !main.classList.contains('sheet-hidden');
@@ -1061,6 +1072,18 @@ document.querySelectorAll('[data-export]').forEach((btn) => btn.addEventListener
   } catch (e) { report(e); st.textContent = ''; } finally { setBusy(false); }
 }));
 
+// ---------------- measuring and analysing ----------------
+let camsHeldByTools = false;
+const tools = initTools({
+  L, map, getProject: () => project, fmt, esc, toast, report,
+  beforeOpen: () => { setPicking(false); closeGcp(); },
+  // camera dots would catch the taps while drawing
+  onDrawing: (on) => {
+    if (on) { camsHeldByTools = procLayers.hasLayer(layers.cams); if (camsHeldByTools) procLayers.removeLayer(layers.cams); }
+    else { if (camsHeldByTools && $('lyrCams').checked && !picking) layers.cams.addTo(procLayers); camsHeldByTools = false; }
+  },
+});
+
 // ---------------- tabs & layout ----------------
 let planner = null;
 function setTab(tab) {
@@ -1075,6 +1098,7 @@ function setTab(tab) {
     planner?.hide();
     procLayers.addTo(map);
   }
+  tools.setEnabled(tab === 'process');
   localStorage.setItem('om.tab', tab);
 }
 document.querySelectorAll('.tabs button').forEach((b) => b.addEventListener('click', () => setTab(b.dataset.tab)));
@@ -1096,4 +1120,5 @@ window.orthomapper = {
   get project() { return project; },
   map,
   get gcpView() { return gcpOpen?.view ? { ...gcpOpen.view, sel: gcpOpen.sel, source: gcpOpen.pred.source } : null; },
+  tools,
 };

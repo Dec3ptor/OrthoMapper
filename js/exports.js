@@ -20,7 +20,7 @@ export function download(blob, name) {
   setTimeout(() => URL.revokeObjectURL(a.href), 60000);
 }
 
-const baseName = (project) => {
+export const baseName = (project) => {
   const d = project.ds?.images?.[0]?.meta?.time;
   const date = d ? new Date(d).toISOString().slice(0, 10) : 'map';
   return `orthomap_${date}`;
@@ -216,6 +216,7 @@ ${row('Side overlap (median)', a?.overlap.side != null ? `${Math.round(a.overlap
 <h2>Recommendations</h2><ul>${(a?.advice || []).map((x) => `<li class="${x.level}">${esc(x.text)}</li>`).join('')}</ul>
 ${r ? `<h2>Alignment</h2><table>${row('Aligned photos', `${r.aligned} of ${s.usable}`)}${row('Reprojection error (RMS)', `${r.rms.toFixed(2)} px`)}${row('Tie points', r.tracks?.tracks?.toLocaleString?.() ?? '')}${row('GPS correction (median)', `${r.gpsResidualMedian.toFixed(2)} m`)}${row('Lens model', (r.intrinsics || []).map((k) => `${k.key}: f=${k.K.f.toFixed(1)} px, k1=${k.K.k1.toFixed(4)}, k2=${k.K.k2.toFixed(4)}`).join(' | '))}</table>` : ''}
 ${r?.gcp ? gcpTable(r.gcp, esc) : ''}
+${project.measureReport ? project.measureReport() : ''}
 ${m ? `<h2>Map</h2><table>${row('Zoom level', m.z)}${row('Map pixel size', `${(m.pixel * 100).toFixed(2)} cm`)}${row('Quality preset', m.preset)}${row('Tiles', project.store.count)}</table>` : ''}
 ${flagged ? `<h2>Flagged photos</h2><table>${flagged}</table>` : ''}
 <h2>Processing log</h2><ol>${(project.logLines || []).map((l) => `<li>${esc(l)}</li>`).join('')}</ol>

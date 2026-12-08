@@ -144,6 +144,47 @@
         <p id="exportStatus" class="muted small"></p>
       </div>
 
+      <div class="card" id="cardTools" hidden>
+        <h2>Measure and analyse</h2>
+        <div class="tool-btns">
+          <button class="btn" data-tool="point">Point</button>
+          <button class="btn" data-tool="line">Distance</button>
+          <button class="btn" data-tool="area">Area and volume</button>
+          <button class="btn" data-tool="profile">Height profile</button>
+        </div>
+        <p class="muted small">Or use the ruler button on the map. Drag the corners of a measurement to change it; profiles can add cross-sections, areas can add transects.</p>
+        <div id="measList" class="mlist"></div>
+        <div class="row wrap"><button id="btnMeasGeo" class="btn" disabled>Download measurements <small>GeoJSON</small></button></div>
+        <h3>Colour the map</h3>
+        <div class="grid2">
+          <label class="field">Show
+            <select id="anaColour">
+              <option value="">Photos only</option>
+              <option value="height">Height (shaded)</option>
+              <option value="slope">Slope</option>
+              <option value="vari">Plant health (VARI)</option>
+              <option value="gli">Greenness (GLI)</option>
+            </select>
+          </label>
+          <label class="field">Contours
+            <select id="anaContours">
+              <option value="">Off</option>
+              <option value="auto">Automatic</option>
+              <option value="0.1">Every 10 cm</option>
+              <option value="0.25">Every 25 cm</option>
+              <option value="0.5">Every 50 cm</option>
+              <option value="1">Every 1 m</option>
+              <option value="2">Every 2 m</option>
+              <option value="5">Every 5 m</option>
+              <option value="10">Every 10 m</option>
+            </select>
+          </label>
+        </div>
+        <label class="field">Colour opacity <input type="range" id="anaOpacity" min="0.2" max="1" step="0.05" value="0.85"></label>
+        <p id="anaNote" class="muted small"></p>
+        <div class="row wrap"><span class="small muted">Download contours:</span><button id="btnContDxf" class="btn">DXF <small>CAD</small></button><button id="btnContGeo" class="btn">GeoJSON <small>GIS</small></button></div>
+      </div>
+
       <details class="card" id="logCard">
         <summary>Processing log</summary>
         <ol id="log"></ol>
