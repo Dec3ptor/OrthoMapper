@@ -55,7 +55,7 @@ function toast(msg, ms = 4000) {
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => { t.hidden = true; }, ms);
 }
-const STAGES = { metadata: 'Reading photo details', prep: 'Checking photos', match: 'Matching overlapping photos', adjust: 'Aligning photos', render: 'Rendering the map', pyramid: 'Building zoom levels' };
+const STAGES = { metadata: 'Reading photo details', prep: 'Checking photos', match: 'Matching overlapping photos', adjust: 'Aligning photos', seams: 'Placing seams between photos', render: 'Rendering the map', pyramid: 'Building zoom levels' };
 function onProgress({ stage, f }) {
   $('prog').hidden = false;
   $('progLabel').textContent = STAGES[stage] || stage;
@@ -323,7 +323,7 @@ $('btnCancel').addEventListener('click', () => { project.cancel(); addLog('Cance
 
 // ---- map edge and gap options (kept between visits) ----
 const MAPOPTS = 'om.mapopts';
-function mapOpts() { return { edges: $('optEdges').value, gaps: $('optGaps').value, gapColor: $('optGapColor').value }; }
+function mapOpts() { return { edges: $('optEdges').value, gaps: $('optGaps').value, gapColor: $('optGapColor').value, seams: $('optSeams').checked }; }
 function mapOptsChanged() {
   const o = mapOpts();
   $('gapColorRow').hidden = o.gaps !== 'color';
@@ -332,8 +332,8 @@ function mapOptsChanged() {
     : 'Everything the photos see is kept. The outer ring is seen by one oblique photo edge with no 3D information, so features there can double up, smear or bend.';
   localStorage.setItem(MAPOPTS, JSON.stringify(o));
 }
-try { const o = JSON.parse(localStorage.getItem(MAPOPTS) || '{}'); if (o.edges) $('optEdges').value = o.edges; if (o.gaps) $('optGaps').value = o.gaps; if (o.gapColor) $('optGapColor').value = o.gapColor; } catch {}
-for (const id of ['optEdges', 'optGaps', 'optGapColor']) $(id).addEventListener('input', mapOptsChanged);
+try { const o = JSON.parse(localStorage.getItem(MAPOPTS) || '{}'); if (o.edges) $('optEdges').value = o.edges; if (o.gaps) $('optGaps').value = o.gaps; if (o.gapColor) $('optGapColor').value = o.gapColor; if (o.seams === false) $('optSeams').checked = false; } catch {}
+for (const id of ['optEdges', 'optGaps', 'optGapColor', 'optSeams']) $(id).addEventListener('input', mapOptsChanged);
 mapOptsChanged();
 
 async function build() {

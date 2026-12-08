@@ -8,11 +8,14 @@ import { solveRadiometry, exposurePrior } from './color.js';
 import { renderChunk, fillInvalid } from './render.js';
 import { LocalFrame, pxToLonLat } from './geo.js';
 import { project, validR2 } from './camera.js';
+import { seamSamples, solveSeams } from './seams.js';
 import { downsampleRGBA, encodeTile, decodeTile } from './tiles.js';
 import { deflateTile } from './tiff.js';
 
 const handlers = {
   prep, match, shift, recon, render, pyramid, tiffTile, fillGaps,
+  seamSamples: (a) => { const r = seamSamples(a); return { result: r, transfer: [r.idx.buffer, r.cost.buffer, r.samp.buffer] }; },
+  seams: ({ grid, photos, opts }) => { const ids = solveSeams(grid, photos, opts); return { result: ids, transfer: [ids.buffer] }; },
 };
 
 self.onmessage = async (e) => {

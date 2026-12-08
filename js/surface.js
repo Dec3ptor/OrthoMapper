@@ -135,6 +135,33 @@ export function gaussBlur(z, w, h, sigma) {
  * only extrapolated and each spot is seen by one oblique photo edge, which is where duplicated and
  * bent features come from. Returns a grid like a surface, z = 0..1 (smoothed), threshold 0.5.
  */
+/** Keep the connected parts of a mask at least `frac` of the size of the largest one. */
+function dropIslands(m, w, h, frac) {
+  const lab = new Int32Array(w * h).fill(-1), sizes = [], stack = [];
+  for (let k0 = 0; k0 < w * h; k0++) {
+    if (!m[k0] || lab[k0] >= 0) continue;
+    const id = sizes.length;
+    let size = 0;
+    lab[k0] = id; stack.push(k0);
+    while (stack.length) {
+      const k = stack.pop(), x = k % w, y = (k / w) | 0;
+      size++;
+      for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+        const X = x + dx, Y = y + dy;
+        if (X < 0 || Y < 0 || X >= w || Y >= h) continue;
+        const q = Y * w + X;
+        if (m[q] && lab[q] < 0) { lab[q] = id; stack.push(q); }
+      }
+    }
+    sizes.push(size);
+  }
+  if (sizes.length < 2) return m;
+  const min = frac * Math.max(...sizes);
+  const out = new Uint8Array(w * h);
+  for (let k = 0; k < w * h; k++) if (lab[k] >= 0 && sizes[lab[k]] >= min) out[k] = 1;
+  return out;
+}
+
 export function coverageMask(xyz, n, bounds, { cell, closeM, marginM = 2, sees = null } = {}) {
   const area = (bounds.x1 - bounds.x0) * (bounds.y1 - bounds.y0);
   cell = cell || Math.max(0.5, Math.min(5, 1.5 * Math.sqrt(area / Math.max(1, n))));
@@ -172,6 +199,7 @@ export function coverageMask(xyz, n, bounds, { cell, closeM, marginM = 2, sees =
     }
   }
   for (let k = 0; k < w * h; k++) m[k] = out[k] ? 0 : 1;
+  m = dropIslands(m, w, h, 0.05);
   const D = Math.round(marginM / cell);
   if (D > 0) m = threshold(distance(m, w, h, 1), D, true);
   // never reach past what the photos see (sees(E, N) tests a ground point against the photos): the

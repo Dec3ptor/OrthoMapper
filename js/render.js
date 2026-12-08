@@ -5,6 +5,7 @@
 import { pxToLonLat, LocalFrame } from './geo.js';
 import { project, validR2 } from './camera.js';
 import { heightFn } from './surface.js';
+import { seamShare } from './seams.js';
 import { correction, NPHI } from './color.js';
 
 function sampleBilinearRGB(d, w, h, x, y, out) {
@@ -58,6 +59,9 @@ export function renderChunk(job, pixels) {
   const frame = new LocalFrame(job.frame.lat0, job.frame.lon0, job.frame.h0);
   const hf = heightFn(job.surface);
   const maskF = job.mask ? heightFn(job.mask) : null;
+  // seam lines: which photo each part of the map comes from (see seams.js)
+  const lab = job.labels || null, soft = opts.seamSoft ?? 0.5;
+  const LI = new Int32Array(16), LW = new Float64Array(16);
   const trim = !!opts.trim && !!maskF;
   let gapFlags = null;
   const beta = job.beta || new Float64Array(NPHI * 8);
@@ -94,7 +98,7 @@ export function renderChunk(job, pixels) {
   const tau = opts.sharp ?? 0.03;
   const sample = opts.interp === 'bicubic' ? sampleBicubicRGB : sampleBilinearRGB;
   const U = new Float64Array(n), V = new Float64Array(n), FU = new Float64Array(n), FV = new Float64Array(n);
-  const Cst = new Float64Array(n), Tp = new Float64Array(n);
+  const Cst = new Float64Array(n), Tp = new Float64Array(n), Sh = new Float64Array(n);
   const CR = new Float64Array(n), CG = new Float64Array(n), CB = new Float64Array(n), WB = new Float64Array(n);
   // colour agreement between two samples: 1 when equal, falling off over ~opts.agree grey levels
   const s2 = 2 * (opts.agree ?? 24) ** 2;
@@ -134,6 +138,20 @@ export function renderChunk(job, pixels) {
         if (maskF && inside && x >= margin && y >= margin && x < margin + w && y < margin + h) (gapFlags ??= new Uint8Array(w * h))[(y - margin) * w + (x - margin)] = 1;
         continue;
       }
+      // the photos' shares here from the seam map, sharpened so the hand-over is `soft` cells wide
+      let useLab = false;
+      if (lab) {
+        const nl = seamShare(lab, E, N, LI, LW);
+        let shMax = 0;
+        for (let i = 0; i < n; i++) {
+          Sh[i] = 0;
+          if (!(Tp[i] > 0)) continue;
+          for (let q = 0; q < nl; q++) if (LI[q] === imgs[i].id) { Sh[i] = Math.min(1, Math.max(0, 0.5 + (LW[q] - 0.5) / soft)); break; }
+          if (Sh[i] > shMax) { shMax = Sh[i]; if (multiband) best = i; }
+        }
+        // the chosen photo doesn't reach this pixel (edge of its view): fall back to the geometry
+        useLab = shMax > 0;
+      }
       if (multiband) {
         const pidx = y * W + x;
         bestIdx[pidx] = best; PE[pidx] = E; PN[pidx] = N; PZ[pidx] = Z;
@@ -144,11 +162,11 @@ export function renderChunk(job, pixels) {
       for (let i = 0; i < n; i++) {
         if (!(Tp[i] > 0)) continue;
         const dc = Cst[i] - cmin;
-        if (dc > 12 * tau) continue;
+        if (useLab ? !(Sh[i] > 0) : dc > 12 * tau) continue;
         const im = imgs[i];
         sample(im.d, im.pw, im.ph, U[i], V[i], rgb);
         const g = correction(im.rad, beta, im.K, im.C, E, N, Z, FU[i], FV[i], f) * (im.gain || 1);
-        CR[m] = rgb[0] * g; CG[m] = rgb[1] * g; CB[m] = rgb[2] * g; WB[m] = Tp[i] * Math.exp(-dc / tau); m++;
+        CR[m] = rgb[0] * g; CG[m] = rgb[1] * g; CB[m] = rgb[2] * g; WB[m] = Tp[i] * (useLab ? Sh[i] : Math.exp(-dc / tau)); m++;
       }
       // Photos are averaged only where they agree. Where they show different things (parallax at
       // trees and buildings the surface model doesn't capture, moving objects), averaging would leave

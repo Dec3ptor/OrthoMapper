@@ -51,6 +51,7 @@ await page.screenshot({ path: join(outDir, '1_quality.png') });
 await page.click(`#presetSeg button[data-p="${preset}"]`);
 if (process.env.EDGES) await page.selectOption('#optEdges', process.env.EDGES);
 if (process.env.GAPS) await page.selectOption('#optGaps', process.env.GAPS);
+if (process.env.SEAMS === 'off') await page.evaluate(() => { const el = document.querySelector('#optSeams'); el.checked = false; el.dispatchEvent(new Event('input')); });
 if (process.env.GAPCOLOR) await page.$eval('#optGapColor', (el, v) => { el.value = v; el.dispatchEvent(new Event('input')); }, process.env.GAPCOLOR);
 await page.click('#btnBuild');
 await page.waitForSelector('#cardResult:not([hidden])', { timeout: 3600000 });

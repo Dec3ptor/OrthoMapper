@@ -8,6 +8,7 @@ import { TileStore } from './tiles.js';
 import { LocalFrame, zoomForGsd, lonLatToPx, pxToLonLat, mercPixelSize, clipConvex, polygonAreaXY } from './geo.js';
 import { project, validR2 } from './camera.js';
 import { heightFn, subSurface } from './surface.js';
+import { subSeams } from './seams.js';
 import { analyse } from './analysis.js';
 import { median } from './linalg.js';
 
@@ -20,15 +21,15 @@ export const PRESETS = {
   },
   standard: {
     label: 'Standard', note: 'Half resolution, smooth terrain model.',
-    matchSize: 1400, kpCell: 40, zoom: -1, blend: 'feather', interp: 'bicubic', surface: 'terrain', format: 'image/webp', quality: 0.9, sharp: 0.03,
+    matchSize: 1400, kpCell: 40, zoom: -1, blend: 'feather', interp: 'bicubic', surface: 'terrain', seams: true, seamSoft: 0.8, format: 'image/webp', quality: 0.9, sharp: 0.03,
   },
   high: {
     label: 'High', note: 'Full resolution, surface model, sharp seams.',
-    matchSize: 1800, kpCell: 36, zoom: 0, blend: 'feather', interp: 'bicubic', surface: 'surface', format: 'image/webp', quality: 0.95, sharp: 0.02,
+    matchSize: 1800, kpCell: 36, zoom: 0, blend: 'feather', interp: 'bicubic', surface: 'surface', seams: true, seamSoft: 0.4, format: 'image/webp', quality: 0.95, sharp: 0.02,
   },
   max: {
     label: 'Max', note: 'Every pixel the photos hold, multi-band seams, lossless tiles. Slowest.',
-    matchSize: 2400, kpCell: 32, zoom: 0, finer: true, blend: 'multiband', interp: 'bicubic', surface: 'surface', format: 'image/png', quality: 1, sharp: 0.02,
+    matchSize: 2400, kpCell: 32, zoom: 0, finer: true, blend: 'multiband', interp: 'bicubic', surface: 'surface', seams: true, format: 'image/png', quality: 1, sharp: 0.02,
   },
 };
 
@@ -359,6 +360,7 @@ export class Project {
       const K = ds.cameras[im.cam].K;
       return { im, K, r2: validR2(K), penalty: (im.aligned ? 0 : 0.6) + (im.ypr0.pitch > -75 ? 0.3 : 0) };
     });
+    this.seams = P.seams && RO.seams !== false ? await this.computeSeams(info, RO.edges !== 'all') : null;
     const blocks = [];
     for (let by = by0; by <= by1; by++) for (let bx = bx0; bx <= bx1; bx++) {
       const px0 = bx * BT * 256, py0 = by * BT * 256, size = BT * 256;
@@ -394,7 +396,8 @@ export class Project {
         z, px0: b.px0, py0: b.py0, w: b.size, h: b.size, frame: { lat0: frame.lat0, lon0: frame.lon0, h0: frame.h0 },
         surface: subSurface(r.surface, sb[0], sb[1], sb[2], sb[3]), beta: r.beta, images,
         mask: r.coverage ? subSurface(r.coverage, sb[0], sb[1], sb[2], sb[3]) : null,
-        opts: { blend: P.blend, sharp: P.sharp, interp: P.interp, margin, levels: 5, trim: RO.edges !== 'all', gapColor: RO.gaps === 'color' ? hexRGB(RO.gapColor) : null },
+        labels: subSeams(this.seams, sb[0], sb[1], sb[2], sb[3]),
+        opts: { blend: P.blend, sharp: P.sharp, interp: P.interp, margin, levels: 5, trim: RO.edges !== 'all', gapColor: RO.gaps === 'color' ? hexRGB(RO.gapColor) : null, seamSoft: P.seamSoft },
       };
       const res = await this.pool.run('render', { job, sources, z, tx0: b.bx * BT, ty0: b.by * BT, nx: BT, ny: BT, down: 2, format: P.format, quality: P.quality });
       for (const t of res.tiles) {
@@ -467,6 +470,47 @@ export class Project {
       this.checkCancel();
     }
     this.log(`Filled gaps in ${filled} map tile(s) from their surroundings.`);
+  }
+
+  /**
+   * Seam lines for the whole map: a grid of cells (about 12 photo pixels each) with the photo each
+   * cell comes from, placed where the photos agree (see seams.js). Uses the match-size photo copies.
+   */
+  async computeSeams(info, trim) {
+    const r = this.recon, cov = trim ? r.coverage : null;
+    // the mapped area (inside the coverage mask, plus a few metres) when trimmed, else all the photos see
+    let b = r.bounds;
+    if (cov) {
+      let i0 = Infinity, j0 = Infinity, i1 = -Infinity, j1 = -Infinity;
+      for (let j = 0; j < cov.h; j++) for (let i = 0; i < cov.w; i++) if (cov.z[j * cov.w + i] >= 0.5) { i0 = Math.min(i0, i); i1 = Math.max(i1, i); j0 = Math.min(j0, j); j1 = Math.max(j1, j); }
+      if (i1 >= i0) b = { x0: cov.x0 + i0 * cov.cell - 3, y0: cov.y0 + j0 * cov.cell - 3, x1: cov.x0 + i1 * cov.cell + 3, y1: cov.y0 + j1 * cov.cell + 3 };
+    }
+    const gsd = median(info.map((d) => d.im.gsd).filter((g) => g > 0)) || 0.02;
+    let cell = 12 * gsd;
+    const cap = this.mobile ? 150000 : 400000;
+    while (((b.x1 - b.x0) / cell) * ((b.y1 - b.y0) / cell) > cap) cell *= 1.2;
+    const grid = { x0: b.x0, y0: b.y0, cell, w: Math.ceil((b.x1 - b.x0) / cell), h: Math.ceil((b.y1 - b.y0) / cell) };
+    const t0 = performance.now();
+    let done = 0;
+    const photos = (await Promise.all(info.map(async (d) => {
+      const pr = this.prep.get(d.im.id);
+      if (!pr || !d.im.footprint) return null;
+      const xs = d.im.footprint.map((p) => p[0]), ys = d.im.footprint.map((p) => p[1]);
+      const res = await this.pool.run('seamSamples', {
+        grid, surface: subSurface(r.surface, Math.min(...xs) - 5, Math.min(...ys) - 5, Math.max(...xs) + 5, Math.max(...ys) + 5),
+        im: { id: d.im.id, K: d.K, R: d.im.R, C: d.im.C, rad: d.im.rad, penalty: d.penalty, footprint: d.im.footprint },
+        beta: r.beta, grey: pr.grey, gw: pr.w, gh: pr.h,
+      });
+      this.progress({ stage: 'seams', f: 0.8 * (++done / info.length) });
+      return res.idx.length ? res : null;
+    }))).filter(Boolean);
+    this.checkCancel();
+    if (photos.length < 2) return null;
+    const transfer = photos.flatMap((ph) => [ph.idx.buffer, ph.cost.buffer, ph.samp.buffer]);
+    const ids = await this.pool.run('seams', { grid, photos, opts: {} }, transfer);
+    this.progress({ stage: 'seams', f: 1 });
+    this.log(`Placed seams between photos (${(cell * 100).toFixed(0)} cm cells) in ${((performance.now() - t0) / 1000).toFixed(1)} s.`);
+    return { ...grid, ids };
   }
 
   /** Lat/lon bounds of the rendered map. */
