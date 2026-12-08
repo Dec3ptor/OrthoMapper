@@ -193,14 +193,30 @@ export function initTools({ L, map, getProject, fmt, esc, toast, report, beforeO
       halo.addTo(g); main.on('click', click).addTo(g);
     }
     const at = m.type === 'area' ? L.polygon(m.ll).getBounds().getCenter() : m.ll[m.ll.length - 1];
-    if (m.res) L.tooltip({ permanent: true, direction: 'right', offset: [8, 0], className: 'meas-label', interactive: false }).setLatLng(at).setContent(`${esc(m.name)}: ${summary(m)}`).addTo(g);
+    if (m.res) labels.push(L.tooltip({ permanent: true, direction: 'right', offset: [8, 0], className: 'meas-label', interactive: false }).setLatLng(at).setContent(`${esc(m.name)}: ${summary(m)}`).addTo(g));
     return g;
   }
+  let labels = []; // the labels on the map now, the open measure's last
   function redrawAll() {
     layer.clearLayers();
+    labels = [];
     for (const m of list()) if (m !== sel || mode !== 'view') shape(m).addTo(layer);
     if (mode === 'view' && sel) shape(sel).addTo(layer);
+    declutter();
   }
+  /** Hide a label that would cover another (the open measure's label wins, then the older ones). */
+  function declutter() {
+    const els = labels.map((t) => t.getElement()).filter(Boolean);
+    if (mode === 'view' && sel && els.length) els.unshift(els.pop());
+    const kept = [];
+    for (const el of els) {
+      el.style.visibility = '';
+      const r = el.getBoundingClientRect();
+      if (kept.some((k) => r.left < k.right + 2 && r.right > k.left - 2 && r.top < k.bottom + 2 && r.bottom > k.top - 2)) el.style.visibility = 'hidden';
+      else kept.push(r);
+    }
+  }
+  map.on('zoomend', declutter);
   function handles(ll, { draggable, onMove, onEnd, first }) {
     return ll.map((p, i) => {
       const h = L.marker(p, { draggable, keyboard: false, zIndexOffset: 2000, icon: L.divIcon({ className: `meas-vtx${first && i === 0 ? ' first' : ''}`, iconSize: [26, 26] }) });
