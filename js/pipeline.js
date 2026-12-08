@@ -2,7 +2,7 @@
 // bundle adjustment -> map rendering -> tile pyramid. Heavy work runs in the worker pool.
 import { parseJpegMeta, normalizeMeta } from './exif.js';
 import { parseLog } from './logs.js';
-import { buildDataset, computeFootprints, findPairs, enabledImages, pairMap } from './dataset.js';
+import { buildDataset, computeFootprints, findPairs, enabledImages, pairMap, aglOf } from './dataset.js';
 import { Pool, mapLimit } from './pool.js';
 import { TileStore } from './tiles.js';
 import { LocalFrame, zoomForGsd, lonLatToPx, pxToLonLat, mercPixelSize, clipConvex, polygonAreaXY } from './geo.js';
@@ -39,10 +39,16 @@ export class Project {
   constructor({ log = () => {}, progress = () => {}, poolSize } = {}) {
     this.log = log;
     this.progress = progress;
+    // Phones: the page and all its workers share what the browser allows one tab (about 1.5–3 GB,
+    // less than the phone's RAM), and Safari does not report the device memory at all.
+    const ua = navigator.userAgent || '';
+    const iOS = /iPhone|iPad|iPod/.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1);
+    this.mobile = iOS || /Android|Mobile/.test(ua);
+    this.memMB = navigator.deviceMemory ? navigator.deviceMemory * 1024 : iOS ? 2048 : 4096;
+    if (this.mobile) this.memMB = Math.min(this.memMB, 3072);
     const hc = navigator.hardwareConcurrency || 4;
-    this.poolSize = poolSize || Math.max(2, Math.min(8, hc - 1));
+    this.poolSize = poolSize || Math.max(2, Math.min(this.mobile ? 3 : 8, hc - 1));
     this.pool = new Pool(new URL('./worker.js', import.meta.url), this.poolSize);
-    this.memMB = (navigator.deviceMemory || 4) * 1024;
     this.reset();
   }
 
@@ -129,6 +135,7 @@ export class Project {
       this.prep.set(im.id, { ...r, s: mw / W, matchSize: P.matchSize, thumbURL: URL.createObjectURL(r.thumb) });
       this.progress({ stage: 'prep', f: ++done / todo.length, id: im.id });
     }));
+    this.pool.recycle();
     if (this.ds.frame.groundGuess != null) await this.estimateGround();
     this.analysis = analyse(this.ds, this.prep);
     this.stage = 'analysed';
@@ -144,6 +151,9 @@ export class Project {
     const pairs = findPairs(ds, {});
     const ims = enabledImages(ds);
     this.log(`Matching ${pairs.length} overlapping photo pairs…`);
+    // a match job holds two match-size photos, their pyramids and working buffers
+    const matchMP = median(ims.map((im) => { const p = this.prep.get(im.id); return p ? (p.w * p.h) / 1e6 : 0; })) || 2;
+    this.pool.limit('match', Math.max(1, Math.min(this.poolSize, Math.floor((this.memMB * 0.3) / (matchMP * 40 + 30)))));
     const t0 = performance.now();
     let done = 0;
     const results = [];
@@ -165,6 +175,7 @@ export class Project {
       this.progress({ stage: 'match', f: ++done / pairs.length });
     }));
     this.checkCancel();
+    this.pool.recycle(); // hand back the matching workers' memory before the adjustment
     results.sort((x, y) => x.i - y.i || x.j - y.j);
     const nMatch = results.reduce((s, r) => s + r.matches.length / 8, 0);
     this.log(`Matched ${results.length}/${pairs.length} pairs, ${Math.round(nMatch).toLocaleString()} tie points in ${((performance.now() - t0) / 1000).toFixed(0)} s.`);
@@ -179,6 +190,7 @@ export class Project {
       if (msg.log) this.log(msg.log);
       if (msg.f != null) this.progress({ stage: 'adjust', f: msg.f });
     });
+    this.pool.recycle();
     if (!r.ok) throw new Error(r.reason || 'Alignment failed.');
     // apply results
     for (const u of r.images) {
@@ -312,8 +324,10 @@ export class Project {
 
   /** Output zoom for a preset (or an explicit zoom). */
   zoomFor(preset, zOverride) {
-    const ims = enabledImages(this.ds).filter((im) => im.gsd > 0);
-    const gsd = median(ims.map((im) => im.gsd));
+    const ims = enabledImages(this.ds);
+    // photo GSD: from the footprints once computed, else from the height above the estimated ground
+    const gsd = median(ims.map((im) => (im.gsd > 0 ? im.gsd : aglOf(im, this.ds.groundZ ?? 0) / this.ds.cameras[im.cam].K.f)).filter((g) => g > 0));
+    if (!(gsd > 0)) return { z: NaN, gsd: NaN, pixel: NaN };
     const lat = this.ds.frame.lat0;
     const zf = Math.log2((2 * Math.PI * 6378137 * Math.cos(lat * Math.PI / 180)) / (256 * gsd));
     const P = PRESETS[preset];
@@ -391,11 +405,13 @@ export class Project {
     }));
     this.checkCancel();
     this.log(`Rendered ${this.store.count.toLocaleString()} tiles in ${((performance.now() - t0) / 1000).toFixed(0)} s.`);
+    this.pool.recycle();
     await this.buildPyramid(z - 2, P);
     if (gapTiles.size) {
       if (RO.gaps === 'fill') await this.fillGaps(gapTiles, P);
       else this.log(`${gapTiles.size} map tile(s) have gaps no photo covers${RO.gaps === 'color' ? ' (filled with the gap colour)' : ''}.`);
     }
+    this.pool.recycle();
     this.stage = 'rendered';
     return this.map;
   }

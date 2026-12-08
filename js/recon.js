@@ -47,10 +47,11 @@ export function reconstruct(ds, kps, pairs, opts = {}) {
   if (unconnected.length) log(`${unconnected.length} photo(s) have too few tie points and keep their GPS/gimbal position: ${unconnected.slice(0, 6).map((i) => i.name).join(', ')}${unconnected.length > 6 ? '…' : ''}`);
 
   const maxTracks = opts.maxBATracks || 60000;
-  const { P, trackIds } = problemFromTracks(tracks, camOf, cams, intr, { maxTracks: Infinity });
-  // subsample for BA speed: keep longest tracks first, evenly
+  let { P, trackIds } = problemFromTracks(tracks, camOf, cams, intr, { maxTracks: Infinity });
+  // subsample for BA speed: keep longest tracks first, evenly (and let the full problem go)
   let Pba = P;
   if (trackIds.length > maxTracks) Pba = subsampleProblem(P, maxTracks);
+  P = null; trackIds = null;
   const huber = opts.huber || 2;
   const stage = (name, free, it, f0, f1) => {
     intr.forEach((x) => { x.free = free(x); });

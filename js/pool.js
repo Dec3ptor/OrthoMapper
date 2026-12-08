@@ -1,6 +1,7 @@
 // Small worker pool: run(type, payload, transfer) -> Promise of the worker's result.
-// Jobs are queued and handed to the next idle worker; cancel() rejects everything pending and
-// restarts the workers so long jobs stop immediately.
+// Workers start when a job needs one; recycle() ends idle ones so the memory they hold is given
+// back (a worker keeps its heap, garbage included, for as long as it lives). cancel() rejects
+// everything pending and stops running jobs immediately.
 
 export class Pool {
   constructor(url, size) {
@@ -11,7 +12,6 @@ export class Pool {
     this.seq = 0;
     this.limits = new Map(); // type -> max concurrent
     this.active = new Map(); // type -> running count
-    for (let i = 0; i < this.size; i++) this.workers.push(this.spawn());
   }
 
   spawn() {
@@ -34,10 +34,9 @@ export class Pool {
         this.active.set(job.type, (this.active.get(job.type) || 1) - 1);
         job.reject(new Error(e.message || 'Worker crashed (possibly out of memory).'));
       }
-      // replace the broken worker
-      const idx = this.workers.indexOf(slot);
+      // drop the broken worker; pump() starts a new one when needed
       try { w.terminate(); } catch { /* ignore */ }
-      if (idx >= 0) this.workers[idx] = this.spawn();
+      this.workers = this.workers.filter((s) => s !== slot);
       this.pump();
     };
     return slot;
@@ -54,10 +53,15 @@ export class Pool {
   }
 
   pump() {
-    for (const slot of this.workers) {
-      if (slot.job) continue;
+    for (;;) {
       const k = this.queue.findIndex((j) => (this.active.get(j.type) || 0) < (this.limits.get(j.type) ?? Infinity));
       if (k < 0) return;
+      let slot = this.workers.find((s) => !s.job);
+      if (!slot) {
+        if (this.workers.length >= this.size) return;
+        slot = this.spawn();
+        this.workers.push(slot);
+      }
       const job = this.queue.splice(k, 1)[0];
       slot.job = job;
       this.active.set(job.type, (this.active.get(job.type) || 0) + 1);
@@ -65,15 +69,25 @@ export class Pool {
     }
   }
 
+  /** End idle workers (between stages), returning their memory; new ones start on demand. */
+  recycle() {
+    this.workers = this.workers.filter((s) => {
+      if (s.job) return true;
+      try { s.w.terminate(); } catch { /* ignore */ }
+      return false;
+    });
+  }
+
   get busy() { return this.queue.length + this.workers.filter((s) => s.job).length; }
 
   cancel() {
     const err = Object.assign(new Error('Cancelled'), { cancelled: true });
     for (const j of this.queue.splice(0)) j.reject(err);
-    for (let i = 0; i < this.workers.length; i++) {
-      const slot = this.workers[i];
-      if (slot.job) { slot.job.reject(err); try { slot.w.terminate(); } catch { /* ignore */ } this.workers[i] = this.spawn(); }
+    for (const slot of this.workers) {
+      if (slot.job) slot.job.reject(err);
+      try { slot.w.terminate(); } catch { /* ignore */ }
     }
+    this.workers = [];
     this.active.clear();
   }
 

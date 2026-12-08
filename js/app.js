@@ -298,9 +298,12 @@ function estimateText() {
   if (!project.ds?.ok) return '';
   try {
     const { z, pixel } = project.zoomFor(preset);
+    if (!Number.isFinite(z)) return '';
     const a = project.analysis?.summary.area || 0;
     const mp = a / (pixel * pixel) / 1e6;
-    return ` Map pixel ≈ ${fmt(pixel * 100, 1)} cm (zoom ${z})${a ? `, ≈ ${fmt(mp, mp < 10 ? 1 : 0)} megapixels` : ''}.`;
+    const heavy = project.mobile && mp > 120
+      ? ` That is a lot for a phone browser, which may run out of memory and reload the page: High, or a coarser output resolution under Advanced, is safer here.` : '';
+    return ` Map pixel ≈ ${fmt(pixel * 100, 1)} cm (zoom ${z})${a ? `, ≈ ${fmt(mp, mp < 10 ? 1 : 0)} megapixels` : ''}.${heavy}`;
   } catch { return ''; }
 }
 function fillZoomOptions() {
