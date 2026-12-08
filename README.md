@@ -24,6 +24,13 @@ computer: there is no server, and the page works offline once it has loaded.
 | High     | photo pixel                    | surface (DSM)     | placed, narrow, ghost-free     | WebP 95     |
 | Max      | finer than the photo pixel     | surface (DSM)     | placed, multi-band, ghost-free | PNG (lossless) |
 
+**Watch it work.** A progress box on the map shows the stage, a bar, the count and the time left,
+and the map draws what is happening: photos appear at their GPS positions as they are read and light up
+as each one is checked; lines join each pair of photos as it is matched; the photos
+slide into place while they are aligned and the tie points appear, coloured by height; then each
+block of the map is outlined while it is drawn and filled in as it finishes. *Tie points* in the layer
+list shows the points again afterwards.
+
 **Seams are placed where the photos agree.** Neighbouring photos never match perfectly: parallax moves
 tall things, cars move, and alignment is good to about a pixel. So a seam drawn straight between two
 photos shows up wherever it cuts through something. Standard and above split the map into small cells
@@ -40,6 +47,35 @@ and pick the one where it looks right. That photo is used inside a circle (3, 8 
 the join to the photos around it is placed again in a ring outside the circle, again where they agree.
 Only the tiles it touches are drawn again (a few seconds), *Undo* puts it back, and the choices are
 kept if you build the same map again (for example at another quality).
+
+**Ground control points (GCPs).** If you surveyed targets on the ground, the map can be placed on
+them, to centimetres instead of the metres a drone's GPS can be off by.
+
+1. Load the coordinates: *Ground control points → Load GCP file*, or pick the file with the photos
+   (a `.csv`, `.tsv` or `.txt` with *gcp* or *control* in its name). Either a table (a name, two
+   horizontal coordinates and a height on each line, with or without a header row; comma, semicolon,
+   tab or space separated) or an OpenDroneMap / WebODM `gcp_list.txt`, whose marks are read too.
+2. The coordinate system comes from the file (the `gcp_list.txt` header, or column names such as
+   *lat*, *lon*, *easting*, *northing*); otherwise the app tries latitude/longitude, the photos' UTM
+   zone and British National Grid, in either axis order, and uses whichever puts the points among the
+   photos. It says what it chose and how far the points are from the photos, and you can choose
+   another: WGS 84 latitude/longitude, WGS 84 / ETRS89 / NAD83 / GDA UTM, British National Grid,
+   Irish Transverse Mercator, NZTM and SWEREF99 TM.
+3. Build a Draft map first (fast), so the app knows where each photo looks.
+4. Tap *Mark* next to a point, or its pin on the map. The panel shows each photo that sees the point,
+   zoomed in on where it should be; tap the target, then *Next photo*. The first guess comes from the
+   survey and the Draft map (often several metres out); after one mark the others are worked out from
+   it, and after two they are usually within a few pixels (the dashed circle). Mark each point in at
+   least three photos, ideally from different flight lines.
+5. Set any point to *Check* to keep it out of the fit and use it only to measure the accuracy, set
+   the survey accuracy (1–10 cm), and build again at any quality.
+
+The block of photos is first moved, turned and scaled onto the control points, then adjusted again
+with the points held to the survey accuracy, which also corrects the small scale drift that GPS
+heights leave in a flight with a vertical camera. With one or two control points only the shift is
+fitted. The error at each point (horizontal / vertical) shows in the card, on the pins and in the
+report. *Download marks* saves a `gcp_list.txt` (EPSG:4326) for OpenDroneMap or WebODM, and loading
+it again restores the marks.
 
 **Map edges and gaps.** The map is trimmed to the area the tie points cover and the photos see, so
 the stretched, doubled edges of the outermost photos are left out (*Map edges* can keep everything
@@ -128,10 +164,15 @@ waypoint limit, battery). The *Custom* profile covers other cameras.
 
 - **Coordinates**: map tiles and the GeoTIFF/PNG use Web Mercator (EPSG:3857). The DSM is a UTM
   GeoTIFF with heights relative to the take-off point, or GPS altitude when the photos lack relative
-  altitude.
+  altitude. With GCPs, DSM heights are in the GCPs' height system (whatever datum or geoid the survey
+  used).
 - **Accuracy** is that of the drone's GPS: internally consistent to centimetres, but possibly offset
   by 1–3 m overall (more on older drones). RTK photos (M3E with an RTK module; positions from `.MRK`
-  files are used when present) give centimetre positions.
+  files are used when present) or GCPs give centimetre positions.
+- **GCP datums**: GCP coordinates are converted to WGS 84 for the map. British National Grid uses the
+  standard seven-parameter conversion, good to a few metres (OSTN15 is not included), and the
+  ETRS89 / NAD83 / GDA systems are taken as WGS 84 (they differ by up to about a metre). The map
+  still fits the GCPs to centimetres; only its position in the WGS 84 exports carries that difference.
 - **Headings and heights are checked against the photos.** Some drones record a heading that is
   wrong, by up to 180° on a line flown backwards, or none at all. Each flight line's heading is
   measured from how the picture moves between consecutive photos. Without relative altitude (older
@@ -164,6 +205,13 @@ waypoint limit, battery). The *Custom* profile covers other cameras.
 | [Sheffield Park 3](https://github.com/pierotofy/drone_dataset_sheffield_park_3) (Phantom 3 Advanced) | 32 | 32/32 aligned, 1.4 px, 3.3 cm map, about 100 s at High |
 | [Brighton Beach](https://github.com/pierotofy/drone_dataset_brighton_beach) (Phantom 3 Advanced) | 18 | 18/18 aligned, 0.6 px, 1.3 cm map, about 60 s at High and 105 s at Max. One line's recorded heading is 178° off; the heading check fixes it. |
 | [Toledo](https://github.com/OpenDroneMap/odm_data_toledo) (Phantom 3 Professional) | 87 | No heading or relative altitude in the photos. Both are measured from the photos, and 87/87 align. |
+
+None of these come with surveyed GCPs, so ground control was tested on Brighton Beach with five
+points made from the photos' own tie points and moved by a known offset (1.7 m, −2.3 m and 31 m up),
+written as a UTM table with northing first and no header. The coordinate system and axis order were
+found from the photos, the first guess in a photo was 177 px out, 10 px after one mark and under a
+pixel after two. After the second build the photos had moved by the offset and the check point was
+within 0.6 cm horizontally and 4 cm vertically.
 
 ## Development
 

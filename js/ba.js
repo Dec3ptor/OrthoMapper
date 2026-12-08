@@ -23,7 +23,9 @@ function inv3(m, out) {
  *   cams: [{ R, C, k, priorC, sigC:[3], priorR, sigR:[3] (rad), fixed }],
  *   intr: [{ K, free: ['f','k1',...], prior: K0, sigma: { f: px, k1: .. } }],
  *   X: Float64Array(3M), obsCam, obsPt: Int32Array, obsU, obsV: Float64Array, ptStart: Int32Array(M+1)
- *   (observations sorted by point)
+ *   (observations sorted by point),
+ *   ptPrior, ptW: Float64Array(3M), optional: a known position for some points (ground control) and
+ *   its weight per axis (1/σ², 0 for free points)
  * }
  */
 export function bundleAdjust(P, opts = {}) {
@@ -78,6 +80,10 @@ export function bundleAdjust(P, opts = {}) {
   const Wbuf = new Float64Array(maxGroups * KMAX * 3 + maxGroups * 18), Ybuf = new Float64Array(maxGroups * Math.max(6, KMAX) * 3);
   const wOff = new Int32Array(maxGroups + 1);
   const Vp = new Float64Array(9), Vi = new Float64Array(M * 9), gp = new Float64Array(M * 3);
+  // points with a known position (ground control points)
+  const pW = P.ptW || null, pPrior = P.ptPrior || null;
+  const priorPts = [];
+  if (pW) for (let p = 0; p < M; p++) if (pW[3 * p] > 0 || pW[3 * p + 1] > 0 || pW[3 * p + 2] > 0) priorPts.push(p);
 
   function priorCost() {
     let c = 0;
@@ -88,6 +94,7 @@ export function bundleAdjust(P, opts = {}) {
     P.intr.forEach((it, k) => {
       for (const q of kFree[k]) { const n = KPARAMS[q]; const s = it.sigma?.[n]; if (s) c += ((it.K[n] - it.prior[n]) / s) ** 2; }
     });
+    for (const p of priorPts) for (let a = 0; a < 3; a++) c += pW[3 * p + a] * (P.X[3 * p + a] - pPrior[3 * p + a]) ** 2;
     return c;
   }
   const Xt = [0, 0, 0];
@@ -200,6 +207,9 @@ export function bundleAdjust(P, opts = {}) {
           g3[a] -= w * (JP[J + a] * rx + JP[J + 3 + a] * ry);
           for (let d = 0; d < 3; d++) Vp[a * 3 + d] += w * (JP[J + a] * JP[J + d] + JP[J + 3 + a] * JP[J + 3 + d]);
         }
+      }
+      if (pW && (pW[3 * p] > 0 || pW[3 * p + 1] > 0 || pW[3 * p + 2] > 0)) {
+        for (let a = 0; a < 3; a++) { const w = pW[3 * p + a]; Vp[a * 4] += w; g3[a] -= w * (P.X[3 * p + a] - pPrior[3 * p + a]); }
       }
       for (let a = 0; a < 3; a++) Vp[a * 4] += lambda * Vp[a * 4] + 1e-9;
       const VI = Vi.subarray(p * 9, p * 9 + 9);

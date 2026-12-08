@@ -32,7 +32,7 @@
           <p><b>Drop a folder of DJI photos here</b><br>JPEG photos plus any flight logs (MRK, CSV, GPX, KML, SRT).</p>
           <div class="row wrap">
             <label class="btn primary">Choose folder<input type="file" id="pickDir" webkitdirectory directory multiple hidden></label>
-            <label class="btn">Choose files<input type="file" id="pickFiles" multiple accept=".jpg,.jpeg,.JPG,.mrk,.csv,.gpx,.kml,.srt,.txt" hidden></label>
+            <label class="btn">Choose files<input type="file" id="pickFiles" multiple accept=".jpg,.jpeg,.JPG,.mrk,.csv,.gpx,.kml,.srt,.txt,.tsv" hidden></label>
           </div>
         </div>
         <div id="inputSummary" class="muted"></div>
@@ -95,6 +95,26 @@
         </div>
       </div>
 
+      <details class="card" id="cardGcp" hidden>
+        <summary>Ground control points (GCPs) <span id="gcpBadge" class="muted small"></span></summary>
+        <p class="muted small">If you surveyed targets on the ground, load their coordinates (a CSV, or an OpenDroneMap <code>gcp_list.txt</code>) and mark each target in a few photos. The map is then placed on them: centimetres, instead of the metres a drone's GPS can be off by.</p>
+        <div class="row wrap">
+          <label class="btn">Load GCP file<input type="file" id="pickGcp" accept=".txt,.csv,.tsv" hidden></label>
+          <button id="btnGcpMarks" class="btn" disabled>Download marks</button>
+        </div>
+        <div id="gcpSettings" hidden>
+          <p id="gcpInfo" class="small"></p>
+          <div class="grid2">
+            <label class="field">Coordinate system <select id="gcpCrs"></select></label>
+            <label class="field">Survey accuracy
+              <select id="gcpAcc"><option value="0.01">1 cm</option><option value="0.02" selected>2 cm (RTK)</option><option value="0.05">5 cm</option><option value="0.1">10 cm</option></select>
+            </label>
+          </div>
+          <div id="gcpList"></div>
+          <p id="gcpHint" class="muted small"></p>
+        </div>
+      </details>
+
       <div class="card" id="cardResult" hidden>
         <h2><span class="num">4</span> Result and export</h2>
         <div id="resultStats" class="stats"></div>
@@ -104,6 +124,7 @@
           <label class="check"><input type="checkbox" id="lyrCams" checked> Camera positions</label>
           <label class="check"><input type="checkbox" id="lyrPath"> Flight path</label>
           <label class="check"><input type="checkbox" id="lyrCover"> Coverage (photos per point)</label>
+          <label class="check"><input type="checkbox" id="lyrPoints"> Tie points (3D, coloured by height)</label>
           <label class="check"><input type="checkbox" id="optPixel"> Show pixels when zoomed in (no smoothing)</label>
           <label class="field">Opacity <input type="range" id="orthoOpacity" min="0" max="1" step="0.05" value="1"></label>
         </div>

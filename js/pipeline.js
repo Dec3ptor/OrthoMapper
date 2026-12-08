@@ -6,7 +6,8 @@ import { buildDataset, computeFootprints, findPairs, enabledImages, pairMap, agl
 import { Pool, mapLimit } from './pool.js';
 import { TileStore } from './tiles.js';
 import { LocalFrame, zoomForGsd, lonLatToPx, pxToLonLat, mercPixelSize, clipConvex, polygonAreaXY } from './geo.js';
-import { project, validR2 } from './camera.js';
+import { project, validR2, triangulate, pixelToSurface } from './camera.js';
+import { parseGcpFile, resolveGcps, writeOdmGcpList } from './gcp.js';
 import { heightFn, subSurface } from './surface.js';
 import { subSeams, seamShare } from './seams.js';
 import { analyse } from './analysis.js';
@@ -37,9 +38,11 @@ const IMG_RE = /\.(jpe?g)$/i;
 const LOG_RE = /\.(mrk|csv|gpx|kml|srt|txt|nav|obs)$/i;
 
 export class Project {
-  constructor({ log = () => {}, progress = () => {}, poolSize } = {}) {
+  constructor({ log = () => {}, progress = () => {}, event = () => {}, poolSize } = {}) {
     this.log = log;
     this.progress = progress;
+    // what is happening, for drawing it live on the map: event(type, data)
+    this.event = event;
     // Phones: the page and all its workers share what the browser allows one tab (about 1.5–3 GB,
     // less than the phone's RAM), and Safari does not report the device memory at all.
     const ua = navigator.userAgent || '';
@@ -60,6 +63,13 @@ export class Project {
     this.ds = null;
     this.prep = new Map();
     this.seamEdits = []; // photos chosen by hand for spots of the map: { E, N, R, id }
+    // ground control: [{ id, name, lat, lon, h, check, marks: Map(imageId → [u, v]) }]
+    this.gcps = [];
+    this.gcpFiles = [];
+    this.gcpParsed = null;
+    this.gcpCrs = null;
+    this.gcpOverride = null;
+    this.gcpAccuracy = 0.02; // m, horizontal (vertical 1.5×)
     this.seamUndo = [];
     this.analysis = null;
     this.recon = null;
@@ -81,6 +91,7 @@ export class Project {
       if (seen.has(p)) continue;
       seen.add(p);
       if (IMG_RE.test(f.name)) { this.photoFiles.push(f); photos++; }
+      else if (/gcp|control/i.test(f.name) && /\.(txt|csv|tsv)$/i.test(f.name)) { this.gcpFiles.push(f); logs++; }
       else if (LOG_RE.test(f.name)) { this.logFiles.push(f); logs++; }
       else skipped++;
     }
@@ -97,7 +108,9 @@ export class Project {
       const buf = await f.slice(0, 512 * 1024).arrayBuffer();
       let meta;
       try { meta = normalizeMeta(parseJpegMeta(buf)); } catch (e) { meta = { width: 0, height: 0, error: String(e.message || e) }; }
-      if (++done % 10 === 0) this.progress({ stage: 'metadata', f: done / files.length });
+      done++;
+      this.progress({ stage: 'metadata', f: done / files.length, done, total: files.length });
+      if (meta.lat != null) this.event('photoRead', { lat: meta.lat, lon: meta.lon });
       return { name: f.name, path: pathOf(f), size: f.size, meta };
     });
     const logs = [];
@@ -110,10 +123,19 @@ export class Project {
         if (lg?.message) this.log(lg.message, lg.level || 'info');
       } catch (e) { this.log(`${f.name}: could not read (${e.message || e}).`, 'warn'); }
     }
+    // GCP marks belong to photos by name: ids change when photos are added
+    const markNames = this.ds ? this.gcps.map((g) => [...g.marks].map(([id, uv]) => [this.ds.images[id]?.name, uv])) : null;
     this.ds = buildDataset(images, logs);
     files.forEach((f, i) => this.files.set(i, f));
+    if (markNames) {
+      const byName = new Map(this.ds.images.map((im) => [im.name, im.id]));
+      this.gcps.forEach((g, k) => { g.marks = new Map(markNames[k].map(([n, uv]) => [byName.get(n), uv]).filter(([id]) => id != null)); });
+    }
     for (const w of this.ds.warnings) this.log(w.text, w.level);
     this.logs = logs;
+    for (const f of this.gcpFiles.splice(0)) {
+      try { await this.loadGcps(f); } catch (e) { this.log(`${f.name}: ${e.message || e}`, 'warn'); }
+    }
     this.stage = 'metadata';
     return this.ds;
   }
@@ -126,6 +148,7 @@ export class Project {
     const todo = ims.filter((im) => { const p = this.prep.get(im.id); return !p || p.matchSize !== P.matchSize; });
     const mp = Math.max(1, median(ims.map((im) => im.meta.width * im.meta.height)) / 1e6);
     this.pool.limit('prep', Math.max(1, Math.min(this.poolSize, Math.floor((this.memMB * 0.3) / (mp * 10)))));
+    this.event('prepStart', { ids: todo.map((im) => im.id) });
     let done = 0;
     await Promise.all(todo.map(async (im) => {
       const W = im.meta.width, H = im.meta.height;
@@ -136,7 +159,9 @@ export class Project {
       const old = this.prep.get(im.id);
       if (old?.thumbURL) URL.revokeObjectURL(old.thumbURL);
       this.prep.set(im.id, { ...r, s: mw / W, matchSize: P.matchSize, thumbURL: URL.createObjectURL(r.thumb) });
-      this.progress({ stage: 'prep', f: ++done / todo.length, id: im.id });
+      done++;
+      this.progress({ stage: 'prep', f: done / todo.length, done, total: todo.length, id: im.id });
+      this.event('prepDone', { id: im.id });
     }));
     this.pool.recycle();
     if (this.ds.frame.groundGuess != null) await this.estimateGround();
@@ -154,6 +179,7 @@ export class Project {
     const pairs = findPairs(ds, {});
     const ims = enabledImages(ds);
     this.log(`Matching ${pairs.length} overlapping photo pairs…`);
+    this.event('pairs', { n: pairs.length });
     // a match job holds two match-size photos, their pyramids and working buffers
     const matchMP = median(ims.map((im) => { const p = this.prep.get(im.id); return p ? (p.w * p.h) / 1e6 : 0; })) || 2;
     this.pool.limit('match', Math.max(1, Math.min(this.poolSize, Math.floor((this.memMB * 0.3) / (matchMP * 40 + 30)))));
@@ -175,7 +201,9 @@ export class Project {
     await Promise.all(pairs.map(async (p) => {
       const r = await matchOne(p);
       if (r) results.push(r);
-      this.progress({ stage: 'match', f: ++done / pairs.length });
+      done++;
+      this.progress({ stage: 'match', f: done / pairs.length, done, total: pairs.length });
+      this.event('pairDone', { i: p.i, j: p.j, n: r ? r.matches.length / 8 : 0 });
     }));
     this.checkCancel();
     this.pool.recycle(); // hand back the matching workers' memory before the adjustment
@@ -188,10 +216,11 @@ export class Project {
     const P = PRESETS[preset];
     const r = await this.pool.run('recon', {
       ds: dsPlain, kps, pairs: results, surfaceMode: P.surface,
-      opts: { freeIntrinsics: ['f', 'cx', 'cy', 'k1', 'k2', 'p1', 'p2'], huber: 1.5 / s },
+      opts: { freeIntrinsics: ['f', 'cx', 'cy', 'k1', 'k2', 'p1', 'p2'], huber: 1.5 / s, gcps: this.gcpInput() },
     }, [], (msg) => {
       if (msg.log) this.log(msg.log);
       if (msg.f != null) this.progress({ stage: 'adjust', f: msg.f });
+      if (msg.cams) this.event('cams', { cams: msg.cams });
     });
     this.pool.recycle();
     if (!r.ok) throw new Error(r.reason || 'Alignment failed.');
@@ -204,6 +233,7 @@ export class Project {
     ds.groundZ = r.groundZ;
     this.recon = r;
     this.log(`Aligned ${r.aligned} of ${ims.length} photos, reprojection error ${r.rms.toFixed(2)} px; GPS corrections median ${r.gpsResidualMedian.toFixed(1)} m.`, r.unconnected ? 'warn' : 'ok');
+    this.event('aligned', { points: r.points });
     this.stage = 'aligned';
     return r;
   }
@@ -387,11 +417,16 @@ export class Project {
     this.pool.limit('render', Math.max(1, Math.min(this.poolSize, Math.floor((this.memMB * 0.35) / (mp * 6 + 150)))));
     this.map = { z, minZ: z, pixel, preset, blocks: blocks.length, bounds: [bx0 * BT, by0 * BT, (bx1 + 1) * BT - 1, (by1 + 1) * BT - 1] };
     this.log(`Rendering ${blocks.length} blocks at zoom ${z} (${(pixel * 100).toFixed(1)} cm/px)…`);
+    this.event('blocks', { z, size: BT * 256, blocks: blocks.map((b) => [b.bx, b.by]) });
     const t0 = performance.now();
     let done = 0;
-    await Promise.all(blocks.map(async (b) => {
-      for (const g of await this.renderBlock(ctx, b)) gapTiles.add(g);
-      this.progress({ stage: 'render', f: ++done / blocks.length });
+    await Promise.all(blocks.map(async (b, k) => {
+      // the pool runs a few at a time; the others wait in its queue
+      const job = this.renderBlock(ctx, b, () => this.event('block', { k, state: 'start' }));
+      for (const g of await job) gapTiles.add(g);
+      done++;
+      this.event('block', { k, state: 'done' });
+      this.progress({ stage: 'render', f: done / blocks.length, done, total: blocks.length });
     }));
     this.checkCancel();
     this.log(`Rendered ${this.store.count.toLocaleString()} tiles in ${((performance.now() - t0) / 1000).toFixed(0)} s.`);
@@ -435,10 +470,11 @@ export class Project {
   }
 
   /** Render one block into tiles at the map zoom and two levels below; returns tiles with gaps ("x,y"). */
-  async renderBlock(ctx, b) {
+  async renderBlock(ctx, b, onStart) {
     const wj = this.windowJob(ctx, { corners: b.corners, px0: b.px0, py0: b.py0, w: b.size, h: b.size, z: ctx.z, pixel: ctx.pixel }, b.cand);
     if (!wj) return [];
-    const res = await this.pool.run('render', { ...wj, z: ctx.z, tx0: b.bx * ctx.BT, ty0: b.by * ctx.BT, nx: ctx.BT, ny: ctx.BT, down: 2, format: ctx.P.format, quality: ctx.P.quality });
+    // the pool reports progress { started } when a worker takes the job
+    const res = await this.pool.run('render', { ...wj, z: ctx.z, tx0: b.bx * ctx.BT, ty0: b.by * ctx.BT, nx: ctx.BT, ny: ctx.BT, down: 2, format: ctx.P.format, quality: ctx.P.quality }, [], onStart && ((m) => { if (m.started) onStart(); }));
     const gaps = [];
     for (const t of res.tiles) {
       if (t.blob) this.store.set(t.z, t.x, t.y, t.blob);
@@ -697,6 +733,139 @@ export class Project {
     this.progress({ stage: 'seams', f: 1 });
     this.log(`Placed seams between photos (${(cell * 100).toFixed(0)} cm cells) in ${((performance.now() - t0) / 1000).toFixed(1)} s.`);
     return { ...grid, ids };
+  }
+
+  // ---------------- ground control points ----------------
+
+  /** Read a GCP file (the photos must be loaded). Marks already made for points of the same name are kept. */
+  async loadGcps(file) {
+    const parsed = parseGcpFile(await file.text());
+    if (!parsed.points.length) throw new Error(parsed.warnings[0] || 'No points found in the GCP file.');
+    this.gcpParsed = parsed;
+    this.gcpFileName = file.name;
+    this.gcpOverride = null;
+    this.resolveGcps();
+    for (const w of parsed.warnings.slice(0, 3)) this.log(`${file.name}: ${w}`, 'warn');
+    return this.gcps;
+  }
+
+  /** Work out (or set: override { epsg, order }) the GCP file's coordinate system. */
+  resolveGcps(override = this.gcpOverride) {
+    if (!this.gcpParsed || !this.ds) return;
+    const ims = this.ds.images.filter((im) => im.meta.lat != null);
+    const near = [median(ims.map((im) => im.meta.lat)), median(ims.map((im) => im.meta.lon))];
+    const r = resolveGcps(this.gcpParsed, near, override);
+    if (!r) throw new Error(override ? 'The points cannot be read in that coordinate system.' : 'Could not work out the coordinate system of the GCP file.');
+    this.gcpOverride = override;
+    const old = new Map(this.gcps.map((g) => [g.name, g]));
+    const byName = new Map(this.ds.images.map((im) => [im.name.toLowerCase(), im.id]));
+    let marks = 0, unknown = 0;
+    this.gcps = r.points.map((p, k) => {
+      const prev = old.get(p.name);
+      const m = prev ? prev.marks : new Map();
+      for (const mk of p.marks) {
+        const id = byName.get(mk.image.split(/[\\/]/).pop().toLowerCase());
+        if (id == null) { unknown++; continue; }
+        m.set(id, [mk.u, mk.v]); marks++;
+      }
+      return { id: k, name: p.name, lat: p.lat, lon: p.lon, h: p.h, check: prev?.check ?? false, marks: m };
+    });
+    this.gcpCrs = { name: r.crs.name, epsg: r.crs.epsg, order: r.order, guessed: r.guessed, distance: r.distance };
+    const axes = { latlon: 'latitude, longitude', lonlat: 'longitude, latitude', en: 'easting, northing', ne: 'northing, easting' }[r.order];
+    this.log(`Ground control: ${this.gcps.length} point(s) in ${r.crs.name} (${axes}${r.guessed ? ', worked out from where the photos are' : ''}), median ${r.distance < 1000 ? Math.round(r.distance) + ' m' : (r.distance / 1000).toFixed(1) + ' km'} from the photos` +
+      (marks ? `; ${marks} mark(s) in the photos read from the file` : '') + (unknown ? `; ${unknown} mark(s) name photos that are not loaded` : '') + '.', r.distance > 3000 ? 'warn' : 'info');
+    if (r.distance > 3000) this.log('The control points are far from the photos: check the coordinate system.', 'warn');
+  }
+
+  /** A GCP's surveyed position in the local frame. */
+  gcpENU(g) {
+    const f = this.ds.frame, F = new LocalFrame(f.lat0, f.lon0, f.h0);
+    return F.toENU(g.lat, g.lon, g.h);
+  }
+
+  /** Control and check points marked in two or more photos, for the alignment. */
+  gcpInput() {
+    const ok = new Set(enabledImages(this.ds).map((im) => im.id));
+    const s = this.gcpAccuracy;
+    return this.gcps.map((g) => ({
+      name: g.name, X: this.gcpENU(g), sigma: [s, s, 1.5 * s], check: !!g.check,
+      obs: [...g.marks].filter(([id]) => ok.has(id)).map(([id, [u, v]]) => ({ id, u, v })),
+    })).filter((g) => g.obs.length >= 2);
+  }
+
+  /** Changes to marks or settings that need the photos aligned again. */
+  gcpKey() {
+    const g = this.gcpInput();
+    return g.length ? JSON.stringify([this.gcpAccuracy, g.map((x) => [x.name, x.check, x.X.map((v) => +v.toFixed(3)), x.obs.map((o) => [o.id, +o.u.toFixed(1), +o.v.toFixed(1)])])]) : '';
+  }
+
+  /**
+   * Where GCP g should be in each photo: the photos that see it, best first (nearest the middle),
+   * with the predicted pixel. From the marks once there are any (two: triangulated; one: that ray
+   * meets the surface), else from the surveyed position moved by the offset the other marked points
+   * show (the GPS offset) and put on the surface.
+   * Returns { source: 'marks' | 'mark' | 'survey', photos: [{ id, name, u, v, w, h, marked }] }.
+   */
+  gcpPredict(g) {
+    const ds = this.ds, r = this.recon;
+    const hf = r?.surface ? heightFn(r.surface) : () => ds.groundZ ?? 0;
+    const K = (im) => ds.cameras[im.cam].K;
+    const marked = [...g.marks].map(([id, uv]) => [ds.images[id], uv]).filter(([im]) => im?.R && im.C && im.enabled);
+    let X = null, source = 'survey';
+    if (marked.length >= 2) {
+      X = triangulate(marked.map(([im, [u, v]]) => ({ K: K(im), R: im.R, C: im.C, u, v })));
+      source = 'marks';
+    }
+    if (!X && marked.length >= 1) {
+      const [im, [u, v]] = marked[0];
+      X = pixelToSurface(K(im), im.R, im.C, u, v, hf, ds.groundZ ?? 0);
+      source = 'mark';
+    }
+    if (!X) {
+      const e = this.gcpENU(g), off = this.gcpOffset(g);
+      X = [e[0] + off[0], e[1] + off[1], 0];
+      X[2] = hf(X[0], X[1]);
+    }
+    const photos = [];
+    for (const im of enabledImages(ds)) {
+      if (!im.R || !im.C) continue;
+      const k = K(im), p = project(k, im.R, im.C, X[0], X[1], X[2], validR2(k));
+      const has = g.marks.has(im.id);
+      if (!has && (!p || p[0] < 0 || p[1] < 0 || p[0] > k.w || p[1] > k.h)) continue;
+      photos.push({ id: im.id, name: im.name, u: p ? p[0] : k.w / 2, v: p ? p[1] : k.h / 2, w: k.w, h: k.h, marked: has, d: p ? Math.hypot(p[0] - k.w / 2, p[1] - k.h / 2) / k.w : 1 });
+    }
+    photos.sort((a, b) => b.marked - a.marked || a.d - b.d);
+    return { source, X, photos };
+  }
+
+  /** The horizontal offset between where the marked GCPs are in the photos and where they were surveyed. */
+  gcpOffset(except) {
+    const ds = this.ds, K = (im) => ds.cameras[im.cam].K;
+    const offs = [];
+    for (const g of this.gcps) {
+      if (g === except) continue;
+      const obs = [...g.marks].map(([id, [u, v]]) => { const im = ds.images[id]; return im?.R && im.C && im.enabled ? { K: K(im), R: im.R, C: im.C, u, v } : null; }).filter(Boolean);
+      if (obs.length < 2) continue;
+      const X = triangulate(obs);
+      if (!X) continue;
+      const e = this.gcpENU(g);
+      offs.push([X[0] - e[0], X[1] - e[1]]);
+    }
+    return offs.length ? [median(offs.map((o) => o[0])), median(offs.map((o) => o[1]))] : [0, 0];
+  }
+
+  /** A square crop of a photo, size×size full-resolution pixels centred on (cx, cy), scaled to out×out. */
+  async photoCrop(id, cx, cy, size, out) {
+    size = Math.max(16, Math.round(size));
+    const sx = Math.round(cx - size / 2), sy = Math.round(cy - size / 2);
+    this.pool.limit('crop', this.mobile ? 1 : 3);
+    const blob = await this.pool.run('crop', { file: this.files.get(id), sx, sy, sw: size, sh: size, dw: out, dh: out });
+    return { blob, sx, sy, size, out };
+  }
+
+  /** The marks as an OpenDroneMap gcp_list.txt. */
+  gcpMarksFile() {
+    return writeOdmGcpList(this.gcps.filter((g) => g.marks.size), (id) => this.ds.images[id].name);
   }
 
   /** Lat/lon bounds of the rendered map. */

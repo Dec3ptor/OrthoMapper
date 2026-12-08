@@ -13,7 +13,7 @@ import { downsampleRGBA, encodeTile, decodeTile } from './tiles.js';
 import { deflateTile } from './tiff.js';
 
 const handlers = {
-  prep, match, shift, recon, render, preview, pyramid, tiffTile, fillGaps,
+  prep, match, shift, recon, render, preview, pyramid, tiffTile, fillGaps, crop,
   seamSamples: (a) => { const r = seamSamples(a); return { result: r, transfer: [r.idx.buffer, r.cost.buffer, r.samp.buffer] }; },
   seams: ({ grid, photos, opts }) => { const ids = solveSeams(grid, photos, opts); return { result: ids, transfer: [ids.buffer] }; },
 };
@@ -95,7 +95,7 @@ function match({ I, J, cam, opts }) {
 /** Bundle adjustment, then surface and radiometry. ds arrives as plain data. */
 function recon({ ds, kps, pairs, opts, surfaceMode = 'surface', surfaceCell }, progress) {
   const kmap = new Map(kps);
-  const r = reconstruct(ds, kmap, pairs, { ...opts, log: (m) => progress({ log: m }), progress: (f) => progress({ f }) });
+  const r = reconstruct(ds, kmap, pairs, { ...opts, log: (m) => progress({ log: m }), progress: (f) => progress({ f }), cams: (a) => progress({ cams: a }) });
   if (!r.ok) return { result: { ok: false, reason: r.reason } };
   const P = r.points;
   // ground height for footprints: low percentile of the cloud
@@ -128,7 +128,7 @@ function recon({ ds, kps, pairs, opts, surfaceMode = 'surface', surfaceCell }, p
   return {
     result: {
       ok: true, rms: r.rms, aligned: r.aligned, unconnected: r.unconnected, tracks: r.tracks, gpsResidualMedian: r.gpsResidualMedian,
-      intrinsics: r.intrinsics, images, cameras, groundZ, bounds, surface, coverage, beta: radio.beta, radioStats: radio.stats, points: pts,
+      intrinsics: r.intrinsics, images, cameras, groundZ, bounds, surface, coverage, beta: radio.beta, radioStats: radio.stats, points: pts, gcp: r.gcp,
     },
     transfer: [pts.xyz.buffer],
   };
@@ -170,6 +170,16 @@ async function loadSources(sources) {
     pixels.set(s.id, { data: ctx.getImageData(0, 0, s.dw, s.dh).data, w: s.dw, h: s.dh, ox: s.sx, oy: s.sy, s: s.dw / s.sw });
   }
   return pixels;
+}
+
+/** A crop of a photo (full-resolution rectangle sx, sy, sw, sh) scaled to dw × dh, as a JPEG. */
+async function crop({ file, sx, sy, sw, sh, dw, dh }) {
+  const bmp = await createImageBitmap(file, sx, sy, sw, sh);
+  const [c, ctx] = canvas2d(dw, dh);
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(bmp, 0, 0, dw, dh);
+  bmp.close();
+  return { result: await c.convertToBlob({ type: 'image/jpeg', quality: 0.9 }) };
 }
 
 /** Render a small window of the map (job.w × job.h) to a PNG, for previews. */

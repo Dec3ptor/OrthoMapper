@@ -66,6 +66,7 @@ export class Pool {
       slot.job = job;
       this.active.set(job.type, (this.active.get(job.type) || 0) + 1);
       slot.w.postMessage({ seq: job.seq, type: job.type, payload: job.payload }, job.transfer);
+      job.onProgress?.({ started: true });
     }
   }
 

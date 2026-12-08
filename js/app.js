@@ -5,6 +5,7 @@ import { LocalFrame, mercPixelSize } from './geo.js';
 import { timeOrder, enabledImages } from './dataset.js';
 import * as X from './exports.js';
 import { initPlanner } from './mission/ui.js';
+import { gcpCrsChoices } from './gcp.js';
 
 const L = window.L;
 const $ = (id) => document.getElementById(id);
@@ -33,7 +34,7 @@ const layers = { foot: L.layerGroup(), cams: L.layerGroup(), path: L.layerGroup(
 layers.cams.addTo(procLayers);
 
 function newProject() {
-  const p = new Project({ log: addLog, progress: onProgress });
+  const p = new Project({ log: addLog, progress: onProgress, event: onEvent });
   p.logLines = logLines;
   $('workerCount').textContent = p.poolSize;
   return p;
@@ -55,18 +56,167 @@ function toast(msg, ms = 4000) {
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => { t.hidden = true; }, ms);
 }
-const STAGES = { metadata: 'Reading photo details', prep: 'Checking photos', match: 'Matching overlapping photos', adjust: 'Aligning photos', seams: 'Placing seams between photos', render: 'Rendering the map', pyramid: 'Building zoom levels' };
-function onProgress({ stage, f }) {
+const STAGES = { metadata: 'Reading photos', prep: 'Checking photos', match: 'Matching overlapping photos', adjust: 'Aligning photos', seams: 'Placing seams between photos', render: 'Drawing the map', pyramid: 'Building zoom levels' };
+const UNITS = { metadata: 'photos', prep: 'photos', match: 'photo pairs', render: 'map blocks' };
+
+// ---------------- progress: in the panel and over the map ----------------
+const hud = document.createElement('div');
+hud.className = 'map-hud';
+hud.hidden = true;
+hud.innerHTML = '<img class="hud-thumb" alt="" hidden><div class="hud-text"><b class="hud-stage"></b><span class="hud-detail"></span></div><span class="hud-pct"></span><button class="hud-cancel" type="button">Cancel</button><div class="hud-bar"><i></i></div>';
+$('map').appendChild(hud);
+window.L.DomEvent.disableClickPropagation(hud);
+hud.querySelector('.hud-cancel').addEventListener('click', () => $('btnCancel').click());
+let prog = null, progFrame = 0, stageName = null, stageT0 = 0;
+function onProgress(p) {
+  if (p.stage !== stageName) { stageName = p.stage; stageT0 = performance.now(); prog = { ...p }; }
+  else prog = { ...prog, ...p };
+  if (!progFrame) progFrame = requestAnimationFrame(paintProgress);
+}
+function fmtDuration(s) {
+  if (s < 50) return `${Math.max(5, Math.round(s / 5) * 5)} s`;
+  if (s < 3600) return `${Math.round(s / 60)} min`;
+  return `${Math.floor(s / 3600)} h ${Math.round((s % 3600) / 60)} min`;
+}
+function paintProgress() {
+  progFrame = 0;
+  if (!prog || !busy) return;
+  const { stage, f, done, total, id } = prog;
+  const pct = f != null ? `${Math.round(f * 100)}%` : '';
+  const el = (performance.now() - stageT0) / 1000;
+  const left = f > 0.03 && f < 1 && el > 4 ? ` · about ${fmtDuration((el * (1 - f)) / f)} left` : '';
+  const detail = (done != null ? `${fmt(done)} of ${fmt(total)} ${UNITS[stage] || ''}` : '') + left;
   $('prog').hidden = false;
   $('progLabel').textContent = STAGES[stage] || stage;
-  $('progPct').textContent = f != null ? `${Math.round(f * 100)}%` : '';
+  $('progPct').textContent = pct;
   $('progFill').style.width = `${Math.round((f || 0) * 100)}%`;
+  hud.hidden = false;
+  hud.querySelector('.hud-stage').textContent = STAGES[stage] || stage;
+  hud.querySelector('.hud-detail').textContent = detail.replace(/^ · /, '');
+  hud.querySelector('.hud-pct').textContent = pct;
+  hud.querySelector('.hud-bar i').style.width = `${Math.round((f || 0) * 100)}%`;
+  const th = hud.querySelector('.hud-thumb'), url = id != null ? project.prep.get(id)?.thumbURL : null;
+  th.hidden = !url;
+  if (url && th.getAttribute('src') !== url) th.src = url;
+}
+function hideProgress() {
+  prog = null; stageName = null;
+  hud.hidden = true;
+  $('prog').hidden = true;
+}
+
+// ---------------- the work, drawn live on the map ----------------
+// photos as they are read, photos as they are checked, links between photos as they are matched,
+// cameras moving into place while they are aligned, the 3D tie points, and the map blocks being drawn
+const liveRenderer = L.canvas({ padding: 0.3 });
+const live = { dots: L.layerGroup(), links: L.layerGroup(), blocks: L.layerGroup() };
+let liveBounds = null, blockRects = [], pointsLayer = null, pointsShownByBuild = false;
+function onEvent(type, d) {
+  if (type === 'photoRead') {
+    const ll = L.latLng(d.lat, d.lon);
+    L.circleMarker(ll, { renderer: liveRenderer, radius: 3.5, color: '#fff', weight: 1, fillColor: '#0b7a75', fillOpacity: 0.9, interactive: false }).addTo(live.dots);
+    if (!live.dots._map) live.dots.addTo(procLayers);
+    const n = live.dots.getLayers().length;
+    liveBounds = liveBounds ? liveBounds.extend(ll) : L.latLngBounds(ll, ll);
+    if (n === 1) map.setView(ll, Math.max(map.getZoom(), 16));
+    else if (n % 15 === 0 && !map.getBounds().pad(-0.1).contains(liveBounds)) map.fitBounds(liveBounds.pad(0.3), { maxZoom: 19, animate: false });
+  } else if (type === 'prepStart') {
+    for (const id of d.ids) camMarkers.get(id)?.setStyle({ fillOpacity: 0.15 });
+  } else if (type === 'prepDone') {
+    camMarkers.get(d.id)?.setStyle({ fillOpacity: 1 });
+  } else if (type === 'pairs') {
+    live.links.clearLayers();
+    live.links.addTo(procLayers);
+  } else if (type === 'pairDone') {
+    const a = camMarkers.get(d.i), b = camMarkers.get(d.j);
+    if (!a || !b || !d.n) return;
+    L.polyline([a.getLatLng(), b.getLatLng()], { renderer: liveRenderer, color: '#00e5ff', weight: 0.7 + Math.min(2.3, d.n / 250), opacity: 0.8, interactive: false }).addTo(live.links);
+  } else if (type === 'cams') {
+    // the links no longer meet the moving cameras
+    live.links.clearLayers();
+    const fr = frame(), c = d.cams;
+    for (let k = 0; k < c.length; k += 3) {
+      const g = fr.toGeodetic(c[k + 1], c[k + 2], 0);
+      camMarkers.get(c[k])?.setLatLng([g[0], g[1]]);
+    }
+  } else if (type === 'aligned') {
+    if (pointsLayer) procLayers.removeLayer(pointsLayer);
+    pointsLayer = d.points?.n ? makePointLayer(d.points, frame()) : null;
+    if (pointsLayer && !$('lyrPoints').checked) { pointsLayer.addTo(procLayers); pointsShownByBuild = true; }
+    else if (pointsLayer) pointsLayer.addTo(procLayers);
+  } else if (type === 'blocks') {
+    live.blocks.clearLayers();
+    live.blocks.addTo(procLayers);
+    blockRects = d.blocks.map(([bx, by]) => L.rectangle(
+      [map.unproject([bx * d.size, (by + 1) * d.size], d.z), map.unproject([(bx + 1) * d.size, by * d.size], d.z)],
+      { renderer: liveRenderer, color: '#ffffff', weight: 1, dashArray: '3 4', opacity: 0.7, fill: false, interactive: false },
+    ).addTo(live.blocks));
+  } else if (type === 'block') {
+    const r = blockRects[d.k];
+    if (!r) return;
+    if (d.state === 'start') r.setStyle({ color: '#ffd600', weight: 2.5, dashArray: null, opacity: 1 });
+    else live.blocks.removeLayer(r);
+  }
+}
+/** Clear what was drawn while working (called when the work ends). */
+function endLive() {
+  live.dots.clearLayers(); live.links.clearLayers(); live.blocks.clearLayers();
+  for (const g of Object.values(live)) procLayers.removeLayer(g);
+  blockRects = []; liveBounds = null;
+  if (pointsLayer && pointsShownByBuild && !$('lyrPoints').checked) procLayers.removeLayer(pointsLayer);
+  pointsShownByBuild = false;
+}
+
+/** The sparse 3D points as dots coloured by height (at most ~120k drawn). */
+function makePointLayer(pts, fr) {
+  const step = Math.max(1, Math.ceil(pts.n / 120000)), m = Math.ceil(pts.n / step);
+  const wx = new Float32Array(m), wy = new Float32Array(m), z = new Float32Array(m);
+  for (let i = 0, k = 0; i < pts.n; i += step, k++) {
+    const g = fr.toGeodetic(pts.xyz[3 * i], pts.xyz[3 * i + 1], pts.xyz[3 * i + 2]);
+    const p = map.project([g[0], g[1]], 0);
+    wx[k] = p.x; wy[k] = p.y; z[k] = pts.xyz[3 * i + 2];
+  }
+  const sorted = Float32Array.from(z).sort();
+  const z0 = sorted[Math.floor(m * 0.02)], z1 = sorted[Math.floor(m * 0.98)] + 1e-3;
+  // blue (low) → green → yellow → red (high)
+  const ramp = ['#2c7bb6', '#00a6ca', '#00ccbc', '#90eb9d', '#ffff8c', '#f9d057', '#f29e2e', '#e76818', '#d7191c'];
+  const bin = new Uint8Array(m);
+  for (let k = 0; k < m; k++) bin[k] = Math.max(0, Math.min(ramp.length - 1, Math.floor(((z[k] - z0) / (z1 - z0)) * ramp.length)));
+  const Layer = L.Layer.extend({
+    onAdd(mp) {
+      this._c = L.DomUtil.create('canvas', 'leaflet-zoom-hide point-layer');
+      mp.getPanes().overlayPane.appendChild(this._c);
+      mp.on('moveend zoomend resize', this._draw, this);
+      this._draw();
+    },
+    onRemove(mp) { this._c.remove(); mp.off('moveend zoomend resize', this._draw, this); },
+    _draw() {
+      const mp = this._map, size = mp.getSize(), c = this._c, dpr = Math.min(2, window.devicePixelRatio || 1);
+      const tl = mp.containerPointToLayerPoint([0, 0]);
+      L.DomUtil.setPosition(c, tl);
+      c.width = size.x * dpr; c.height = size.y * dpr; c.style.width = size.x + 'px'; c.style.height = size.y + 'px';
+      const ctx = c.getContext('2d');
+      ctx.scale(dpr, dpr);
+      const sc = 2 ** mp.getZoom(), o = mp.getPixelOrigin(), ox = o.x + tl.x, oy = o.y + tl.y;
+      const r = Math.max(1.2, Math.min(3, sc / 2 ** 18 * 1.5));
+      for (let b = 0; b < ramp.length; b++) {
+        ctx.fillStyle = ramp[b];
+        for (let k = 0; k < m; k++) {
+          if (bin[k] !== b) continue;
+          const x = wx[k] * sc - ox, y = wy[k] * sc - oy;
+          if (x < -2 || y < -2 || x > size.x + 2 || y > size.y + 2) continue;
+          ctx.fillRect(x - r / 2, y - r / 2, r, r);
+        }
+      }
+    },
+  });
+  return new Layer({ pane: 'overlayPane' });
 }
 function setBusy(b) {
   busy = b;
   $('btnBuild').disabled = b; $('btnAnalyse').disabled = b; $('btnClear').disabled = b;
   $('btnCancel').hidden = !b;
-  if (!b) $('prog').hidden = true;
+  if (!b) { hideProgress(); endLive(); }
   document.querySelectorAll('[data-export]').forEach((el) => { el.disabled = b; });
   updatePickButtons();
 }
@@ -117,6 +267,8 @@ async function addFiles(files) {
     $('inputActions').hidden = false;
     $('cardBuild').hidden = !project.ds.ok;
     fillZoomOptions();
+    showGcpCard();
+    if (project.gcps.length) $('cardGcp').open = true;
   } catch (e) { report(e); } finally { setBusy(false); }
 }
 
@@ -124,6 +276,8 @@ function resetResults() {
   for (const p of project.prep.values()) if (p.thumbURL) URL.revokeObjectURL(p.thumbURL);
   project.prep.clear();
   setPicking(false);
+  closeGcp();
+  if (pointsLayer) { procLayers.removeLayer(pointsLayer); pointsLayer = null; }
   project.analysis = null; project.recon = null; project.map = null; project.store.clear();
   project.seams = null; project.seamEdits = []; project.seamUndo = [];
   project.stage = 'files';
@@ -145,11 +299,13 @@ $('btnClear').addEventListener('click', () => {
   if (busy) return;
   resetResults();
   setPicking(false);
+  closeGcp();
   project.destroy();
   project = newProject();
   for (const g of Object.values(layers)) g.clearLayers();
   if (orthoLayer) { procLayers.removeLayer(orthoLayer); orthoLayer = null; }
   $('inputSummary').textContent = ''; $('inputActions').hidden = true; $('cardBuild').hidden = true; $('log').innerHTML = '';
+  showGcpCard();
   logLines.length = 0;
 });
 
@@ -284,6 +440,11 @@ function drawCoverage(c, fr) {
 }
 const layerToggle = (id, g) => $(id).addEventListener('change', (e) => { if (e.target.checked) g.addTo(procLayers); else procLayers.removeLayer(g); });
 layerToggle('lyrFoot', layers.foot); layerToggle('lyrCams', layers.cams); layerToggle('lyrPath', layers.path); layerToggle('lyrCover', layers.cover);
+$('lyrPoints').addEventListener('change', (e) => {
+  pointsShownByBuild = false;
+  if (!pointsLayer) return;
+  if (e.target.checked) pointsLayer.addTo(procLayers); else procLayers.removeLayer(pointsLayer);
+});
 $('lyrOrtho').addEventListener('change', (e) => { if (!orthoLayer) return; if (e.target.checked) orthoLayer.addTo(procLayers); else procLayers.removeLayer(orthoLayer); });
 $('optPixel').addEventListener('change', (e) => { $('map').classList.toggle('pixelated', e.target.checked); orthoLayer?.setPixelated(e.target.checked); });
 $('orthoOpacity').addEventListener('input', (e) => orthoLayer?.setOpacity(+e.target.value));
@@ -349,7 +510,7 @@ async function build() {
     const P = PRESETS[preset];
     const needPrep = enabledImages(project.ds).some((im) => project.prep.get(im.id)?.matchSize !== P.matchSize);
     if (needPrep || !project.analysis) { await project.preparePhotos(preset); renderQuality(); }
-    const key = preset + ':' + enabledImages(project.ds).map((im) => im.id).join(',');
+    const key = preset + ':' + enabledImages(project.ds).map((im) => im.id).join(',') + '|' + project.gcpKey();
     if (!project.recon || project.alignKey !== key || $('optRealign').checked) {
       await project.align(preset);
       project.alignKey = key;
@@ -361,6 +522,7 @@ async function build() {
     await project.render(preset, zOverride);
     showOrtho(project.map.z, false);
     showResult();
+    showGcpCard();
     addLog(`Done in ${fmt((performance.now() - t0) / 1000)} s.`, 'ok');
     toast('Map ready. Zoom in to check the detail.');
   } catch (e) { report(e); } finally { setBusy(false); }
@@ -383,7 +545,9 @@ function showResult() {
     stat('GPS correction', `${fmt(r.gpsResidualMedian, 1)} m`) +
     stat('map pixel', `${fmt(m.pixel * 100, 2)} cm`) +
     stat('tiles', fmt(project.store.count)) +
-    stat('size', `${fmt(project.store.bytes / 1048576, 1)} MB`);
+    stat('size', `${fmt(project.store.bytes / 1048576, 1)} MB`) +
+    (r.gcp?.control?.n ? stat(`control point error (${r.gcp.control.n})`, `${fmt(r.gcp.control.xy * 100, 1)} / ${fmt(r.gcp.control.z * 100, 1)} cm`, r.gcp.control.xy < 0.05 ? 'good' : r.gcp.control.xy < 0.15 ? 'warn' : 'bad') : '') +
+    (r.gcp?.check?.n ? stat(`check point error (${r.gcp.check.n})`, `${fmt(r.gcp.check.xy * 100, 1)} / ${fmt(r.gcp.check.z * 100, 1)} cm`, r.gcp.check.xy < 0.05 ? 'good' : r.gcp.check.xy < 0.15 ? 'warn' : 'bad') : '');
   $('cardResult').hidden = false;
   updatePickButtons();
 }
@@ -566,6 +730,292 @@ async function undoPick() {
   } catch (e) { report(e); } finally { pickBusy = false; setBusy(false); updatePickButtons(); }
 }
 
+// ---------------- ground control points ----------------
+// Load the surveyed coordinates, mark each target in a few photos (the app shows where it should
+// be), and the next build places the map on them.
+const gcpLayer = L.layerGroup().addTo(procLayers);
+const gcpPanel = document.createElement('div');
+gcpPanel.className = 'pick-panel gcp-panel';
+gcpPanel.hidden = true;
+map.getContainer().appendChild(gcpPanel);
+L.DomEvent.disableClickPropagation(gcpPanel);
+L.DomEvent.disableScrollPropagation(gcpPanel);
+let gcpOpen = null; // { g, pred, sel, zoom, view, seq, urls, thumbs }
+
+function gcpResults() { return new Map((project.recon?.gcp?.points || []).map((p) => [p.name, p])); }
+function gcpStale() { return project.recon && project.alignKey && !project.alignKey.endsWith('|' + project.gcpKey()); }
+
+function showGcpCard() {
+  const ok = !!project.ds?.ok;
+  $('cardGcp').hidden = !ok;
+  drawGcpMarkers();
+  if (!ok) return;
+  const gs = project.gcps, n = gs.length;
+  $('gcpSettings').hidden = !n;
+  $('btnGcpMarks').disabled = !gs.some((g) => g.marks.size);
+  const ready = gs.filter((g) => g.marks.size >= 2).length;
+  $('gcpBadge').textContent = n ? `· ${ready} of ${n} marked` : '';
+  if (!n) return;
+  const c = project.gcpCrs;
+  $('gcpInfo').innerHTML = `<b>${n}</b> point(s) from ${esc(project.gcpFileName || 'the file')}: ${esc(c.name)}${c.guessed ? ', worked out from where the photos are' : ''}.`;
+  const near = [project.ds.frame.lat0, project.ds.frame.lon0];
+  $('gcpCrs').innerHTML = `<option value="">Automatic (${esc(c.name)})</option>` + gcpCrsChoices(near).map((x) => `<option value="${x.epsg}">${esc(x.name)}</option>`).join('');
+  $('gcpCrs').value = project.gcpOverride?.epsg ? String(project.gcpOverride.epsg) : '';
+  $('gcpAcc').value = String(project.gcpAccuracy);
+  const res = gcpResults(), stale = gcpStale();
+  $('gcpList').innerHTML = gs.map((g) => {
+    const r = stale ? null : res.get(g.name);
+    const e = r?.d ? Math.hypot(r.d[0], r.d[1]) : null;
+    const cls = e == null ? '' : e < 0.05 ? 'good' : e < 0.15 ? 'warn' : 'bad';
+    const k = g.marks.size;
+    return `<div class="gcp-row"><b title="${esc(g.name)}">${esc(g.name)}<small>${k ? `marked in ${k} photo${k > 1 ? 's' : ''}` : 'not marked yet'}</small></b>` +
+      `<span class="gcp-err ${cls}" title="Where the marks put it, against where it was surveyed: horizontal / vertical">${e == null ? '' : `${fmt(e * 100, 1)} / ${fmt(Math.abs(r.d[2]) * 100, 1)} cm`}</span>` +
+      `<select data-check="${g.id}" aria-label="Use of ${esc(g.name)}"><option value="0"${g.check ? '' : ' selected'}>Control</option><option value="1"${g.check ? ' selected' : ''}>Check</option></select>` +
+      `<button class="btn" data-mark="${g.id}">Mark</button></div>`;
+  }).join('');
+  const aligned = project.ds.images.some((im) => im.aligned);
+  const G = project.recon?.gcp;
+  $('gcpHint').innerHTML = !aligned
+    ? 'Next: <b>build a map</b> (Draft is quickest). The photos are then aligned, so the app can show where each target should be in each photo. Mark every target in 3 or more photos, then build again at the quality you want.'
+    : stale ? `<b>Marks changed:</b> build the map again to place it on them. ${ready < 3 ? 'Three or more control points, spread around the area, work best.' : ''}`
+    : G?.control?.n ? `The map is placed on ${G.control.n} control point(s): ${fmt(G.control.xy * 100, 1)} cm horizontal, ${fmt(G.control.z * 100, 1)} cm vertical (RMS)${G.check.n ? `; check points ${fmt(G.check.xy * 100, 1)} / ${fmt(G.check.z * 100, 1)} cm` : ''}. Control points place the map; check points are only measured, to show the accuracy.`
+    : 'Tap <b>Mark</b> (or a GCP on the map), then tap the centre of the target in each photo. Control points place the map; check points are only measured, to show the accuracy.';
+}
+
+function drawGcpMarkers() {
+  gcpLayer.clearLayers();
+  if (!project.ds?.ok) return;
+  const res = gcpStale() ? new Map() : gcpResults();
+  for (const g of project.gcps) {
+    const st = g.marks.size >= 3 ? 'done' : g.marks.size ? 'some' : '';
+    const m = L.marker([g.lat, g.lon], {
+      icon: L.divIcon({ className: '', html: `<div class="gcp-pin ${st} ${g.check ? 'check' : ''}"><i></i><span>${esc(g.name)}</span></div>`, iconSize: [18, 18], iconAnchor: [9, 9] }),
+      keyboard: false, zIndexOffset: 1000, title: `${g.name}: tap to mark it in the photos`,
+    });
+    const r = res.get(g.name);
+    if (r?.d) m.bindTooltip(`${esc(g.name)}${g.check ? ' (check)' : ''}: ${fmt(Math.hypot(r.d[0], r.d[1]) * 100, 1)} cm horizontal, ${fmt(r.d[2] * 100, 1)} cm vertical`, { direction: 'top', offset: [0, -8] });
+    m.on('click', () => openGcp(g));
+    m.addTo(gcpLayer);
+  }
+}
+
+$('pickGcp').addEventListener('change', async (e) => {
+  const f = e.target.files[0];
+  e.target.value = '';
+  if (!f || busy || !project.ds?.ok) return;
+  try {
+    await project.loadGcps(f);
+    $('cardGcp').open = true;
+    showGcpCard();
+    const b = L.latLngBounds(project.gcps.map((g) => [g.lat, g.lon]));
+    if (b.isValid()) map.fitBounds(b.extend(map.getBounds()).pad(0.05), { maxZoom: 19 });
+  } catch (err) { report(err); }
+});
+$('gcpCrs').addEventListener('change', (e) => {
+  try { project.resolveGcps(e.target.value ? { epsg: +e.target.value } : null); } catch (err) { toast(err.message); }
+  showGcpCard();
+});
+$('gcpAcc').addEventListener('change', (e) => { project.gcpAccuracy = +e.target.value; showGcpCard(); });
+$('gcpList').addEventListener('change', (e) => {
+  const id = e.target.dataset.check;
+  if (id == null) return;
+  project.gcps[+id].check = e.target.value === '1';
+  showGcpCard();
+});
+$('gcpList').addEventListener('click', (e) => { const b = e.target.closest('[data-mark]'); if (b) openGcp(project.gcps[+b.dataset.mark]); });
+$('btnGcpMarks').addEventListener('click', () => X.download(new Blob([project.gcpMarksFile()], { type: 'text/plain' }), 'gcp_list.txt'));
+
+/** Photo pixel size (m) of a photo, for sizing crops. */
+function photoGsd(id) {
+  const im = project.ds.images[id], K = project.ds.cameras[im.cam].K;
+  return im.gsd > 0 ? im.gsd : Math.max(5, im.C[2] - (project.ds.groundZ ?? 0)) / K.f;
+}
+/** How much of a photo (full-resolution pixels across) to show around a predicted point. */
+function gcpRegion(id, source) {
+  const aligned = project.ds.images[id].aligned;
+  const m = source === 'survey' ? (aligned ? 8 : 16) : 2;
+  return Math.max(96, Math.min(3200, m / photoGsd(id)));
+}
+
+function openGcp(g) {
+  if (!g || busy) { if (busy) toast('Wait for the current job to finish.'); return; }
+  setPicking(false);
+  const main = document.querySelector('main');
+  // on phones the panel goes away while marking and comes back after, as it was
+  const sheet = gcpOpen ? gcpOpen.sheet : !main.classList.contains('sheet-hidden');
+  closeGcp(true);
+  const pred = project.gcpPredict(g);
+  if (!pred.photos.length) { restoreSheet(sheet); toast(`No photo sees ${g.name}. Check the coordinate system of the GCP file.`); return; }
+  gcpOpen = { g, pred, sel: (pred.photos.find((p) => !p.marked) || pred.photos[0]).id, zoom: null, view: null, seq: 0, urls: [], thumbs: new Map(), sheet };
+  if (matchMedia('(max-width: 800px)').matches) { main.classList.add('sheet-hidden'); setTimeout(() => map.invalidateSize(), 50); }
+  map.panTo([g.lat, g.lon]);
+  renderGcpPanel();
+  showGcpView();
+  loadGcpThumbs();
+}
+
+function closeGcp(reopening = false) {
+  if (!gcpOpen) return;
+  const o = gcpOpen;
+  for (const u of o.urls) URL.revokeObjectURL(u);
+  gcpOpen = null;
+  gcpPanel.hidden = true;
+  gcpPanel.innerHTML = '';
+  showGcpCard();
+  if (!reopening) restoreSheet(o.sheet);
+}
+
+function restoreSheet(show) {
+  const main = document.querySelector('main');
+  if (!show || !main.classList.contains('sheet-hidden')) return;
+  main.classList.remove('sheet-hidden');
+  setTimeout(() => map.invalidateSize(), 50);
+}
+
+function renderGcpPanel() {
+  const o = gcpOpen, g = o.g;
+  gcpPanel.innerHTML = `<header><span>Mark ${esc(g.name)}${g.check ? ' (check point)' : ''}</span><button data-act="close" aria-label="Close" title="Close">✕</button></header>` +
+    '<div class="gcp-view"><img alt=""><i class="guess" hidden></i><i class="mark" hidden></i><span class="msg">Loading the photo…</span></div>' +
+    '<div class="row wrap"><button class="btn" data-act="out" title="Show more of the photo" aria-label="Zoom out">−</button><button class="btn" data-act="in" title="Zoom in" aria-label="Zoom in">+</button>' +
+    '<button class="btn" data-act="unmark">Remove mark</button><button class="btn primary" data-act="next">Next photo ›</button></div>' +
+    `<div class="gcp-thumbs">${o.pred.photos.map((p) => { const t = o.thumbs.get(p.id); return `<button data-photo="${p.id}" class="${p.id === o.sel ? 'on' : ''}${g.marks.has(p.id) ? ' marked' : ''}" title="${esc(p.name)}"><span class="img" data-th="${p.id}"${t ? ` style="background-image:url(${t.url})"` : ''}></span><span>${esc(p.name)}</span></button>`; }).join('')}</div>` +
+    '<p class="pick-status"></p><div class="row"><button class="btn" data-act="close">Done</button></div>';
+  gcpPanel.hidden = false;
+  // keep showing the photo while the panel is redrawn
+  if (o.viewUrl) { gcpPanel.querySelector('.gcp-view img').src = o.viewUrl; gcpPanel.querySelector('.gcp-view .msg').hidden = true; }
+  gcpStatus();
+}
+
+function gcpStatus() {
+  const o = gcpOpen, n = o.g.marks.size, el = gcpPanel.querySelector('.pick-status');
+  if (!el) return;
+  el.textContent = `Marked in ${n} of ${o.pred.photos.length} photo${o.pred.photos.length > 1 ? 's' : ''}. ` + (n === 0
+    ? 'Tap the centre of the target in the big picture; + and − zoom. The dashed circle is where the app expects it.'
+    : n < 3 ? 'Mark it in at least 3 photos, ideally from different flight lines. The guesses in the other photos now come from your marks.'
+    : 'That is enough for this point; checking a few more photos does no harm.');
+}
+
+async function showGcpView() {
+  const o = gcpOpen;
+  if (!o) return;
+  const p = o.pred.photos.find((x) => x.id === o.sel);
+  const mk = o.g.marks.get(p.id);
+  o.zoom ??= gcpRegion(p.id, o.pred.source);
+  const cu = o.centre?.id === p.id ? o.centre.u : mk ? mk[0] : p.u, cv = o.centre?.id === p.id ? o.centre.v : mk ? mk[1] : p.v;
+  o.centre = { id: p.id, u: cu, v: cv };
+  const box = gcpPanel.querySelector('.gcp-view');
+  const out = Math.round(Math.min(800, Math.max(200, box.clientWidth * Math.min(2, window.devicePixelRatio || 1))));
+  const seq = ++o.seq;
+  box.querySelector('.msg').hidden = false;
+  try {
+    const c = await project.photoCrop(p.id, cu, cv, o.zoom, out);
+    if (seq !== o.seq || gcpOpen !== o) return;
+    const url = URL.createObjectURL(c.blob);
+    o.urls.push(url);
+    const img = box.querySelector('img');
+    img.src = url;
+    o.viewUrl = url;
+    box.querySelector('.msg').hidden = true;
+    o.view = { id: p.id, sx: c.sx, sy: c.sy, size: c.size };
+    placeGcpOverlays();
+  } catch (e) { report(e); }
+}
+
+function placeGcpOverlays() {
+  const o = gcpOpen, v = o?.view;
+  if (!v) return;
+  const box = gcpPanel.querySelector('.gcp-view'), W = box.clientWidth;
+  const put = (el, u, vv) => {
+    const x = ((u - v.sx) / v.size) * W, y = ((vv - v.sy) / v.size) * W;
+    el.hidden = !(x >= 0 && y >= 0 && x <= W && y <= W);
+    el.style.left = `${x}px`; el.style.top = `${y}px`;
+  };
+  const p = o.pred.photos.find((x) => x.id === v.id), mk = o.g.marks.get(v.id);
+  const guess = box.querySelector('.guess'), mark = box.querySelector('.mark');
+  if (p && !mk) put(guess, p.u, p.v); else guess.hidden = true;
+  if (mk) put(mark, mk[0], mk[1]); else mark.hidden = true;
+}
+
+/** Thumbnails of the photos around the point (cropped again only when the guess moves). */
+async function loadGcpThumbs() {
+  const o = gcpOpen;
+  if (!o) return;
+  // the pool runs a few crops at a time
+  await Promise.all(o.pred.photos.map(async (p) => {
+    const mk = o.g.marks.get(p.id), u = mk ? mk[0] : p.u, v = mk ? mk[1] : p.v;
+    const size = mk ? gcpRegion(p.id, 'marks') * 2 : gcpRegion(p.id, o.pred.source);
+    const old = o.thumbs.get(p.id);
+    if (old && Math.hypot(old.u - u, old.v - v) < 0.15 * old.size && Math.abs(old.size - size) < 0.3 * size) return;
+    try {
+      const c = await project.photoCrop(p.id, u, v, size, 144);
+      if (gcpOpen !== o) return;
+      const url = URL.createObjectURL(c.blob);
+      o.urls.push(url);
+      o.thumbs.set(p.id, { u, v, size, url });
+      const el = gcpPanel.querySelector(`[data-th="${p.id}"]`);
+      if (el) el.style.backgroundImage = `url(${url})`;
+    } catch { /* a photo that cannot be read: leave it blank */ }
+  }));
+}
+
+/** After a mark changes: new guesses for the other photos. */
+function gcpMarksChanged() {
+  const o = gcpOpen;
+  const pred = project.gcpPredict(o.g);
+  // keep the order the user is working through; add photos that now see it
+  const ids = new Set(o.pred.photos.map((p) => p.id));
+  const byId = new Map(pred.photos.map((p) => [p.id, p]));
+  o.pred = { ...pred, photos: [...o.pred.photos.map((p) => byId.get(p.id) || p), ...pred.photos.filter((p) => !ids.has(p.id))] };
+  gcpPanel.querySelectorAll('.gcp-thumbs button').forEach((b) => b.classList.toggle('marked', o.g.marks.has(+b.dataset.photo)));
+  if (pred.photos.some((p) => !ids.has(p.id))) { renderGcpPanel(); showGcpView(); }
+  placeGcpOverlays();
+  gcpStatus();
+  loadGcpThumbs();
+  drawGcpMarkers();
+}
+
+gcpPanel.addEventListener('click', (e) => {
+  const o = gcpOpen;
+  if (!o) return;
+  const view = e.target.closest('.gcp-view');
+  if (view && o.view) {
+    const r = view.getBoundingClientRect();
+    const u = o.view.sx + ((e.clientX - r.left) / r.width) * o.view.size, v = o.view.sy + ((e.clientY - r.top) / r.height) * o.view.size;
+    o.g.marks.set(o.view.id, [u, v]);
+    gcpMarksChanged();
+    return;
+  }
+  const b = e.target.closest('button');
+  if (!b) return;
+  if (b.dataset.photo) {
+    o.sel = +b.dataset.photo; o.centre = null;
+    if (o.g.marks.has(o.sel)) o.zoom = Math.min(o.zoom || 9999, gcpRegion(o.sel, 'marks'));
+    gcpPanel.querySelectorAll('.gcp-thumbs button').forEach((x) => x.classList.toggle('on', +x.dataset.photo === o.sel));
+    showGcpView();
+    return;
+  }
+  const act = b.dataset.act;
+  if (act === 'close') closeGcp();
+  else if (act === 'in' || act === 'out') {
+    o.zoom = Math.max(48, Math.min(4000, (o.zoom || 400) * (act === 'in' ? 0.5 : 2)));
+    // zoom in on the mark, or on the middle of what is shown
+    const mk = o.g.marks.get(o.sel);
+    if (mk) o.centre = { id: o.sel, u: mk[0], v: mk[1] };
+    showGcpView();
+  } else if (act === 'unmark') {
+    o.g.marks.delete(o.sel);
+    gcpMarksChanged();
+  } else if (act === 'next') {
+    const ps = o.pred.photos, k = ps.findIndex((p) => p.id === o.sel);
+    const next = ps.slice(k + 1).find((p) => !o.g.marks.has(p.id)) || ps.slice(0, k).find((p) => !o.g.marks.has(p.id)) || ps[(k + 1) % ps.length];
+    o.sel = next.id; o.centre = null;
+    o.zoom = o.pred.source === 'survey' ? null : gcpRegion(o.sel, 'marks');
+    gcpPanel.querySelectorAll('.gcp-thumbs button').forEach((x) => x.classList.toggle('on', +x.dataset.photo === o.sel));
+    gcpPanel.querySelector(`.gcp-thumbs [data-photo="${o.sel}"]`)?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    showGcpView();
+  }
+});
+
 pickPanel.addEventListener('click', (e) => {
   const b = e.target.closest('button');
   if (!b || b.disabled) return;
@@ -603,7 +1053,7 @@ document.querySelectorAll('[data-export]').forEach((btn) => btn.addEventListener
     if (kind === 'geotiff') { const size = await X.exportGeoTIFF(project, (f) => { st.textContent = `Writing GeoTIFF… ${Math.round(f * 100)}%`; }); msg = `GeoTIFF ${fmt(size / 1048576, 1)} MB (EPSG:3857 with overviews).`; }
     if (kind === 'png') { const r = await X.exportPNG(project); msg = `PNG ${r.w}×${r.h} px (zoom ${r.z}) with world file.`; }
     if (kind === 'kmz') { const r = await X.exportKMZ(project); msg = `KMZ ${fmt(r.size / 1048576, 1)} MB (zoom ${r.z}).`; }
-    if (kind === 'dsm') { const r = await X.exportDSM(project); msg = `Elevation model ${fmt(r.res, 2)} m grid, UTM zone ${r.zone}; heights relative to take-off.`; }
+    if (kind === 'dsm') { const r = await X.exportDSM(project); msg = `Elevation model ${fmt(r.res, 2)} m grid, UTM zone ${r.zone}; ${r.abs ? 'heights in the height system of your control points' : 'heights relative to take-off'}.`; }
     if (kind === 'tiles') { const r = await X.exportTiles(project); msg = `${fmt(r.count)} tiles, ${fmt(r.size / 1048576, 1)} MB.`; }
     if (kind === 'cameras') X.exportCameras(project);
     if (kind === 'report') await X.exportReport(project);
@@ -640,3 +1090,10 @@ if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.
 
 // test hook for automated end-to-end runs
 window.__om = { get project() { return project; }, build, setPreset, addFiles, map };
+
+// for scripting and debugging from the browser console
+window.orthomapper = {
+  get project() { return project; },
+  map,
+  get gcpView() { return gcpOpen?.view ? { ...gcpOpen.view, sel: gcpOpen.sel, source: gcpOpen.pred.source } : null; },
+};

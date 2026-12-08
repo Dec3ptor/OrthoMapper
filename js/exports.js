@@ -127,13 +127,17 @@ export async function exportKMZ(project) {
   return { z, size: zip.size };
 }
 
-/** Elevation model in UTM metres as Float32 GeoTIFF (heights relative to the take-off point). */
+/**
+ * Elevation model in UTM metres as Float32 GeoTIFF: heights relative to the take-off point, or in the
+ * height system of the ground control points when the map is placed on them.
+ */
 export async function exportDSM(project) {
   const r = project.recon, ds = project.ds;
   const S = r.surface;
   const frame = new LocalFrame(ds.frame.lat0, ds.frame.lon0, ds.frame.h0);
   const zone = utmZone(frame.lat0, frame.lon0), south = frame.lat0 < 0;
   const hf = heightFn(S);
+  const abs = !!r.gcp?.transform;
   const ims = enabledImages(ds).filter((im) => im.aligned && im.footprint);
   const hull = convexHull(ims.flatMap((im) => im.footprint));
   const res = Math.max(0.25, S.cell || 1);
@@ -152,7 +156,9 @@ export async function exportDSM(project) {
       const g = fromUTM(E, N, zone, south);
       const e = frame.toENU(g[0], g[1], frame.h0);
       if (!pointInPolygonXY(hull, e[0], e[1])) continue;
-      t[y * 256 + x] = hf(e[0], e[1]);
+      const z = hf(e[0], e[1]);
+      // placed on ground control: heights in the GCPs' height system; else relative to take-off
+      t[y * 256 + x] = abs ? frame.toGeodetic(e[0], e[1], z)[2] : z;
     }
     tiles.push(await deflateFloatTile(t, 256, 256));
   }
@@ -160,8 +166,8 @@ export async function exportDSM(project) {
     width: W, height: H, tile: 256, samples: 1, bits: 32, sampleFormat: 3, photometric: 1, predictor: 3,
     levels: [{ width: W, height: H, tiles }], geo: { epsg: utmEpsg(zone, south), x0: E0, y0: N1, res }, nodata: -9999, software: 'OrthoMapper',
   });
-  download(blob, `${baseName(project)}_dsm_utm${zone}${south ? 'S' : 'N'}_rel_takeoff.tif`);
-  return { size: blob.size, res, zone };
+  download(blob, `${baseName(project)}_dsm_utm${zone}${south ? 'S' : 'N'}_${abs ? 'gcp_heights' : 'rel_takeoff'}.tif`);
+  return { size: blob.size, res, zone, abs };
 }
 
 export async function exportTiles(project) {
@@ -209,11 +215,25 @@ ${row('Area covered', s.area ? `${(s.area / 10000).toFixed(2)} ha` : '–')}${ro
 ${row('Side overlap (median)', a?.overlap.side != null ? `${Math.round(a.overlap.side * 100)}%` : '–')}${row('Photos per ground point (median)', a?.coverage.median ?? '–')}</table>
 <h2>Recommendations</h2><ul>${(a?.advice || []).map((x) => `<li class="${x.level}">${esc(x.text)}</li>`).join('')}</ul>
 ${r ? `<h2>Alignment</h2><table>${row('Aligned photos', `${r.aligned} of ${s.usable}`)}${row('Reprojection error (RMS)', `${r.rms.toFixed(2)} px`)}${row('Tie points', r.tracks?.tracks?.toLocaleString?.() ?? '')}${row('GPS correction (median)', `${r.gpsResidualMedian.toFixed(2)} m`)}${row('Lens model', (r.intrinsics || []).map((k) => `${k.key}: f=${k.K.f.toFixed(1)} px, k1=${k.K.k1.toFixed(4)}, k2=${k.K.k2.toFixed(4)}`).join(' | '))}</table>` : ''}
+${r?.gcp ? gcpTable(r.gcp, esc) : ''}
 ${m ? `<h2>Map</h2><table>${row('Zoom level', m.z)}${row('Map pixel size', `${(m.pixel * 100).toFixed(2)} cm`)}${row('Quality preset', m.preset)}${row('Tiles', project.store.count)}</table>` : ''}
 ${flagged ? `<h2>Flagged photos</h2><table>${flagged}</table>` : ''}
 <h2>Processing log</h2><ol>${(project.logLines || []).map((l) => `<li>${esc(l)}</li>`).join('')}</ol>
 </body></html>`;
   download(new Blob([html], { type: 'text/html' }), `${baseName(project)}_report.html`);
+}
+
+/** The ground control section of the report. */
+function gcpTable(G, esc) {
+  const cm = (v) => (v == null ? '–' : (v * 100).toFixed(1));
+  const rows = G.points.map((p) => `<tr><td>${esc(p.name)}</td><td>${p.check ? 'check' : 'control'}</td><td>${p.n}</td>` +
+    (p.d ? `<td>${cm(p.d[0])}</td><td>${cm(p.d[1])}</td><td>${cm(p.d[2])}</td><td>${cm(Math.hypot(p.d[0], p.d[1]))}</td><td>${p.rms.toFixed(2)}</td>` : '<td colspan="5">not marked in two aligned photos</td>') + '</tr>').join('');
+  const sum = (x, label) => (x.n ? `<p>${label}: ${cm(x.xy)} cm horizontal, ${cm(x.z)} cm vertical (RMS of ${x.n}).</p>` : '');
+  const T = G.transform;
+  return `<h2>Ground control</h2>${sum(G.control, 'Control points')}${sum(G.check, 'Check points (not used to place the map)')}` +
+    (T ? `<p>The photos were moved ${Math.hypot(T.shift[0], T.shift[1]).toFixed(2)} m sideways and ${T.shift[2].toFixed(2)} m up/down onto the control points${T.kind === 'similarity' ? `, turned ${T.angle.toFixed(2)}°, scale ${((T.scale - 1) * 100).toFixed(2)}%` : ''}.</p>` : '') +
+    `<table><tr><th>Point</th><th>Use</th><th>Photos</th><th>East (cm)</th><th>North (cm)</th><th>Up (cm)</th><th>Horizontal (cm)</th><th>Marks (px RMS)</th></tr>${rows}</table>` +
+    '<p>Errors are where the marks in the aligned photos put each point, minus its surveyed position.</p>';
 }
 
 export { decodeTile };
