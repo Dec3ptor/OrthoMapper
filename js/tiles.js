@@ -64,12 +64,36 @@ export class TileStore {
 }
 
 /**
- * Leaflet GridLayer over a TileStore. Tiles are drawn 0.5 px oversize to hide the hairline gaps
- * browsers leave between scaled tiles; beyond the native zoom Leaflet magnifies the last level.
+ * Leaflet GridLayer over a TileStore.
+ * Up to the native zoom, stored tiles are shown as images. Beyond it, tiles are not stretched by CSS
+ * (each tile would be interpolated on its own, leaving soft seams at tile edges): they are rendered
+ * here from the native tile and its neighbours with bicubic (or nearest-neighbour) sampling, so the
+ * picture stays continuous across tiles at any magnification.
+ * (Leaflet 1.9.4 closes sub-pixel gaps between tiles with mix-blend-mode: plus-lighter; tiles keep
+ * their exact size because overlapping tiles would add up into bright seams.)
+ * opts: Leaflet options plus nativeZoom (highest stored zoom) and pixelated (nearest-neighbour).
  */
 export function storeLayer(L, store, opts = {}) {
+  const nativeZ = opts.nativeZoom ?? opts.maxNativeZoom;
+  const cache = new Map(); // "z/x/y" -> Promise<Uint8ClampedArray|null> (decoded native tiles, LRU)
+  const decoded = (z, x, y) => {
+    const k = z + '/' + x + '/' + y;
+    let p = cache.get(k);
+    if (p) { cache.delete(k); cache.set(k, p); return p; }
+    const blob = store.get(z, x, y);
+    p = blob ? decodeTile(blob) : Promise.resolve(null);
+    cache.set(k, p);
+    if (cache.size > 96) cache.delete(cache.keys().next().value);
+    return p;
+  };
   const Layer = L.GridLayer.extend({
     createTile(coords, done) {
+      if (nativeZ != null && coords.z > nativeZ) {
+        const c = document.createElement('canvas');
+        c.width = 256; c.height = 256;
+        overzoom(coords, c).then(() => done(null, c), (e) => done(e, c));
+        return c;
+      }
       const img = document.createElement('img');
       img.alt = '';
       img.setAttribute('role', 'presentation');
@@ -83,18 +107,36 @@ export function storeLayer(L, store, opts = {}) {
       } else setTimeout(() => done(null, img), 0);
       return img;
     },
-    _initTile(tile) {
-      L.GridLayer.prototype._initTile.call(this, tile);
-      const s = this.getTileSize();
-      tile.style.width = s.x + 0.5 + 'px';
-      tile.style.height = s.y + 0.5 + 'px';
-    },
   });
-  const layer = new Layer({ tileSize: 256, keepBuffer: 4, updateWhenZooming: false, ...opts });
+  async function overzoom(coords, canvas) {
+    const f = 2 ** (coords.z - nativeZ);
+    const S = 256 / f; // native pixels covered by this tile
+    const pad = 2;
+    const X0 = Math.floor(coords.x * S) - pad, Y0 = Math.floor(coords.y * S) - pad;
+    const W = Math.ceil(S) + 2 * pad + 1, H = W;
+    const win = new Uint8ClampedArray(W * H * 4);
+    const tx0 = Math.floor(X0 / 256), tx1 = Math.floor((X0 + W - 1) / 256), ty0 = Math.floor(Y0 / 256), ty1 = Math.floor((Y0 + H - 1) / 256);
+    let any = false;
+    for (let ty = ty0; ty <= ty1; ty++) for (let tx = tx0; tx <= tx1; tx++) {
+      const d = await decoded(nativeZ, tx, ty);
+      if (!d) continue;
+      any = true;
+      const ox = tx * 256, oy = ty * 256;
+      const xa = Math.max(X0, ox), xb = Math.min(X0 + W, ox + 256), ya = Math.max(Y0, oy), yb = Math.min(Y0 + H, oy + 256);
+      for (let y = ya; y < yb; y++) win.set(d.subarray(((y - oy) * 256 + (xa - ox)) * 4, ((y - oy) * 256 + (xb - ox)) * 4), ((y - Y0) * W + (xa - X0)) * 4);
+    }
+    if (!any) return;
+    const out = new ImageData(256, 256);
+    resample(win, W, H, out.data, coords.x * S - X0, coords.y * S - Y0, 1 / f, layer.options.pixelated);
+    canvas.getContext('2d').putImageData(out, 0, 0);
+  }
+  const layer = new Layer({ tileSize: 256, keepBuffer: 4, updateWhenZooming: false, ...opts, maxNativeZoom: undefined });
+  layer.setPixelated = (on) => { layer.options.pixelated = on; if (layer._map) layer.redraw(); };
   // refresh individual tiles as they arrive
   let pending = new Set(), timer = null;
   store.listeners.add((z, x, y) => {
-    if (z == null) { layer.redraw(); return; }
+    if (z == null) { cache.clear(); layer.redraw(); return; }
+    cache.delete(z + '/' + x + '/' + y);
     pending.add(z + '/' + x + '/' + y);
     if (!timer) timer = setTimeout(() => {
       timer = null;
@@ -102,7 +144,7 @@ export function storeLayer(L, store, opts = {}) {
       if (!layer._map) return;
       for (const t of Object.values(layer._tiles || {})) {
         const c = t.coords;
-        if (keys.has(c.z + '/' + c.x + '/' + c.y)) {
+        if (keys.has(c.z + '/' + c.x + '/' + c.y) && t.el.tagName === 'IMG') {
           const blob = store.get(c.z, c.x, c.y);
           if (!blob) continue;
           const url = URL.createObjectURL(blob);
@@ -113,4 +155,42 @@ export function storeLayer(L, store, opts = {}) {
     }, 250);
   });
   return layer;
+}
+
+/**
+ * Magnify part of an RGBA window into a 256×256 tile. (u0, v0): window position of the tile's
+ * top-left corner; step: window pixels per output pixel. Bicubic (Catmull-Rom) on premultiplied
+ * colour, or nearest neighbour.
+ */
+export function resample(win, W, H, out, u0, v0, step, nearest = false) {
+  const wx = new Float64Array(4), wy = new Float64Array(4);
+  const cw = (t, w) => {
+    const t2 = t * t, t3 = t2 * t;
+    w[0] = -0.5 * t3 + t2 - 0.5 * t; w[1] = 1.5 * t3 - 2.5 * t2 + 1; w[2] = -1.5 * t3 + 2 * t2 + 0.5 * t; w[3] = 0.5 * t3 - 0.5 * t2;
+  };
+  for (let j = 0; j < 256; j++) {
+    const v = v0 + (j + 0.5) * step - 0.5;
+    for (let i = 0; i < 256; i++) {
+      const u = u0 + (i + 0.5) * step - 0.5;
+      const o = (j * 256 + i) * 4;
+      if (nearest) {
+        const x = Math.min(W - 1, Math.max(0, Math.round(u))), y = Math.min(H - 1, Math.max(0, Math.round(v)));
+        const s = (y * W + x) * 4;
+        out[o] = win[s]; out[o + 1] = win[s + 1]; out[o + 2] = win[s + 2]; out[o + 3] = win[s + 3];
+        continue;
+      }
+      const x0 = Math.floor(u), y0 = Math.floor(v);
+      cw(u - x0, wx); cw(v - y0, wy);
+      let r = 0, g = 0, b = 0, a = 0;
+      for (let m = 0; m < 4; m++) {
+        const y = Math.min(H - 1, Math.max(0, y0 - 1 + m));
+        for (let n = 0; n < 4; n++) {
+          const x = Math.min(W - 1, Math.max(0, x0 - 1 + n));
+          const s = (y * W + x) * 4, w = wx[n] * wy[m], al = win[s + 3] * w;
+          r += win[s] * al; g += win[s + 1] * al; b += win[s + 2] * al; a += al;
+        }
+      }
+      if (a > 0.5) { out[o] = r / a; out[o + 1] = g / a; out[o + 2] = b / a; out[o + 3] = a; }
+    }
+  }
 }

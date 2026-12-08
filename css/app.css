@@ -27,7 +27,8 @@ main { position: fixed; top: var(--bar); left: 0; right: 0; bottom: 0; display: 
 #side { width: var(--side); flex: none; overflow-y: auto; background: var(--panel); border-right: 1px solid var(--line); padding: 10px; display: flex; flex-direction: column; }
 .tabpane { display: flex; flex-direction: column; gap: 10px; }
 #map { flex: 1; background: #dde5e6; }
-#map.pixelated .ortho-layer img { image-rendering: pixelated; }
+#map.pixelated .ortho-layer img, #map.pixelated .ortho-layer canvas { image-rendering: pixelated; }
+.leaflet-container .ortho-layer canvas.leaflet-tile { mix-blend-mode: plus-lighter; }
 
 .card { background: var(--paper); border: 1px solid var(--line); border-radius: 12px; padding: 12px; }
 details.card > summary, details > summary { cursor: pointer; font-weight: 600; }
