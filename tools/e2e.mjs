@@ -31,6 +31,14 @@ await page.evaluate(() => localStorage.clear());
 process.on('unhandledRejection', async (e) => { console.log('FAILED:', e.message.split('\n')[0]); if (errors.length) console.log('PAGE ERRORS:\n  ' + errors.join('\n  ')); try { console.log('log:\n  ' + (await page.$$eval('#log li', (ls) => ls.map((l) => l.textContent))).join('\n  ')); await page.screenshot({ path: join(outDir, 'failure.png') }); } catch {} process.exit(1); });
 const files = readdirSync(photoDir).filter((f) => /\.(jpe?g|mrk|csv|gpx|srt)$/i.test(f)).map((f) => join(photoDir, f));
 const t0 = Date.now();
+// echo new log lines as they appear (shows where a slow or stuck run is)
+let shown = 0;
+const echo = setInterval(async () => {
+  try {
+    const ls = await page.$$eval('#log li', (els) => els.map((l) => l.textContent));
+    for (; shown < ls.length; shown++) if (process.env.VERBOSE) console.log(`  [${((Date.now() - t0) / 1000).toFixed(0)} s] ${ls[shown]}`);
+  } catch {}
+}, 2000);
 await page.setInputFiles('#pickFiles', files);
 await page.waitForSelector('#inputActions:not([hidden])', { timeout: 120000 });
 console.log('summary:', (await page.textContent('#inputSummary')).trim());
@@ -63,8 +71,19 @@ if (flags.includes('--exports') || flags.includes('--png')) {
     console.log('export', kind, '->', path, statSync(path).size, 'bytes;', await page.textContent('#exportStatus'));
   }
 }
+if (process.env.DUMP) {
+  const cams = await page.evaluate(() => {
+    const p = window.__om.project, pts = p.recon?.points;
+    const z = []; if (pts?.xyz) for (let i = 2; i < pts.xyz.length; i += 3) z.push(pts.xyz[i]);
+    z.sort((a, b) => a - b);
+    const q = (f) => z[Math.floor(f * (z.length - 1))];
+    return { pz: [q(0.05), q(0.25), q(0.5), q(0.75), q(0.95)], cams: p.ds.images.filter((im) => im.C).map((im) => ({ name: im.name, t: im.meta.time, C0: im.C0, C: im.C, aligned: im.aligned })) };
+  });
+  (await import('fs')).writeFileSync(process.env.DUMP, JSON.stringify(cams));
+}
 const log = await page.$$eval('#log li', (ls) => ls.map((l) => l.textContent));
 console.log('log:\n  ' + log.join('\n  '));
 if (errors.length) console.log('PAGE ERRORS:\n  ' + errors.join('\n  '));
+clearInterval(echo);
 await browser.close();
 server.close();

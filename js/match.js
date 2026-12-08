@@ -173,7 +173,7 @@ function epipolar(map, x, y, dz) {
 export function matchPair(pyrI, pyrJ, kpI, map, opts = {}) {
   const {
     priorErrPx = 80, pcSize = 128, fineHalf = 6, minNcc = 0.75, midHalf = 7, midNcc = 0.6,
-    maxMatches = 4000, reliefUp = 0.45, reliefDown = 0.2,
+    maxMatches = 4000, reliefUp = 0.45, reliefDown = 0.2, maxUpM = 30, maxDownM = 12,
   } = opts;
   const I0 = pyrI[0], J0 = pyrJ[0];
   const poly = overlapInJ(map, I0.w, I0.h, J0.w, J0.h);
@@ -187,9 +187,11 @@ export function matchPair(pyrI, pyrJ, kpI, map, opts = {}) {
 
   // ---- coarse: global + local phase correlation ----
   const maxL = Math.min(pyrI.length, pyrJ.length) - 1;
-  let Lc = Math.max(0, Math.min(maxL, Math.ceil(Math.log2(Math.max(1, priorErrPx / (pcSize / 6))))));
+  // coarsest usable level: the image must still be at least half a correlation window across
+  const Lok = Math.max(0, Math.min(maxL, Math.floor(Math.log2(Math.min(I0.w, I0.h, J0.w, J0.h) / (pcSize / 2)))));
+  let Lc = Math.max(0, Math.min(Lok, Math.ceil(Math.log2(Math.max(1, priorErrPx / (pcSize / 6))))));
   let shift = null;
-  for (let L = Lc; L <= maxL; L++) {
+  for (let L = Lc; L <= Lok; L++) {
     const s = coarseShift(pyrI, pyrJ, map, L, pcSize, pcx, pcy);
     if (s && s.ratio > 1.5 && s.peak > 0.012) { shift = s; Lc = L; break; }
     if (s && !shift) shift = { ...s, weak: true, Lw: L };
@@ -224,7 +226,10 @@ export function matchPair(pyrI, pyrJ, kpI, map, opts = {}) {
   const cache = new Float32Array(40000);
   // the wide relief search runs at a level where the band is short; finer levels only refine
   const ep0 = epipolar(map, (bx0 + bx1) / 2, (by0 + by1) / 2, agl * 0.1);
-  const relief0 = ep0 ? ep0.perM * agl * Math.max(reliefUp, reliefDown) : 0;
+  // height range searched around the prediction: a fraction of the flying height, capped in metres
+  // (trees and buildings rarely exceed 30 m; a wider band only adds false matches on repetitive ground)
+  const upM = Math.min(reliefUp * agl, maxUpM), downM = Math.min(reliefDown * agl, maxDownM);
+  const relief0 = ep0 ? ep0.perM * Math.max(upM, downM) : 0;
   let Lr = 1;
   while (Lr < Math.min(maxL, 3) && relief0 / (1 << Lr) > 24) Lr++;
   const firstMid = Math.max(1, Math.min(maxL, Math.max(Lr, Lc - 1)));
@@ -244,7 +249,7 @@ export function matchPair(pyrI, pyrJ, kpI, map, opts = {}) {
       if (!ep) continue;
       // band: on the first level allow the full relief range both ways, later only refinement
       // the prediction may sit on the canopy or on the ground, so cover the whole height range both ways
-      const span = first ? Math.max(3, (ep.perM * agl * (reliefUp + reliefDown)) / sc + 3) : 3;
+      const span = first ? Math.max(3, (ep.perM * (upM + downM)) / sc + 3) : 3;
       const qx = toL(q0[0], L), qy = toL(q0[1], L);
       const A = jacobian(map.ij, p0x, p0y);
       const Ai = A && inv2(A);

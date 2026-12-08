@@ -129,6 +129,7 @@ export class Project {
       this.prep.set(im.id, { ...r, s: mw / W, matchSize: P.matchSize, thumbURL: URL.createObjectURL(r.thumb) });
       this.progress({ stage: 'prep', f: ++done / todo.length, id: im.id });
     }));
+    if (this.ds.frame.groundGuess != null) await this.estimateGround();
     this.analysis = analyse(this.ds, this.prep);
     this.stage = 'analysed';
     return this.analysis;
@@ -153,7 +154,8 @@ export class Project {
       const cam = { KI: ds.cameras[a.cam].K, RI: a.R, CI: a.C, sI: pa.s, KJ: ds.cameras[b.cam].K, RJ: b.R, CJ: b.C, sJ: pb.s, groundZ: ds.groundZ };
       const r = await this.pool.run('match', {
         I: { grey: pa.grey, w: pa.w, h: pa.h, kp: pa.kp }, J: { grey: pb.grey, w: pb.w, h: pb.h }, cam,
-        opts: { priorErrPx: 4 / (a.gsd / pa.s) },
+        // search radius: what the GPS may be off by (standard GPS: several metres, worse with lag on older drones)
+        opts: { priorErrPx: Math.max(1, 5 * Math.max(a.sigmaXY ?? 3, b.sigmaXY ?? 3)) / (a.gsd / pa.s) },
       });
       return r.n ? { i: p.i, j: p.j, matches: r.matches } : null;
     };
@@ -191,6 +193,46 @@ export class Project {
     return r;
   }
 
+  /** Image shift between two prepared photos (cached per match size). */
+  async shift(a, b) {
+    const pa = this.prep.get(a.id), pb = this.prep.get(b.id);
+    if (!pa || !pb) return null;
+    this.shifts ??= new Map();
+    const key = a.id + '-' + b.id + '-' + pa.w;
+    if (!this.shifts.has(key)) this.shifts.set(key, this.pool.run('shift', { I: { grey: pa.grey, w: pa.w, h: pa.h }, J: { grey: pb.grey, w: pb.w, h: pb.h } }));
+    return this.shifts.get(key);
+  }
+
+  /**
+   * Photos without relative altitude only have GPS altitude, so the ground height is unknown.
+   * Estimate the flying height from consecutive photos: height ≈ focal length × GPS distance /
+   * image shift (nadir photos). The median over many pairs is robust to trees and turns.
+   */
+  async estimateGround() {
+    const ds = this.ds;
+    const ims = enabledImages(ds).filter((im) => this.prep.has(im.id) && im.C0);
+    ims.sort((a, b) => (a.meta?.time ?? 0) - (b.meta?.time ?? 0) || a.name.localeCompare(b.name, undefined, { numeric: true }));
+    const step = Math.max(1, Math.floor((ims.length - 1) / 40));
+    const ks = [];
+    for (let k = 0; k + 1 < ims.length; k += step) ks.push(k);
+    const est = (await mapLimit(ks, 4, async (k) => {
+      const a = ims[k], b = ims[k + 1];
+      if (a.ypr0.pitch > -75 || b.ypr0.pitch > -75) return null;
+      const B = Math.hypot(b.C0[0] - a.C0[0], b.C0[1] - a.C0[1]);
+      if (B < 1) return null;
+      const m = await this.shift(a, b);
+      const d = m && Math.hypot(m.dx, m.dy);
+      if (!m || !(m.ratio >= 2) || d < 8) return null;
+      const f = ds.cameras[a.cam].K.f * this.prep.get(a.id).s;
+      return (a.C0[2] + b.C0[2]) / 2 - (f * B) / d;
+    })).filter((v) => v != null && isFinite(v));
+    if (est.length < 3) { this.log('Could not measure the flying height from the photos; assuming about 60 m.', 'warn'); return; }
+    const g = median(est);
+    ds.groundZ = g; ds.frame.groundGuess = g;
+    const agl = median(enabledImages(ds).filter((im) => im.C0).map((im) => im.C0[2])) - g;
+    this.log(`Flying height measured from the photo overlap: about ${Math.round(agl)} m above the ground (${est.length} photo pairs).`);
+  }
+
   /**
    * Check each flight line's heading against the photos. Consecutive photos on a line overlap, and
    * the direction the picture moves between them, compared with the GPS track, gives the camera's
@@ -224,7 +266,7 @@ export class Project {
     const meas = await mapLimit(course.map((_, k) => k), 4, async (k) => {
       if (!link[k]) return null;
       const a = ims[k], b = ims[k + 1], pa = this.prep.get(a.id), pb = this.prep.get(b.id);
-      const m = await this.pool.run('shift', { I: { grey: pa.grey, w: pa.w, h: pa.h }, J: { grey: pb.grey, w: pb.w, h: pb.h } });
+      const m = await this.shift(a, b);
       if (!m || !(m.ratio >= 1.6)) return null;
       const p = predShift(a, b, a.R, b.R);
       if (!p) return null;
