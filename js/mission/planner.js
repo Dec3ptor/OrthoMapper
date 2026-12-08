@@ -21,7 +21,27 @@ export function planMission(area, p) {
   const photoSpacing = fp.along * (1 - p.front);
   const angle = p.angle != null && isFinite(p.angle) ? p.angle : bestAngle(poly);
   const passes = [planGrid(poly, angle, lineSpacing, photoSpacing, p.margin ?? 0, fp)];
-  if (p.crosshatch) passes.push(planGrid(poly, angle + 90, lineSpacing, photoSpacing, p.margin ?? 0, fp));
+  if (p.crosshatch) {
+    // start the second pass from the corner nearest to where the first one ends
+    const g = planGrid(poly, angle + 90, lineSpacing, photoSpacing, p.margin ?? 0, fp);
+    const end = passes[0].lines[passes[0].lines.length - 1]?.b;
+    if (end && g.lines.length) {
+      const opts = [];
+      for (const rev of [false, true]) for (const flip of [false, true]) {
+        let ls = rev ? g.lines.slice().reverse() : g.lines.slice();
+        ls = ls.map((L, i) => ((i % 2 === 0) !== flip ? { ...L, ...(rev ? { a: L.b, b: L.a } : {}) } : { ...L, ...(rev ? {} : { a: L.b, b: L.a }) }));
+        // keep the lawnmower alternation: line k runs opposite to line k-1
+        for (let i = 1; i < ls.length; i++) {
+          const d0 = [ls[i - 1].b[0] - ls[i - 1].a[0], ls[i - 1].b[1] - ls[i - 1].a[1]], d1 = [ls[i].b[0] - ls[i].a[0], ls[i].b[1] - ls[i].a[1]];
+          if (d0[0] * d1[0] + d0[1] * d1[1] > 0) ls[i] = { ...ls[i], a: ls[i].b, b: ls[i].a };
+        }
+        opts.push(ls);
+      }
+      opts.sort((x, y) => dist(end, x[0].a) - dist(end, y[0].a));
+      g.lines = opts[0];
+    }
+    passes.push(g);
+  }
 
   // speed: limited by the photo interval (when shooting on the move), motion blur and the drone
   const blurLimit = (0.5 * fp.gsd) / (1 / 1000); // ≤ 0.5 px blur at 1/1000 s
@@ -29,7 +49,7 @@ export function planMission(area, p) {
   if (!speed) {
     speed = Math.min(d.maxSpeed, blurLimit);
     if (p.trigger !== 'waypoint') speed = Math.min(speed, photoSpacing / (d.minInterval * 1.1));
-    if (p.trigger === 'waypoint') speed = Math.min(speed, 8);
+    speed = Math.min(speed, p.trigger === 'waypoint' ? 8 : 10);
     if (d.shutter === 'rolling') speed = Math.min(speed, 8);
     speed = Math.max(1, Math.floor(speed * 10) / 10);
   }

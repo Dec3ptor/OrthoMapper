@@ -54,8 +54,8 @@ for (const dz of [0, 2]) {
   await page.waitForTimeout(1500);
   await page.screenshot({ path: join(outDir, `3_zoom${info.z + dz}.png`) });
 }
-if (flags.includes('--exports')) {
-  for (const kind of ['geotiff', 'png', 'kmz', 'dsm', 'cameras', 'report', 'tiles']) {
+if (flags.includes('--exports') || flags.includes('--png')) {
+  for (const kind of flags.includes('--png') ? ['png'] : ['geotiff', 'png', 'kmz', 'dsm', 'cameras', 'report', 'tiles']) {
     const [dl] = await Promise.all([page.waitForEvent('download', { timeout: 600000 }), page.click(`[data-export="${kind}"]`)]);
     const path = join(outDir, dl.suggestedFilename());
     await dl.saveAs(path);
