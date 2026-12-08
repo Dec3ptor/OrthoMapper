@@ -7,7 +7,10 @@ computer: there is no server, and the page works offline once it has loaded.
 **Make a map**
 
 1. Pick a folder or files (or drop them on the page). Include flight logs (`.MRK`, CSV exports, `.SRT`, `.GPX`)
-   if you have them; they fill in or improve positions.
+   if you have them; they fill in or improve positions. With a big folder the browser reads every file
+   before it hands any to the page, which can take a few minutes (longer on a phone, or when the files
+   are in cloud storage); the map shows that it is waiting and for how long. If the browser asks to
+   "upload" the files, that only lets the page read them: nothing is sent anywhere.
 2. *Check photos* reads the metadata and decodes every photo once to measure sharpness, motion blur,
    exposure, flight lines, front/side overlap and how many photos see each spot. It flags problem photos
    (you can switch any photo off) and says what to change next time.

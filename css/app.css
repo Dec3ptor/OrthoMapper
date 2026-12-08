@@ -114,10 +114,15 @@ details > summary { margin: 6px 0; }
 .map-hud .hud-text { display: flex; flex-direction: column; min-width: 0; line-height: 1.25; }
 .map-hud .hud-stage { font-size: 14px; }
 .map-hud .hud-detail { opacity: .8; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.map-hud .hud-pct { font-weight: 700; font-variant-numeric: tabular-nums; }
+.map-hud .hud-pct { font-weight: 700; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .map-hud .hud-cancel { background: transparent; border: 1px solid rgba(255,255,255,.5); color: #fff; border-radius: 8px; padding: 3px 9px; font-size: 12px; }
 .map-hud .hud-bar { grid-column: 1 / -1; height: 4px; background: rgba(255,255,255,.2); border-radius: 2px; overflow: hidden; }
 .map-hud .hud-bar i { display: block; height: 100%; width: 0; background: #4dd0e1; transition: width .25s; }
+/* waiting for the browser to hand files over: no count to show, so a moving bar and the time taken */
+.map-hud.wait .hud-detail { white-space: normal; }
+.hud-bar.indet i, .progbar.indet #progFill { width: 30% !important; transition: none; animation: indet 1.6s ease-in-out infinite; }
+@keyframes indet { from { transform: translateX(-100%); } to { transform: translateX(340%); } }
+@media (prefers-reduced-motion: reduce) { .hud-bar.indet i, .progbar.indet #progFill { animation: none; width: 100% !important; opacity: .45; } }
 .point-layer { pointer-events: none; }
 
 /* ground control points */

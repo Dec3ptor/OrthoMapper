@@ -67,7 +67,7 @@ hud.hidden = true;
 hud.innerHTML = '<img class="hud-thumb" alt="" hidden><div class="hud-text"><b class="hud-stage"></b><span class="hud-detail"></span></div><span class="hud-pct"></span><button class="hud-cancel" type="button">Cancel</button><div class="hud-bar"><i></i></div>';
 $('map').appendChild(hud);
 window.L.DomEvent.disableClickPropagation(hud);
-hud.querySelector('.hud-cancel').addEventListener('click', () => $('btnCancel').click());
+hud.querySelector('.hud-cancel').addEventListener('click', () => { if (wait) endWait('dismissed'); else $('btnCancel').click(); });
 let prog = null, progFrame = 0, stageName = null, stageT0 = 0;
 function onProgress(p) {
   if (p.stage !== stageName) { stageName = p.stage; stageT0 = performance.now(); prog = { ...p }; }
@@ -92,6 +92,7 @@ function paintProgress() {
   $('progPct').textContent = pct;
   $('progFill').style.width = `${Math.round((f || 0) * 100)}%`;
   hud.hidden = false;
+  hud.classList.remove('wait'); hud.querySelector('.hud-cancel').textContent = 'Cancel';
   hud.querySelector('.hud-stage').textContent = STAGES[stage] || stage;
   hud.querySelector('.hud-detail').textContent = detail.replace(/^ · /, '');
   hud.querySelector('.hud-pct').textContent = pct;
@@ -105,6 +106,70 @@ function hideProgress() {
   hud.hidden = true;
   $('prog').hidden = true;
 }
+
+// ---------------- waiting for the browser to hand the files over ----------------
+// After a folder is chosen the browser lists every file in it (on phones it may copy them from cloud
+// storage first) and only then tells the page, which hears nothing until it is done: minutes for a
+// big folder. So the wait is shown from the moment the picker opens, with the time it has taken.
+let wait = null; // { kind: 'folder'|'files'|'drop', phase: 'picker'|'reading', t0, found, timer }
+function startWait(kind, phase = 'picker') {
+  if (wait) clearInterval(wait.timer);
+  wait = { kind, phase, t0: performance.now(), found: 0, timer: setInterval(paintWait, 1000) };
+  paintWait();
+}
+function waitReading() {
+  if (!wait || wait.phase === 'reading') return;
+  wait.phase = 'reading'; wait.t0 = performance.now();
+  clearInterval(wait.timer); wait.timer = setInterval(paintWait, 1000);
+  addLog(`Waiting for the browser to hand over the ${wait.kind === 'folder' ? 'folder' : 'files'}…`);
+  paintWait();
+}
+function endWait(outcome, n = 0) {
+  if (!wait) return;
+  const s = (performance.now() - wait.t0) / 1000, kind = wait.kind;
+  clearInterval(wait.timer);
+  wait = null;
+  hud.classList.remove('wait'); hud.querySelector('.hud-bar').classList.remove('indet'); $('prog').querySelector('.progbar').classList.remove('indet');
+  if (!busy) hideProgress();
+  if (outcome === 'got') { if (s >= 3 || kind === 'drop') addLog(`Got ${fmt(n)} file(s) from the browser in ${fmtElapsed(s)}.`); }
+  else if (outcome === 'cancel') addLog('No files chosen.');
+}
+function fmtElapsed(s) { return s < 60 ? `${Math.floor(s)} s` : `${Math.floor(s / 60)} min ${String(Math.floor(s % 60)).padStart(2, '0')} s`; }
+function paintWait() {
+  if (!wait || busy) return;
+  const el = (performance.now() - wait.t0) / 1000;
+  const time = el >= 1 ? fmtElapsed(el) : '';
+  const what = wait.kind === 'folder' ? 'folder' : 'files';
+  let stage, detail;
+  if (wait.phase === 'picker') {
+    stage = `Waiting for you to choose the ${what}`;
+    detail = 'The browser then reads them all before the app sees any; big folders take a few minutes.';
+  } else if (wait.kind === 'drop') {
+    stage = 'Reading the dropped folder';
+    detail = wait.found ? `${fmt(wait.found)} files found so far` : 'Listing the files…';
+  } else {
+    stage = `The browser is reading the ${what}`;
+    detail = wait.kind === 'folder'
+      ? 'Big folders take a few minutes. If it asks to “upload”, that only lets this page read them: nothing leaves this device.'
+      : 'Many files take a few minutes. Nothing leaves this device.';
+  }
+  hud.hidden = false; hud.classList.add('wait');
+  hud.querySelector('.hud-thumb').hidden = true;
+  hud.querySelector('.hud-stage').textContent = stage;
+  hud.querySelector('.hud-detail').textContent = detail;
+  hud.querySelector('.hud-pct').textContent = wait.phase === 'picker' ? '' : time;
+  hud.querySelector('.hud-cancel').textContent = 'Hide';
+  hud.querySelector('.hud-bar').classList.toggle('indet', wait.phase !== 'picker');
+  hud.querySelector('.hud-bar i').style.width = '';
+  $('prog').hidden = false;
+  $('progLabel').textContent = stage;
+  $('progPct').textContent = wait.phase === 'picker' ? '' : time;
+  $('progFill').style.width = '';
+  $('prog').querySelector('.progbar').classList.toggle('indet', wait.phase !== 'picker');
+}
+// the picker is closed once the page has the focus again (desktop) or is shown again (phones)
+window.addEventListener('focus', () => { if (wait?.phase === 'picker') setTimeout(waitReading, 300); });
+document.addEventListener('visibilitychange', () => { if (!document.hidden && wait?.phase === 'picker') setTimeout(waitReading, 300); });
 
 // ---------------- the work, drawn live on the map ----------------
 // photos as they are read, photos as they are checked, links between photos as they are matched,
@@ -224,8 +289,18 @@ function setBusy(b) {
 window.addEventListener('beforeunload', (e) => { if (busy) { e.preventDefault(); e.returnValue = ''; } });
 
 // ---------------- inputs ----------------
-$('pickDir').addEventListener('change', (e) => { addFiles([...e.target.files]); e.target.value = ''; });
-$('pickFiles').addEventListener('change', (e) => { addFiles([...e.target.files]); e.target.value = ''; });
+for (const [id, kind] of [['pickDir', 'folder'], ['pickFiles', 'files']]) {
+  const input = $(id);
+  input.addEventListener('click', () => { if (!busy) startWait(kind); });
+  input.addEventListener('cancel', () => endWait('cancel'));
+  input.addEventListener('change', (e) => {
+    const files = [...e.target.files];
+    e.target.value = '';
+    endWait('got', files.length);
+    if (!files.length) { toast(kind === 'folder' ? 'That folder has no files in it.' : 'No files came through.'); return; }
+    addFiles(files);
+  });
+}
 const drop = $('drop');
 ['dragenter', 'dragover'].forEach((ev) => drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.add('over'); }));
 ['dragleave', 'drop'].forEach((ev) => drop.addEventListener(ev, () => drop.classList.remove('over')));
@@ -233,16 +308,20 @@ document.addEventListener('dragover', (e) => e.preventDefault());
 document.addEventListener('drop', async (e) => {
   e.preventDefault();
   drop.classList.remove('over');
+  if (busy) { toast('Wait for the current step to finish, or cancel it.'); return; }
   const items = [...(e.dataTransfer.items || [])];
   const files = [];
   const entries = items.map((it) => it.webkitGetAsEntry && it.webkitGetAsEntry()).filter(Boolean);
-  if (entries.length) await Promise.all(entries.map((en) => walkEntry(en, files)));
+  if (entries.some((en) => en.isDirectory)) {
+    startWait('drop', 'reading');
+    try { await Promise.all(entries.map((en) => walkEntry(en, files))); } finally { endWait('got', files.length); }
+  } else if (entries.length) await Promise.all(entries.map((en) => walkEntry(en, files)));
   else files.push(...e.dataTransfer.files);
   addFiles(files);
 });
 async function walkEntry(entry, out) {
   if (entry.isFile) {
-    await new Promise((res) => entry.file((f) => { f.relPath = entry.fullPath.replace(/^\//, ''); out.push(f); res(); }, () => res()));
+    await new Promise((res) => entry.file((f) => { f.relPath = entry.fullPath.replace(/^\//, ''); out.push(f); if (wait) wait.found = out.length; res(); }, () => res()));
   } else if (entry.isDirectory) {
     const reader = entry.createReader();
     for (;;) {
@@ -254,7 +333,8 @@ async function walkEntry(entry, out) {
 }
 
 async function addFiles(files) {
-  if (busy || !files.length) return;
+  if (!files.length) return;
+  if (busy) { toast('Wait for the current step to finish, or cancel it.'); return; }
   if (project.stage !== 'empty' && project.stage !== 'files' && project.stage !== 'metadata') resetResults();
   const r = project.addFiles(files);
   if (!r.photos && !r.logs) { toast('No JPEG photos or flight logs found there.'); return; }
