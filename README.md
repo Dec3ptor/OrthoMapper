@@ -20,9 +20,23 @@ computer: there is no server, and the page works offline once it has loaded.
 | Quality  | Map pixel                      | Model             | Seams                          | Tiles       |
 |----------|--------------------------------|-------------------|--------------------------------|-------------|
 | Draft    | 4× the photo pixel             | best-fit plane    | feathered                      | WebP        |
-| Standard | 2× the photo pixel             | smooth terrain    | feathered, bicubic             | WebP        |
-| High     | photo pixel                    | surface (DSM)     | narrow, ghost-free             | WebP 95     |
-| Max      | finer than the photo pixel     | surface (DSM)     | multi-band, ghost-free         | PNG (lossless) |
+| Standard | 2× the photo pixel             | smooth terrain    | placed, feathered              | WebP        |
+| High     | photo pixel                    | surface (DSM)     | placed, narrow, ghost-free     | WebP 95     |
+| Max      | finer than the photo pixel     | surface (DSM)     | placed, multi-band, ghost-free | PNG (lossless) |
+
+**Seams are placed where the photos agree.** Neighbouring photos never match perfectly: parallax moves
+tall things, cars move, and alignment is good to about a pixel. So a seam drawn straight between two
+photos shows up wherever it cuts through something. Standard and above split the map into small cells
+(about 12 photo pixels) and choose a photo for each cell, keeping each photo near its centre but
+putting the borders where neighbouring photos look alike. Seams go around a car or a tree instead of
+through it, and run along roads and lawns. The choice is solved by alpha-expansion with minimum cuts
+on an 8-connected grid (as in *Interactive Digital Photomontage*, Agarwala et al. 2004), then blended
+across the border. *Advanced → Place seams where the photos agree* turns it off.
+
+**Map edges and gaps.** The map is trimmed to the area the tie points cover and the photos see, so
+the stretched, doubled edges of the outermost photos are left out (*Map edges* can keep everything
+instead), and small detached pieces are dropped. Holes inside the map that no photo covers well can be
+left transparent, filled with a colour, or filled smoothly from their surroundings.
 
 Zooming past the finest level does not stretch tiles: the viewer resamples the stored map across
 tile edges (bicubic, or nearest-neighbour with *Show pixels when zoomed in*), so there are no tile seams
@@ -30,10 +44,22 @@ or blurry borders at any magnification.
 
 **Plan a mission**
 
-Draw an area, pick the drone, and set the height (or a target ground resolution), overlap, direction,
-crosshatch and trigger mode. The planner shows lines, photo count, flying time, motion-blur and
-interval checks, and splits large areas into several missions by waypoint limit and battery. It then
-writes a KMZ for the drone's app.
+Draw an area, pick the drone, and start from a preset (quick or detailed 2D map, trees and crops, 3D
+model of buildings, orbit of a structure, hilly site) or set it up yourself:
+
+- **Pattern**: grid; double grid (a second pass at 90°); oblique double grid (camera tilted, lines run
+  past the area so its edges are seen from four sides; for 3D models); or orbit (a circle around a
+  structure with the camera turned to its centre).
+- **Height** (or a target ground resolution), overlap, line direction and speed.
+- **Taking photos**: stop at each photo (sharpest, and no rolling-shutter skew), with an optional pause
+  before each one so the drone settles; or fly through and shoot every N metres or seconds.
+- **Follow the ground**: heights from online elevation (worldwide, bare earth) or your own GeoTIFF
+  height map. Each waypoint is set to the chosen height above the ground under it, measured from a
+  take-off point you place on the map. Flying lines get extra waypoints where the ground bends.
+
+The planner shows lines, photo count, flying time, heights, motion-blur and interval checks, and
+splits large areas into several missions by waypoint limit and battery. It then writes a KMZ for the
+drone's app.
 
 ## Hosting on GitHub Pages
 
@@ -71,7 +97,11 @@ Firefox give the best results: large photo sets need memory, and phones may run 
   - Interval shooting inside DJI Fly missions depends on firmware, so the default is
     **stop-and-shoot**: one waypoint and photo per shot. It is slower but always works, and gives
     the sharpest photos with the Mini's rolling shutter.
-  - Heights are relative to the take-off point and don't follow terrain.
+  - Heights are relative to the take-off point. With *Follow the ground*, the planner works out each
+    waypoint's height above take-off from the height map, so the drone keeps its height above the
+    ground. Online elevation is bare earth (no trees or buildings) with about 5–30 m detail, so keep
+    a good margin over obstacles. DJI Fly also limits height above take-off (often 120 m), which
+    matters when the ground rises a long way from the take-off point.
   - The file layout and accepted fields can change with DJI Fly updates. Always check the mission in
     DJI Fly's preview, fly a small test area first, and keep visual line of sight and local rules
     (120 m / 400 ft in most places).
@@ -104,7 +134,14 @@ waypoint limit, battery). The *Custom* profile covers other cameras.
   can show cut lines where two photos see them from different sides. High and Max pick one photo
   there rather than blending two into a ghost.
 - **Memory**: everything runs in the browser. Hundreds of photos are fine on a desktop with 16 GB;
-  for very large jobs, build at Standard first.
+  for very large jobs, build at Standard first. Phones are much tighter: iPhone Safari allows a tab
+  about 1.5–3 GB, workers included. On phones the app uses fewer workers, matches fewer photos at
+  once and frees workers between stages. A few dozen photos build at High; Max on a phone is only
+  safe for small sets.
+- **Remaining misalignment**: photos are aligned to about a pixel (the build shows the error). What is
+  left shows as a slight double edge only where a seam crosses a sharp line. Shooting on the move
+  with a rolling shutter (Mini series) skews each photo slightly, which no alignment can remove.
+  Stop-and-shoot missions avoid it.
 
 ## Tested with open datasets
 

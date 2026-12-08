@@ -31,8 +31,11 @@ export async function readMissionKmz(buffer, fileName = '') {
 
 /**
  * Build a mission KMZ.
- * mission: { waypointsLL: [{ lat, lon, lineStart, lineEnd }] }
- * plan: planMission() result (height, speed, pitch, trigger, distanceInterval, timeInterval)
+ * mission: { waypointsLL: [{ lat, lon, lineStart, lineEnd, height?, heading?, pass? }] }
+ *   height: metres above take-off for this waypoint (terrain following), else plan.height;
+ *   heading: degrees the drone faces at the waypoint (orbits), else it faces along the route;
+ *   pass: flown through without stopping (extra points where the ground bends)
+ * plan: planMission() result (height, speed, pitch, trigger, hover, distanceInterval, timeInterval)
  * drone: profile; placeholder: readMissionKmz() result or null
  */
 export async function buildMissionKmz(mission, plan, drone, placeholder = null, { name = 'OrthoMapper mapping' } = {}) {
@@ -40,10 +43,13 @@ export async function buildMissionKmz(mission, plan, drone, placeholder = null, 
   const P = placeholder?.prefix || 'wpml';
   const ns = placeholder?.ns || drone.wpml.ns;
   const now = Date.now();
-  const H = plan.height, v = plan.speed;
+  const v = plan.speed, hover = plan.trigger === 'waypoint' ? plan.hover || 0 : 0;
+  const hOf = (i) => wps[i].height ?? plan.height;
+  const perPointHeight = wps.some((w) => w.height != null);
+  const H = perPointHeight ? hOf(0) : plan.height, Hmax = Math.max(...wps.map((_, i) => hOf(i)));
   let distance = 0;
   for (let i = 1; i < wps.length; i++) distance += haversine(wps[i - 1].lat, wps[i - 1].lon, wps[i].lat, wps[i].lon);
-  const duration = distance / v + (plan.trigger === 'waypoint' ? wps.length * 2.5 : 0);
+  const duration = distance / v + (plan.trigger === 'waypoint' ? wps.filter((w) => !w.pass).length * (2.5 + hover) : 0);
   const pilot2 = !/uav\.com/.test(ns);
   const t = (n, val) => `<${P}:${n}>${val}</${P}:${n}>`;
 
@@ -56,6 +62,8 @@ export async function buildMissionKmz(mission, plan, drone, placeholder = null, 
   const photo = (id) => `<${P}:action>${t('actionId', id)}${t('actionActuatorFunc', 'takePhoto')}<${P}:actionActuatorFuncParam>` +
     t('payloadPositionIndex', 0) + t('fileSuffix', 'map') + (pilot2 && drone.wpml.lens ? t('payloadLensIndex', drone.wpml.lens) : '') + t('useGlobalPayloadLensIndex', 0) +
     `</${P}:actionActuatorFuncParam></${P}:action>`;
+  const hoverAct = (id) => `<${P}:action>${t('actionId', id)}${t('actionActuatorFunc', 'hover')}<${P}:actionActuatorFuncParam>` +
+    t('hoverTime', fx(hover, 1)) + `</${P}:actionActuatorFuncParam></${P}:action>`;
   const group = (start, end, trigger, actions) => `<${P}:actionGroup>${t('actionGroupId', groupId++)}${t('actionGroupStartIndex', start)}${t('actionGroupEndIndex', end)}` +
     `${t('actionGroupMode', 'sequence')}<${P}:actionTrigger>${trigger}</${P}:actionTrigger>${actions}</${P}:actionGroup>`;
   const actionsFor = (i) => {
@@ -64,7 +72,11 @@ export async function buildMissionKmz(mission, plan, drone, placeholder = null, 
     let aid = 0;
     const acts = [];
     if (i === 0) acts.push(gimbal(aid++));
-    if (plan.trigger === 'waypoint') acts.push(photo(aid++));
+    if (plan.trigger === 'waypoint' && !w.pass) {
+      // a pause before the photo lets the drone settle after stopping
+      if (hover > 0) acts.push(hoverAct(aid++));
+      acts.push(photo(aid++));
+    }
     if (acts.length) out += group(i, i, t('actionTriggerType', 'reachPoint'), acts.join(''));
     if (plan.trigger !== 'waypoint' && w.lineStart) {
       // shoot along this line until its last waypoint
@@ -78,13 +90,20 @@ export async function buildMissionKmz(mission, plan, drone, placeholder = null, 
     return out;
   };
 
-  const turnMode = 'toPointAndStopWithDiscontinuityCurvature';
-  const headingParam = (full) => `<${P}:waypointHeadingParam>${t('waypointHeadingMode', 'followWayline')}${t('waypointHeadingAngle', 0)}` +
-    `${t('waypointPoiPoint', '0.000000,0.000000,0.000000')}${full ? t('waypointHeadingAngleEnable', 0) : ''}${t('waypointHeadingPathMode', 'followBadArc')}${t('waypointHeadingPoiIndex', 0)}</${P}:waypointHeadingParam>`;
+  // stop at each waypoint; points added to follow the ground are flown through on a straight line
+  const turnMode = 'toPointAndStopWithDiscontinuityCurvature', passMode = 'toPointAndPassWithContinuityCurvature';
+  const turnOf = (i) => (wps[i].pass ? passMode : turnMode);
+  const turnParam = (i) => `<${P}:waypointTurnParam>${t('waypointTurnMode', turnOf(i))}${t('waypointTurnDampingDist', wps[i].pass ? 1 : 0)}</${P}:waypointTurnParam>`;
+  // heading: along the route, or turned to a given direction (the centre of an orbit)
+  const headingParam = (i, full) => {
+    const hd = wps[i].heading;
+    return `<${P}:waypointHeadingParam>${t('waypointHeadingMode', hd != null ? 'smoothTransition' : 'followWayline')}${t('waypointHeadingAngle', hd != null ? fx(hd, 1) : 0)}` +
+      `${t('waypointPoiPoint', '0.000000,0.000000,0.000000')}${full ? t('waypointHeadingAngleEnable', hd != null ? 1 : 0) : ''}${t('waypointHeadingPathMode', 'followBadArc')}${t('waypointHeadingPoiIndex', 0)}</${P}:waypointHeadingParam>`;
+  };
 
   const missionConfig = () => {
     let s = `<${P}:missionConfig>${t('flyToWaylineMode', 'safely')}${t('finishAction', 'goHome')}${t('exitOnRCLost', 'executeLostAction')}${t('executeRCLostAction', 'goBack')}` +
-      `${t('takeOffSecurityHeight', 20)}${t('globalTransitionalSpeed', fx(Math.min(v * 1.5, drone.maxSpeed), 1))}${t('globalRTHHeight', Math.max(30, Math.ceil(H + 10)))}` +
+      `${t('takeOffSecurityHeight', 20)}${t('globalTransitionalSpeed', fx(Math.min(v * 1.5, drone.maxSpeed), 1))}${t('globalRTHHeight', Math.max(30, Math.ceil(Hmax + 10)))}` +
       `<${P}:droneInfo>${t('droneEnumValue', drone.wpml.drone)}${t('droneSubEnumValue', drone.wpml.droneSub)}</${P}:droneInfo>`;
     if (drone.wpml.payload != null) s += `<${P}:payloadInfo>${t('payloadEnumValue', drone.wpml.payload)}${t('payloadSubEnumValue', drone.wpml.payloadSub || 0)}${t('payloadPositionIndex', 0)}</${P}:payloadInfo>`;
     return s + `</${P}:missionConfig>`;
@@ -92,16 +111,16 @@ export async function buildMissionKmz(mission, plan, drone, placeholder = null, 
 
   // ----- placemarks -----
   const templatePm = (i) => {
-    const w = wps[i];
-    return `<Placemark><Point><coordinates>${f6(w.lon)},${f6(w.lat)}</coordinates></Point>${t('index', i)}${t('ellipsoidHeight', fx(H))}${t('height', fx(H))}` +
-      `${t('useGlobalHeight', 1)}${t('useGlobalSpeed', 1)}${t('useGlobalHeadingParam', 1)}${t('useGlobalTurnParam', 1)}${t('useStraightLine', 1)}` +
+    const w = wps[i], ownHeading = w.heading != null, ownTurn = !!w.pass;
+    return `<Placemark><Point><coordinates>${f6(w.lon)},${f6(w.lat)}</coordinates></Point>${t('index', i)}${t('ellipsoidHeight', fx(hOf(i)))}${t('height', fx(hOf(i)))}` +
+      `${t('useGlobalHeight', perPointHeight ? 0 : 1)}${t('useGlobalSpeed', 1)}${t('useGlobalHeadingParam', ownHeading ? 0 : 1)}${ownHeading ? headingParam(i, false) : ''}` +
+      `${t('useGlobalTurnParam', ownTurn ? 0 : 1)}${ownTurn ? turnParam(i) : ''}${t('useStraightLine', 1)}` +
       `${t('gimbalPitchAngle', plan.pitch)}${actionsFor(i)}</Placemark>`;
   };
   const waylinePm = (i) => {
     const w = wps[i];
-    return `<Placemark><Point><coordinates>${f6(w.lon)},${f6(w.lat)}</coordinates></Point>${t('index', i)}${t('executeHeight', fx(H))}${t('waypointSpeed', fx(v, 1))}` +
-      `${headingParam(true)}<${P}:waypointTurnParam>${t('waypointTurnMode', turnMode)}${t('waypointTurnDampingDist', 0)}</${P}:waypointTurnParam>` +
-      `${t('useStraightLine', 1)}${actionsFor(i)}</Placemark>`;
+    return `<Placemark><Point><coordinates>${f6(w.lon)},${f6(w.lat)}</coordinates></Point>${t('index', i)}${t('executeHeight', fx(hOf(i)))}${t('waypointSpeed', fx(v, 1))}` +
+      `${headingParam(i, true)}${turnParam(i)}${t('useStraightLine', 1)}${actionsFor(i)}</Placemark>`;
   };
 
   let template, waylines;
@@ -111,12 +130,27 @@ export async function buildMissionKmz(mission, plan, drone, placeholder = null, 
     const fill = (model, i, wayline) => {
       const w = wps[i];
       let pm = model.replace(/<coordinates>[^<]*<\/coordinates>/, `<coordinates>${f6(w.lon)},${f6(w.lat)}</coordinates>`);
+      const has = (k) => new RegExp(`<${P}:${k}>`).test(pm);
       const set = (k, val) => { pm = pm.replace(new RegExp(`(<${P}:${k}>)[^<]*(</${P}:${k}>)`), `$1${val}$2`); };
-      set('index', i); set('ellipsoidHeight', fx(H)); set('height', fx(H)); set('executeHeight', fx(H));
-      set('waypointSpeed', fx(v, 1)); set('gimbalPitchAngle', plan.pitch); set('waypointTurnMode', turnMode);
-      set('useGlobalHeight', 1); set('useGlobalSpeed', 1);
+      const h = fx(hOf(i));
+      set('index', i); set('ellipsoidHeight', h); set('height', h); set('executeHeight', h);
+      set('waypointSpeed', fx(v, 1)); set('gimbalPitchAngle', plan.pitch); set('waypointTurnMode', turnOf(i));
+      if (wps[i].pass) set('waypointTurnDampingDist', 1);
+      set('useGlobalHeight', perPointHeight ? 0 : 1); set('useGlobalSpeed', 1);
       pm = pm.replace(new RegExp(`<${P}:actionGroup>[\\s\\S]*?</${P}:actionGroup>`, 'g'), '');
-      if (wayline && !new RegExp(`<${P}:executeHeight>`).test(pm)) pm = pm.replace('</Placemark>', `${t('executeHeight', fx(H))}</Placemark>`);
+      if (wayline && !has('executeHeight')) pm = pm.replace('</Placemark>', `${t('executeHeight', h)}</Placemark>`);
+      if (wps[i].pass && !has('waypointTurnMode')) {
+        if (!wayline) set('useGlobalTurnParam', 0);
+        pm = pm.replace('</Placemark>', `${turnParam(i)}</Placemark>`);
+      } else if (wps[i].pass && !wayline) set('useGlobalTurnParam', 0);
+      if (wps[i].heading != null) {
+        // their own heading block if the model has one, else ours
+        if (has('waypointHeadingMode')) {
+          set('waypointHeadingMode', 'smoothTransition'); set('waypointHeadingAngle', fx(wps[i].heading, 1));
+          if (has('waypointHeadingAngleEnable')) set('waypointHeadingAngleEnable', 1);
+        } else pm = pm.replace('</Placemark>', `${headingParam(i, wayline)}</Placemark>`);
+        if (!wayline) set('useGlobalHeadingParam', 0);
+      }
       return pm.replace(/<\/Placemark>\s*$/, `${actionsFor(i)}</Placemark>`);
     };
     const model = (doc) => { const a = doc.indexOf('<Placemark'), b = doc.indexOf('</Placemark>', a); return a >= 0 && b > a ? doc.slice(a, b + 12) : null; };

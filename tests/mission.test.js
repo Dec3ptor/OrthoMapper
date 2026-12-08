@@ -69,3 +69,105 @@ test('area KML is a closed polygon', () => {
   assert.equal(coords.length, area.length + 1);
   assert.equal(coords[0], coords[coords.length - 1]);
 });
+
+test('double and oblique grids fly a second pass at 90°; the oblique one runs past the area', () => {
+  const base = { drone: DRONES.m3e, height: 60, front: 0.8, side: 0.7, margin: 0, trigger: 'distance', pitch: -90, angle: 0 };
+  const g = planMission(area, base), d = planMission(area, { ...base, pattern: 'double' }), o = planMission(area, { ...base, pattern: 'oblique' });
+  const dir = (L) => Math.abs(Math.round(Math.atan2(L[1][1] - L[0][1], L[1][0] - L[0][0]) * 180 / Math.PI)) % 180;
+  assert.ok(g.lineCoords.every((L) => dir(L) === 0), 'single grid: north–south lines');
+  const dirs = new Set(d.lineCoords.map(dir));
+  assert.ok(dirs.has(0) && dirs.has(90) && dirs.size === 2, `double grid directions ${[...dirs]}`);
+  assert.equal(o.pitch, -60, 'oblique tilts the camera when it was straight down');
+  // lines extend by about h·tan(30°) = 35 m at each end
+  const len = (p) => Math.max(...p.lineCoords.map((L) => Math.hypot((L[1][0] - L[0][0]) * 111320, (L[1][1] - L[0][1]) * 111320 * Math.cos(51.5 * Math.PI / 180))));
+  assert.ok(len(o) - len(d) > 60 && len(o) - len(d) < 80, `${len(o) - len(d)}`);
+});
+
+test('orbit circles the outline with the camera turned to the centre', async () => {
+  const p = planMission(area, { drone: DRONES.mini5pro, height: 40, front: 0.85, side: 0.7, margin: 15, trigger: 'distance', pitch: -90, hover: 1 });
+  const p2 = planMission(area, { drone: DRONES.mini5pro, height: 40, front: 0.85, side: 0.7, margin: 15, trigger: 'distance', pitch: -90, hover: 1, pattern: 'orbit' });
+  assert.equal(p.pattern, 'grid');
+  assert.equal(p2.trigger, 'waypoint', 'an orbit stops at each photo');
+  const w = p2.missions[0].waypointsLL;
+  assert.equal(w.length, Math.ceil(360 / 9), 'a photo every 9° at 85% overlap');
+  const c = p2.orbit.center;
+  for (const q of w) {
+    const dn = (c[0] - q.lat) * 111320, de = (c[1] - q.lon) * 111320 * Math.cos(q.lat * Math.PI / 180);
+    assert.ok(Math.abs(Math.hypot(de, dn) - p2.orbit.radius) < 0.003 * p2.orbit.radius, 'on the circle'); // rough metres per degree here
+    const toCentre = Math.atan2(de, dn) * 180 / Math.PI;
+    assert.ok(Math.abs(((toCentre - q.heading + 540) % 360) - 180) < 0.2, `heading ${q.heading} vs ${toCentre}`);
+  }
+  // the radius clears the outline (half-diagonal ≈ 242 m) by the margin
+  assert.ok(Math.abs(p2.orbit.radius - (Math.hypot(175, 167) + 15)) < 3, `radius ${p2.orbit.radius}`);
+  assert.equal(p2.pitch, -Math.round(Math.atan2(40, p2.orbit.radius) * 180 / Math.PI));
+  const k = await buildMissionKmz(p2.missions[0], p2, DRONES.mini5pro);
+  assert.equal((k.waylines.match(/smoothTransition/g) || []).length, w.length);
+  assert.equal((k.waylines.match(/<wpml:actionActuatorFunc>hover</g) || []).length, w.length, 'a pause before each photo');
+  assert.equal((k.template.match(/<wpml:useGlobalHeadingParam>0</g) || []).length, w.length);
+  assert.match(k.waylines, /<wpml:hoverTime>1</);
+});
+
+test('following the ground: waypoint heights track a slope, measured from the take-off point', async () => {
+  // ground rises 1 m per 10 m northwards; take off 50 m south of the area at 5 m below its edge
+  const lat0 = 51.5;
+  const at = (lat) => (lat - lat0) * 111320 / 10;
+  const takeoff = [lat0 - 50 / 111320, -0.0975];
+  const p = planMission(area, { drone: DRONES.m3e, height: 60, front: 0.8, side: 0.7, margin: 0, trigger: 'waypoint', pitch: -90, angle: 90, terrain: { at, takeoff, source: 'test' } });
+  const t0 = at(takeoff[0]);
+  for (const m of p.missions) for (const w of m.waypointsLL) assert.ok(Math.abs(w.height - (60 + at(w.lat) - t0)) < 0.06, `${w.height}`);
+  assert.ok(p.maxHeight > 60 + 30 && p.maxHeight < 60 + 45);
+  assert.ok(p.advice.some((a) => /surface model \(DSM\)/.test(a.text)), 'a height map file may include trees and buildings');
+  const k = await buildMissionKmz(p.missions[0], p, DRONES.m3e);
+  const hs = [...k.waylines.matchAll(/<wpml:executeHeight>([\d.]+)</g)].map((x) => +x[1]);
+  assert.equal(hs.length, p.missions[0].waypointsLL.length);
+  assert.ok(Math.max(...hs) - Math.min(...hs) > 5, 'heights differ along the route');
+  assert.match(k.template, /<wpml:useGlobalHeight>0</);
+  const rth = +/<wpml:globalRTHHeight>(\d+)</.exec(k.template)[1];
+  assert.ok(rth >= Math.max(...hs) + 10 - 1);
+});
+
+test('following the ground on a flying line adds pass-through points where the ground bends', async () => {
+  // flat, then a 30 m ridge in the middle of the area
+  const at = (lat, lon) => { const n = (lat - 51.5015) * 111320; return Math.max(0, 30 - Math.abs(n) * 0.5); };
+  const p = planMission(area, { drone: DRONES.m3e, height: 80, front: 0.8, side: 0.7, margin: 0, trigger: 'distance', pitch: -90, angle: 0, terrain: { at, takeoff: area[0], source: 'test' } });
+  const w = p.missions[0].waypointsLL;
+  assert.ok(w.some((q) => q.pass), 'extra points on the lines');
+  // between a line's ends, the points include the ridge top (≈ +30 m)
+  const firstLine = w.slice(0, w.findIndex((q) => q.lineEnd) + 1);
+  assert.ok(firstLine.length >= 4 && firstLine.length <= 8, `${firstLine.length} points`);
+  assert.ok(Math.max(...firstLine.map((q) => q.height)) > 80 + 27);
+  const k = await buildMissionKmz(p.missions[0], p, DRONES.m3e);
+  assert.ok((k.waylines.match(/toPointAndPassWithContinuityCurvature/g) || []).length === w.filter((q) => q.pass).length);
+  // photos are still taken along whole lines (one interval action group per line)
+  assert.equal((k.waylines.match(/multipleDistance/g) || []).length, w.filter((q) => q.lineStart).length);
+});
+
+test('terrain tools: Terrarium heights, tile zoom and profile simplification', async () => {
+  const { terrariumHeight, terrariumZoom, terrariumDem, profileBreaks } = await import('../js/mission/terrain.js');
+  assert.equal(terrariumHeight(128, 0, 0), 0);
+  assert.equal(terrariumHeight(128, 100, 128), 100.5);
+  const box = [[51.5, -0.1], [51.503, -0.095]];
+  assert.equal(terrariumZoom(box), 15);
+  assert.ok(terrariumZoom([[51, -1], [52, 0]]) < 12);
+  // a fake tile server: height = 0.5 m per pixel row of the whole zoom level, so it rises southwards
+  const urls = [];
+  const dem = await terrariumDem(box, async (url) => {
+    urls.push(url);
+    const ty = +/\/(\d+)\.png$/.exec(url)[1], data = new Uint8Array(256 * 256 * 4);
+    for (let y = 0; y < 256; y++) for (let x = 0; x < 256; x++) {
+      const v = 0.5 * (ty * 256 + y) - 1394850 + 32768;
+      data.set([Math.floor(v / 256), Math.floor(v) % 256, Math.round((v % 1) * 256), 255], (y * 256 + x) * 4);
+    }
+    return { width: 256, height: 256, data };
+  });
+  assert.ok(urls.length >= 2 && urls.length <= 36 && urls.every((u) => /terrarium\/15\/\d+\/\d+\.png$/.test(u)), urls[0]);
+  const a = dem.at(51.502, -0.097), b = dem.at(51.501, -0.097);
+  assert.ok(a != null && b > a, 'heights rise southwards');
+  // 0.001° north is 111 m: that many tile pixels, 0.5 m each
+  assert.ok(Math.abs((b - a) / 0.5 - 111.3 / dem.resolution) < 1, `${(b - a) / 0.5} rows over 111 m (${dem.resolution} m/px)`);
+  assert.equal(dem.at(40, 0), null, 'outside the tiles');
+  // a straight slope needs no extra points; a bump needs its top
+  assert.deepEqual(profileBreaks([0, 0], [100, 0], (e) => e * 0.3, { step: 5, tol: 1 }), []);
+  const br = profileBreaks([0, 0], [100, 0], (e) => (e > 40 && e < 60 ? 10 - Math.abs(e - 50) : 0), { step: 5, tol: 1 });
+  assert.ok(br.some((t) => Math.abs(t - 0.5) < 0.01) && br.length <= 4, `${br}`);
+});

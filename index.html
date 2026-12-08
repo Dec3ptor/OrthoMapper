@@ -147,24 +147,59 @@
       </div>
       <div class="card">
         <h2>Flight</h2>
+        <label class="field">Preset
+          <select id="mPreset">
+            <option value="custom">Custom</option>
+            <option value="quick">Quick 2D map</option>
+            <option value="detail">Detailed 2D map</option>
+            <option value="trees">Trees, crops, woodland</option>
+            <option value="oblique">3D model of buildings</option>
+            <option value="orbit">Orbit a structure</option>
+            <option value="hills">Hilly site (follow the ground)</option>
+          </select>
+        </label>
+        <label class="field">Pattern
+          <select id="mPattern">
+            <option value="grid">Grid (2D maps)</option>
+            <option value="double">Double grid: second pass at 90° (crosshatch)</option>
+            <option value="oblique">Oblique double grid: camera tilted (3D)</option>
+            <option value="orbit">Orbit a structure, camera on its centre</option>
+          </select>
+        </label>
         <div class="grid2">
-          <label class="field">Height above take-off (m)<input type="number" id="mAlt" min="10" max="500" step="1" value="80"></label>
+          <label class="field"><span id="mAltLabel">Height above take-off (m)</span><input type="number" id="mAlt" min="10" max="500" step="1" value="80"></label>
           <label class="field">Ground resolution (cm/px)<input type="number" id="mGsd" min="0.2" max="20" step="0.01"></label>
           <label class="field">Front overlap (%)<input type="number" id="mFront" min="50" max="95" step="1" value="80"></label>
           <label class="field">Side overlap (%)<input type="number" id="mSide" min="30" max="90" step="1" value="70"></label>
           <label class="field">Line direction (°)<input type="number" id="mAngle" min="0" max="179" step="1" placeholder="auto"></label>
           <label class="field">Extend past area (m)<input type="number" id="mMargin" min="0" max="200" step="1" value="10"></label>
           <label class="field">Speed (m/s)<input type="number" id="mSpeed" min="1" max="15" step="0.1" placeholder="auto"></label>
-          <label class="field">Gimbal pitch (°)<input type="number" id="mPitch" min="-90" max="-30" step="1" value="-90"></label>
+          <label class="field">Gimbal pitch (°)<input type="number" id="mPitch" min="-90" max="-20" step="1" value="-90"></label>
         </div>
-        <label class="field">Photo trigger
+        <label class="field">Taking photos
           <select id="mTrigger">
-            <option value="waypoint">Stop and shoot at every photo point (most reliable)</option>
-            <option value="distance">Shoot every N metres while flying (fewer waypoints)</option>
-            <option value="time">Shoot every N seconds while flying</option>
+            <option value="waypoint">Stop at each photo (sharpest; recommended)</option>
+            <option value="distance">Fly through, a photo every N metres</option>
+            <option value="time">Fly through, a photo every N seconds</option>
           </select>
         </label>
-        <label class="check"><input type="checkbox" id="mCross"> Crosshatch (second pass at 90°, better for 3D/buildings)</label>
+        <label class="field" id="mHoverRow">Pause before each photo (s)<input type="number" id="mHover" min="0" max="10" step="0.5" value="0" placeholder="0 = none"></label>
+        <p class="muted small" id="mTriggerNote"></p>
+        <h3>Follow the ground</h3>
+        <label class="field">Height source
+          <select id="mTerrain">
+            <option value="off">Off: one height above take-off</option>
+            <option value="online">Online elevation (worldwide, bare earth)</option>
+            <option value="file">My height map (GeoTIFF)</option>
+          </select>
+        </label>
+        <div id="mTerrainOpts" hidden>
+          <div class="row wrap">
+            <label class="btn" id="mDemBtn">Load GeoTIFF<input type="file" id="mDem" accept=".tif,.tiff" hidden></label>
+            <button id="mTakeoffBtn" class="btn">Set take-off point</button>
+          </div>
+          <p class="muted small" id="mTerrainInfo"></p>
+        </div>
         <label class="field">Max waypoints per mission<input type="number" id="mMaxWp" min="20" max="65535" step="1"></label>
         <label class="field">Usable flight time per battery (min)<input type="number" id="mBattery" min="5" max="60" step="1"></label>
       </div>
