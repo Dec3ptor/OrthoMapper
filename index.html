@@ -1,0 +1,200 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#12343b">
+<meta name="description" content="Make orthomosaic maps from DJI drone photos in your browser, check capture quality, and plan mapping missions for DJI Fly and DJI Pilot 2.">
+<title>OrthoMapper</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icons/icon-192.png">
+<link rel="stylesheet" href="vendor/leaflet/leaflet.css">
+<link rel="stylesheet" href="css/app.css">
+</head>
+<body>
+<header id="bar">
+  <div class="brand"><img src="icons/icon.svg" alt="" width="28" height="28"><span>OrthoMapper</span></div>
+  <nav class="tabs" role="tablist">
+    <button role="tab" id="tabProcess" class="on" aria-selected="true" data-tab="process">Make a map</button>
+    <button role="tab" id="tabPlan" aria-selected="false" data-tab="plan">Plan a mission</button>
+  </nav>
+  <button id="sheetToggle" class="iconbtn" aria-label="Show or hide the panel" title="Panel">☰</button>
+</header>
+
+<main>
+  <aside id="side">
+    <!-- ================= PROCESS ================= -->
+    <section id="process" class="tabpane">
+      <div class="card" id="cardInput">
+        <h2><span class="num">1</span> Photos and flight logs</h2>
+        <div id="drop" tabindex="0">
+          <p><b>Drop a folder of DJI photos here</b><br>JPEG photos plus any flight logs (MRK, CSV, GPX, KML, SRT).</p>
+          <div class="row wrap">
+            <label class="btn primary">Choose folder<input type="file" id="pickDir" webkitdirectory directory multiple hidden></label>
+            <label class="btn">Choose files<input type="file" id="pickFiles" multiple accept=".jpg,.jpeg,.JPG,.mrk,.csv,.gpx,.kml,.srt,.txt" hidden></label>
+          </div>
+        </div>
+        <div id="inputSummary" class="muted"></div>
+        <div class="row wrap" id="inputActions" hidden>
+          <button id="btnAnalyse" class="btn primary">Check photos</button>
+          <button id="btnClear" class="btn">Start over</button>
+        </div>
+      </div>
+
+      <div class="card" id="cardQuality" hidden>
+        <h2><span class="num">2</span> Capture quality</h2>
+        <div id="qualityStats" class="stats"></div>
+        <ul id="advice" class="advice"></ul>
+        <details id="photoDetails">
+          <summary>Photos <span id="photoCount" class="muted"></span></summary>
+          <div class="row wrap small"><button id="selBad" class="btn small">Untick flagged</button><button id="selAll" class="btn small">Tick all</button></div>
+          <div id="photoGrid"></div>
+        </details>
+      </div>
+
+      <div class="card" id="cardBuild" hidden>
+        <h2><span class="num">3</span> Make the map</h2>
+        <div class="seg" id="presetSeg" role="radiogroup" aria-label="Quality">
+          <button data-p="draft">Draft</button><button data-p="standard">Standard</button><button data-p="high" class="on">High</button><button data-p="max">Max</button>
+        </div>
+        <p id="presetNote" class="muted"></p>
+        <details>
+          <summary>Advanced</summary>
+          <label class="field">Output resolution
+            <select id="zoomSel"></select>
+          </label>
+          <label class="check"><input type="checkbox" id="optRealign"> Re-align even if already aligned</label>
+          <p class="muted small">Workers: <span id="workerCount"></span>. Processing runs entirely in this browser; photos never leave your computer.</p>
+        </details>
+        <div class="row wrap">
+          <button id="btnBuild" class="btn primary">Build map</button>
+          <button id="btnCancel" class="btn danger" hidden>Cancel</button>
+        </div>
+        <div id="prog" hidden>
+          <div class="progline"><span id="progLabel">…</span><span id="progPct"></span></div>
+          <div class="progbar"><div id="progFill"></div></div>
+        </div>
+      </div>
+
+      <div class="card" id="cardResult" hidden>
+        <h2><span class="num">4</span> Result and export</h2>
+        <div id="resultStats" class="stats"></div>
+        <div class="layers">
+          <label class="check"><input type="checkbox" id="lyrOrtho" checked> Orthomosaic</label>
+          <label class="check"><input type="checkbox" id="lyrFoot"> Photo footprints</label>
+          <label class="check"><input type="checkbox" id="lyrCams" checked> Camera positions</label>
+          <label class="check"><input type="checkbox" id="lyrPath"> Flight path</label>
+          <label class="check"><input type="checkbox" id="lyrCover"> Coverage (photos per point)</label>
+          <label class="check"><input type="checkbox" id="optPixel"> Show pixels when zoomed in (no smoothing)</label>
+          <label class="field">Opacity <input type="range" id="orthoOpacity" min="0" max="1" step="0.05" value="1"></label>
+        </div>
+        <h3>Download</h3>
+        <div class="exports">
+          <button class="btn" data-export="geotiff">GeoTIFF <small>full resolution, for GIS</small></button>
+          <button class="btn" data-export="png">PNG + world file</button>
+          <button class="btn" data-export="kmz">KMZ <small>Google Earth</small></button>
+          <button class="btn" data-export="dsm">Elevation model <small>GeoTIFF</small></button>
+          <button class="btn" data-export="tiles">Map tiles <small>ZIP of z/x/y</small></button>
+          <button class="btn" data-export="cameras">Camera positions <small>CSV</small></button>
+          <button class="btn" data-export="report">Quality report <small>HTML</small></button>
+        </div>
+        <p id="exportStatus" class="muted small"></p>
+      </div>
+
+      <details class="card" id="logCard">
+        <summary>Processing log</summary>
+        <ol id="log"></ol>
+      </details>
+    </section>
+
+    <!-- ================= MISSION PLANNER ================= -->
+    <section id="plan" class="tabpane" hidden>
+      <div class="card">
+        <h2>Area</h2>
+        <p class="muted small">Click the map to outline the area (at least 3 points). Drag points to adjust; click a point to remove it.</p>
+        <div class="row wrap">
+          <button id="mDraw" class="btn primary">Draw area</button>
+          <button id="mClear" class="btn">Clear</button>
+          <label class="btn">Import KML/KMZ<input type="file" id="mImport" accept=".kml,.kmz" hidden></label>
+          <button id="mLocate" class="btn" title="Go to my location">My location</button>
+        </div>
+      </div>
+      <div class="card">
+        <h2>Drone and camera</h2>
+        <label class="field">Drone
+          <select id="mDrone"></select>
+        </label>
+        <p id="mDroneNote" class="muted small"></p>
+      </div>
+      <div class="card">
+        <h2>Flight</h2>
+        <div class="grid2">
+          <label class="field">Height above take-off (m)<input type="number" id="mAlt" min="10" max="500" step="1" value="80"></label>
+          <label class="field">Ground resolution (cm/px)<input type="number" id="mGsd" min="0.2" max="20" step="0.01"></label>
+          <label class="field">Front overlap (%)<input type="number" id="mFront" min="50" max="95" step="1" value="80"></label>
+          <label class="field">Side overlap (%)<input type="number" id="mSide" min="30" max="90" step="1" value="70"></label>
+          <label class="field">Line direction (°)<input type="number" id="mAngle" min="0" max="179" step="1" placeholder="auto"></label>
+          <label class="field">Extend past area (m)<input type="number" id="mMargin" min="0" max="200" step="1" value="10"></label>
+          <label class="field">Speed (m/s)<input type="number" id="mSpeed" min="1" max="15" step="0.1" placeholder="auto"></label>
+          <label class="field">Gimbal pitch (°)<input type="number" id="mPitch" min="-90" max="-30" step="1" value="-90"></label>
+        </div>
+        <label class="field">Photo trigger
+          <select id="mTrigger">
+            <option value="waypoint">Stop and shoot at every photo point (most reliable)</option>
+            <option value="distance">Shoot every N metres while flying (fewer waypoints)</option>
+            <option value="time">Shoot every N seconds while flying</option>
+          </select>
+        </label>
+        <label class="check"><input type="checkbox" id="mCross"> Crosshatch (second pass at 90°, better for 3D/buildings)</label>
+        <label class="field">Max waypoints per mission<input type="number" id="mMaxWp" min="20" max="65535" step="1"></label>
+        <label class="field">Usable flight time per battery (min)<input type="number" id="mBattery" min="5" max="60" step="1"></label>
+      </div>
+      <div class="card">
+        <h2>Plan</h2>
+        <div id="mStats" class="stats"></div>
+        <ul id="mAdvice" class="advice"></ul>
+        <div id="mMissions"></div>
+      </div>
+      <div class="card">
+        <h2>Export</h2>
+        <div id="mExportFly">
+          <p class="small"><b>DJI Fly (Mini 5 Pro, Mini 4 Pro, Air 3…)</b>: DJI Fly can't import files directly. Make a placeholder waypoint mission in DJI Fly first, then replace its file with this one.</p>
+          <label class="btn">Optional: load your placeholder KMZ<input type="file" id="mPlaceholder" accept=".kmz" hidden></label>
+          <p id="mPlaceholderInfo" class="muted small"></p>
+        </div>
+        <div class="row wrap">
+          <button id="mExportKmz" class="btn primary">Download mission KMZ</button>
+          <button id="mExportKml" class="btn">Area KML (DJI Pilot 2 area route)</button>
+        </div>
+        <details>
+          <summary>How to load it into DJI Fly</summary>
+          <ol class="small" id="mHowFly">
+            <li>In DJI Fly, open <i>Waypoints</i>, add two or three points anywhere and <b>save</b> the mission. Note its name.</li>
+            <li>Connect the remote controller (RC 2 / RC-N3 phone) to a computer. On the RC 2, the files are under <code>Android/data/dji.go.v5/files/waypoint/</code> (use MTP; on a phone you may need a file manager with access to Android/data).</li>
+            <li>Open the newest folder: it holds a <code>&lt;UUID&gt;.kmz</code> with the same UUID as the folder. Optionally load that file above so this app copies its exact drone model codes.</li>
+            <li>Rename the downloaded KMZ to exactly that <code>&lt;UUID&gt;.kmz</code> and overwrite the original. Keep a backup.</li>
+            <li>Force-close and reopen DJI Fly, open the mission, check the route on the map, then fly it. Stay within visual line of sight and local rules.</li>
+          </ol>
+        </details>
+        <details>
+          <summary>How to load it into DJI Pilot 2 (Mavic 3 Enterprise)</summary>
+          <ol class="small">
+            <li>Copy the KMZ (or the area KML) to the RC Pro / RC Plus storage or a microSD card.</li>
+            <li>In DJI Pilot 2: <i>Flight Route → Import Route (KMZ/KML)</i>. A KML polygon becomes a <i>Mapping</i> area route where Pilot 2 computes the lines itself (recommended for the M3E with terrain follow and smart oblique options).</li>
+            <li>Check the route and settings, then fly.</li>
+          </ol>
+        </details>
+      </div>
+    </section>
+  </aside>
+
+  <div id="map" role="application" aria-label="Map"></div>
+</main>
+
+<div id="toast" role="status" aria-live="polite" hidden></div>
+
+<script src="vendor/leaflet/leaflet.js"></script>
+<script type="module" src="js/app.js"></script>
+</body>
+</html>

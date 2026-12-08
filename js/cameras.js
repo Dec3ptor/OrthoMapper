@@ -38,7 +38,6 @@ export function cameraInfo(model) {
   if (CAMERAS[model]) return CAMERAS[model];
   const m = model.replace(/\s+/g, '');
   for (const k of Object.keys(CAMERAS)) if (m.toUpperCase() === k.toUpperCase()) return CAMERAS[k];
-  if (/mini\s*5/i.test(model)) return { name: 'DJI Mini 5 Pro', sensorW: 13.2, sensorH: 9.9, shutter: 'rolling', interval: 2 };
   return null;
 }
 

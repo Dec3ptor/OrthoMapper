@@ -228,6 +228,13 @@ export function parseLog(name, data) {
   if (lower.endsWith('.gpx')) return parseGPX(text, name);
   if (lower.endsWith('.kml') || lower.endsWith('.wpml')) return parseKML(text, name);
   if (lower.endsWith('.srt')) return parseSRT(text, name);
+  if (lower.endsWith('.txt') && data instanceof ArrayBuffer) {
+    const head = new Uint8Array(data, 0, Math.min(512, data.byteLength));
+    const binary = head.some((b) => b === 0 || (b < 9));
+    if (binary) return { ...inspectDjiTxt(data, name), level: 'warn' };
+    const t = new TextDecoder().decode(data);
+    return /,/.test(t.split('\n')[0]) ? parseCSVLog(t, name) : null;
+  }
   return null;
 }
 
