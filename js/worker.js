@@ -3,14 +3,16 @@ import { rgbaToGray, buildPyramid, detectCorners, sharpnessScore, exposureStats 
 import { matchPair, imageShift } from './match.js';
 import { reconstruct } from './recon.js';
 import { computeFootprints, enabledImages, pairMap } from './dataset.js';
-import { buildSurface, fitPlane } from './surface.js';
+import { buildSurface, fitPlane, coverageMask, heightFn } from './surface.js';
 import { solveRadiometry, exposurePrior } from './color.js';
-import { renderChunk } from './render.js';
+import { renderChunk, fillInvalid } from './render.js';
+import { LocalFrame, pxToLonLat } from './geo.js';
+import { project, validR2 } from './camera.js';
 import { downsampleRGBA, encodeTile, decodeTile } from './tiles.js';
 import { deflateTile } from './tiff.js';
 
 const handlers = {
-  prep, match, shift, recon, render, pyramid, tiffTile,
+  prep, match, shift, recon, render, pyramid, tiffTile, fillGaps,
 };
 
 self.onmessage = async (e) => {
@@ -110,6 +112,7 @@ function recon({ ds, kps, pairs, opts, surfaceMode = 'surface', surfaceCell }, p
     const cell = surfaceCell || Math.max(0.5, Math.min(5, Math.sqrt((3 * area) / Math.max(1, P.n))));
     surface = buildSurface(P.xyz, P.n, bounds, cell, { mode: surfaceMode });
   }
+  const coverage = P.n >= 30 ? coverageMask(P.xyz, P.n, bounds, { sees: seenBy(ims.filter((im) => im.aligned), ds.cameras, surface) }) : null;
   progress({ log: 'Balancing brightness between photos…' });
   const radio = solveRadiometry(r.trackData, ims.filter((im) => im.aligned).map((im) => ({ id: im.id, K: ds.cameras[im.cam].K, R: im.R, prior: exposurePrior(im.meta), group: im.flight || 0 })));
   const images = ds.images.map((im) => ({
@@ -122,9 +125,28 @@ function recon({ ds, kps, pairs, opts, surfaceMode = 'surface', surfaceCell }, p
   return {
     result: {
       ok: true, rms: r.rms, aligned: r.aligned, unconnected: r.unconnected, tracks: r.tracks, gpsResidualMedian: r.gpsResidualMedian,
-      intrinsics: r.intrinsics, images, cameras, groundZ, bounds, surface, beta: radio.beta, radioStats: radio.stats, points: pts,
+      intrinsics: r.intrinsics, images, cameras, groundZ, bounds, surface, coverage, beta: radio.beta, radioStats: radio.stats, points: pts,
     },
     transfer: [pts.xyz.buffer],
+  };
+}
+
+/** sees(E, N): whether a ground point (on the surface) falls inside any of the photos. */
+function seenBy(ims, cameras, surface) {
+  const hf = heightFn(surface);
+  const cams = ims.map((im) => {
+    const K = cameras[im.cam].K, fp = im.footprint || [];
+    const xs = fp.map((p) => p[0]), ys = fp.map((p) => p[1]), pad = 0.5 * Math.hypot(Math.max(...xs) - Math.min(...xs), Math.max(...ys) - Math.min(...ys)) || Infinity;
+    return { K, R: im.R, C: im.C, r2: validR2(K), inset: 0.005 * K.w, bb: fp.length ? [Math.min(...xs) - pad, Math.min(...ys) - pad, Math.max(...xs) + pad, Math.max(...ys) + pad] : null };
+  });
+  return (E, N) => {
+    const Z = hf(E, N);
+    for (const c of cams) {
+      if (c.bb && (E < c.bb[0] || N < c.bb[1] || E > c.bb[2] || N > c.bb[3])) continue;
+      const p = project(c.K, c.R, c.C, E, N, Z, c.r2);
+      if (p && p[0] > c.inset && p[1] > c.inset && p[0] < c.K.w - c.inset && p[1] < c.K.h - c.inset) return true;
+    }
+    return false;
   };
 }
 
@@ -145,6 +167,7 @@ async function render({ job, sources, z, tx0, ty0, nx, ny, down = 2, format, qua
     pixels.set(s.id, { data: ctx.getImageData(0, 0, s.dw, s.dh).data, w: s.dw, h: s.dh, ox: s.sx, oy: s.sy, s: s.dw / s.sw });
   }
   let rgba = renderChunk(job, pixels);
+  const gapFlags = rgba.gapFlags || null;
   pixels.clear();
   let W = job.w, H = job.h;
   const tiles = [];
@@ -160,7 +183,17 @@ async function render({ job, sources, z, tx0, ty0, nx, ny, down = 2, format, qua
         t.set(row, y * 256 * 4);
       }
       for (let i = 3; i < t.length; i += 4) if (t[i]) { any = true; break; }
-      if (any) tiles.push({ z: lz, x: ltx + tx, y: lty + ty, blob: await encodeTile(t, format, quality) });
+      // native tiles that contain gaps (inside the mapped area, no photo) are reported for filling
+      let gap = false;
+      if (level === 0 && gapFlags) {
+        for (let y = 0; y < 256 && !gap; y++) {
+          const sy = ty * 256 + y;
+          if (sy >= H) break;
+          for (let x = 0; x < 256; x++) { const sx = tx * 256 + x; if (sx < W && gapFlags[sy * W + sx]) { gap = true; break; } }
+        }
+      }
+      if (any) tiles.push({ z: lz, x: ltx + tx, y: lty + ty, blob: await encodeTile(t, format, quality), gap });
+      else if (gap) tiles.push({ z: lz, x: ltx + tx, y: lty + ty, blob: null, gap });
     }
     if (level === down) break;
     // next level: halve (block origin is aligned to 2^down tiles)
@@ -169,6 +202,68 @@ async function render({ job, sources, z, tx0, ty0, nx, ny, down = 2, format, qua
     lz--; ltx = ltx / 2; lty = lty / 2; lnx = Math.max(1, Math.ceil(lnx / 2)); lny = Math.max(1, Math.ceil(lny / 2));
   }
   return { result: { tiles } };
+}
+
+/**
+ * Fill the transparent pixels of a tile that lie inside the mapped area: from the parent tile
+ * (bilinear, already filled) or, at the top level, by push-pull within the tile. Returns the new
+ * tile, or null when nothing changed.
+ */
+async function fillGaps({ blob, parent, z, x, y, frame, mask, format, quality }) {
+  const cur = blob ? await decodeTile(blob) : new Uint8ClampedArray(256 * 256 * 4);
+  const F = new LocalFrame(frame.lat0, frame.lon0, frame.h0), mf = heightFn(mask);
+  const G = 16, n = 17, nE = new Float64Array(n * n), nN = new Float64Array(n * n);
+  for (let j = 0; j < n; j++) for (let i = 0; i < n; i++) {
+    const g = pxToLonLat(x * 256 + i * G, y * 256 + j * G, z), e = F.toENU(g[1], g[0], frame.h0);
+    nE[j * n + i] = e[0]; nN[j * n + i] = e[1];
+  }
+  const inside = new Uint8Array(256 * 256);
+  let todo = 0;
+  for (let py = 0; py < 256; py++) {
+    const fy = (py + 0.5) / G, j0 = Math.min(n - 2, fy | 0), ty = fy - j0;
+    for (let px = 0; px < 256; px++) {
+      if (cur[(py * 256 + px) * 4 + 3] === 255) continue;
+      const fx = (px + 0.5) / G, i0 = Math.min(n - 2, fx | 0), tx = fx - i0, k = j0 * n + i0;
+      const E = (nE[k] * (1 - tx) + nE[k + 1] * tx) * (1 - ty) + (nE[k + n] * (1 - tx) + nE[k + n + 1] * tx) * ty;
+      const N = (nN[k] * (1 - tx) + nN[k + 1] * tx) * (1 - ty) + (nN[k + n] * (1 - tx) + nN[k + n + 1] * tx) * ty;
+      if (mf(E, N) >= 0.5) { inside[py * 256 + px] = 1; todo++; }
+    }
+  }
+  if (!todo) return { result: null };
+  let changed = false;
+  if (parent) {
+    const par = await decodeTile(parent);
+    const qx = (x & 1) * 128, qy = (y & 1) * 128;
+    for (let py = 0; py < 256; py++) for (let px = 0; px < 256; px++) {
+      const i = py * 256 + px;
+      if (!inside[i]) continue;
+      // parent pixel position of this pixel's centre, bilinear on premultiplied colour
+      const u = Math.min(255, Math.max(0, qx + (px + 0.5) / 2 - 0.5)), v = Math.min(255, Math.max(0, qy + (py + 0.5) / 2 - 0.5));
+      const u0 = Math.min(254, u | 0), v0 = Math.min(254, v | 0), fu = u - u0, fv = v - v0;
+      let r = 0, g = 0, b = 0, a = 0;
+      for (const [du, dv, wgt] of [[0, 0, (1 - fu) * (1 - fv)], [1, 0, fu * (1 - fv)], [0, 1, (1 - fu) * fv], [1, 1, fu * fv]]) {
+        const s = ((v0 + dv) * 256 + u0 + du) * 4, al = par[s + 3] * wgt;
+        r += par[s] * al; g += par[s + 1] * al; b += par[s + 2] * al; a += al;
+      }
+      if (a < 1) continue;
+      const o = i * 4, ca = cur[o + 3] / 255;
+      cur[o] = cur[o] * ca + (r / a) * (1 - ca); cur[o + 1] = cur[o + 1] * ca + (g / a) * (1 - ca); cur[o + 2] = cur[o + 2] * ca + (b / a) * (1 - ca);
+      cur[o + 3] = 255;
+      changed = true;
+    }
+  } else {
+    // top of the pyramid: smooth extension of the tile's own pixels
+    const valid = new Uint8Array(256 * 256);
+    for (let i = 0; i < 256 * 256; i++) valid[i] = cur[i * 4 + 3] > 0 ? 1 : 0;
+    for (let c = 0; c < 3; c++) {
+      const ch = new Float32Array(256 * 256);
+      for (let i = 0; i < 256 * 256; i++) ch[i] = cur[i * 4 + c];
+      fillInvalid(ch, valid, 256, 256);
+      for (let i = 0; i < 256 * 256; i++) if (inside[i] && !valid[i]) cur[i * 4 + c] = ch[i];
+    }
+    for (let i = 0; i < 256 * 256; i++) if (inside[i] && !valid[i]) { cur[i * 4 + 3] = 255; changed = true; }
+  }
+  return { result: changed ? await encodeTile(cur, format, quality) : null };
 }
 
 /** Build a parent tile from up to four children (blobs or null; order TL, TR, BL, BR). */

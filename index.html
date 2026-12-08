@@ -59,6 +59,23 @@
           <button data-p="draft">Draft</button><button data-p="standard">Standard</button><button data-p="high" class="on">High</button><button data-p="max">Max</button>
         </div>
         <p id="presetNote" class="muted"></p>
+        <div class="grid2">
+          <label class="field">Map edges
+            <select id="optEdges">
+              <option value="trim">Trim to where photos overlap</option>
+              <option value="all">Keep everything the photos see</option>
+            </select>
+          </label>
+          <label class="field">Gaps inside the map
+            <select id="optGaps">
+              <option value="transparent">Leave transparent</option>
+              <option value="fill">Fill from surroundings</option>
+              <option value="color">Fill with a colour</option>
+            </select>
+          </label>
+        </div>
+        <label class="field" id="gapColorRow" hidden>Gap colour<input type="color" id="optGapColor" value="#ffffff"></label>
+        <p class="muted small" id="edgeNote"></p>
         <details>
           <summary>Advanced</summary>
           <label class="field">Output resolution

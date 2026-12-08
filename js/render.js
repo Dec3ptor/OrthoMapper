@@ -45,7 +45,10 @@ function sampleBicubicRGB(d, w, h, x, y, out) {
  *   rad: { x, group } from solveRadiometry; beta: its shared view-geometry coefficients.
  * pixels: Map id -> { data: RGBA (Uint8ClampedArray), w, h, ox, oy, s }: a (possibly cropped and
  *   scaled) copy of the photo: stored pixel = (full-res pixel - (ox, oy) + 0.5) * s - 0.5.
- * Returns Uint8ClampedArray RGBA of w×h (alpha 0 where no photo covers the ground).
+ * job.mask: coverage grid (see coverageMask); opts.trim keeps only the inside, and pixels inside
+ *   that no photo sees are gaps: filled with opts.gapColor [r,g,b] when given, else left transparent.
+ * Returns Uint8ClampedArray RGBA of w×h (alpha 0 where no photo covers the ground), with
+ *   .gapFlags (Uint8Array w×h, 1 = gap) when there are gaps.
  */
 export function renderChunk(job, pixels) {
   const { z, px0, py0, w, h, opts = {} } = job;
@@ -54,6 +57,9 @@ export function renderChunk(job, pixels) {
   const W = w + 2 * margin, H = h + 2 * margin;
   const frame = new LocalFrame(job.frame.lat0, job.frame.lon0, job.frame.h0);
   const hf = heightFn(job.surface);
+  const maskF = job.mask ? heightFn(job.mask) : null;
+  const trim = !!opts.trim && !!maskF;
+  let gapFlags = null;
   const beta = job.beta || new Float64Array(NPHI * 8);
   // ENU on a coarse node grid, bilinear in between (error is micrometres at this spacing)
   const G = 16, gw = Math.ceil(W / G) + 1, gh = Math.ceil(H / G) + 1;
@@ -83,7 +89,7 @@ export function renderChunk(job, pixels) {
     if (hit) imgs.push({ ...im, d: px.data, pw: px.w, ph: px.h, s, ox, oy, r2, taper: Math.max(2, im.K.w * (opts.edgeTaper ?? 0.03)) });
   }
   const n = imgs.length;
-  const out = new Uint8ClampedArray(w * h * 4);
+  let out = new Uint8ClampedArray(w * h * 4);
   if (!n) return out;
   const tau = opts.sharp ?? 0.03;
   const sample = opts.interp === 'bicubic' ? sampleBicubicRGB : sampleBilinearRGB;
@@ -105,6 +111,8 @@ export function renderChunk(job, pixels) {
       const k = gy0 * gw + gx0;
       const E = (nE[k] * (1 - tx) + nE[k + 1] * tx) * (1 - ty) + (nE[k + gw] * (1 - tx) + nE[k + gw + 1] * tx) * ty;
       const N = (nN[k] * (1 - tx) + nN[k + 1] * tx) * (1 - ty) + (nN[k + gw] * (1 - tx) + nN[k + gw + 1] * tx) * ty;
+      const inside = maskF ? maskF(E, N) >= 0.5 : true;
+      if (trim && !inside) continue;
       const Z = hf(E, N);
       let cmin = Infinity, cnt = 0, best = -1;
       for (let i = 0; i < n; i++) {
@@ -121,7 +129,11 @@ export function renderChunk(job, pixels) {
         U[i] = us; V[i] = vs; FU[i] = pr[0]; FV[i] = pr[1]; Cst[i] = c; Tp[i] = Math.max(t, 1e-4); cnt++;
         if (c < cmin) { cmin = c; best = i; }
       }
-      if (!cnt) continue;
+      if (!cnt) {
+        // inside the mapped area but no photo sees it: a gap
+        if (maskF && inside && x >= margin && y >= margin && x < margin + w && y < margin + h) (gapFlags ??= new Uint8Array(w * h))[(y - margin) * w + (x - margin)] = 1;
+        continue;
+      }
       if (multiband) {
         const pidx = y * W + x;
         bestIdx[pidx] = best; PE[pidx] = E; PN[pidx] = N; PZ[pidx] = Z;
@@ -159,8 +171,13 @@ export function renderChunk(job, pixels) {
       out[o] = sr / sw; out[o + 1] = sg / sw; out[o + 2] = sb / sw; out[o + 3] = 255;
     }
   }
-  if (!multiband) return out;
-  return multibandBlend(imgs, bestIdx, PE, PN, PZ, beta, W, H, w, h, margin, opts.levels ?? 5, sample);
+  if (multiband) out = multibandBlend(imgs, bestIdx, PE, PN, PZ, beta, W, H, w, h, margin, opts.levels ?? 5, sample);
+  if (gapFlags) {
+    const c = opts.gapColor;
+    if (c) for (let i = 0; i < w * h; i++) if (gapFlags[i]) { out[4 * i] = c[0]; out[4 * i + 1] = c[1]; out[4 * i + 2] = c[2]; out[4 * i + 3] = 255; }
+    out.gapFlags = gapFlags;
+  }
+  return out;
 }
 
 // ---------- multi-band blending ----------
@@ -200,7 +217,7 @@ function expand(src, W, H, w, h) {
   return o;
 }
 /** Fill pixels where mask=0 with a smooth extension of the valid ones (push-pull). */
-function fillInvalid(ch, mask, w, h) {
+export function fillInvalid(ch, mask, w, h) {
   let any = false;
   for (let i = 0; i < w * h; i++) if (!mask[i]) { any = true; break; }
   if (!any || w * h <= 1) return;
@@ -218,9 +235,15 @@ function fillInvalid(ch, mask, w, h) {
   for (let i = 0; i < W * H; i++) if (m[i]) { anyValid = true; break; }
   if (!anyValid) return;
   fillInvalid(c, m, W, H);
-  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
-    if (mask[y * w + x]) continue;
-    ch[y * w + x] = c[Math.min(H - 1, y >> 1) * W + Math.min(W - 1, x >> 1)];
+  // bilinear upsampling, so the fill is smooth rather than made of blocks
+  for (let y = 0; y < h; y++) {
+    const v = Math.min(H - 1, Math.max(0, (y + 0.5) / 2 - 0.5)), v0 = Math.min(H - 2, v | 0), fv = v - Math.max(0, v0);
+    const r0 = Math.max(0, v0) * W, r1 = Math.min(H - 1, v0 + 1) * W;
+    for (let x = 0; x < w; x++) {
+      if (mask[y * w + x]) continue;
+      const u = Math.min(W - 1, Math.max(0, (x + 0.5) / 2 - 0.5)), u0 = Math.max(0, Math.min(W - 2, u | 0)), u1 = Math.min(W - 1, u0 + 1), fu = u - u0;
+      ch[y * w + x] = (c[r0 + u0] * (1 - fu) + c[r0 + u1] * fu) * (1 - fv) + (c[r1 + u0] * (1 - fu) + c[r1 + u1] * fu) * fv;
+    }
   }
 }
 

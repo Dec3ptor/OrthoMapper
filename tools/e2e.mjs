@@ -29,7 +29,7 @@ await page.route(/arcgisonline|openstreetmap/, (r) => r.abort());
 await page.goto(`http://localhost:${port}/index.html`);
 await page.evaluate(() => localStorage.clear());
 process.on('unhandledRejection', async (e) => { console.log('FAILED:', e.message.split('\n')[0]); if (errors.length) console.log('PAGE ERRORS:\n  ' + errors.join('\n  ')); try { console.log('log:\n  ' + (await page.$$eval('#log li', (ls) => ls.map((l) => l.textContent))).join('\n  ')); await page.screenshot({ path: join(outDir, 'failure.png') }); } catch {} process.exit(1); });
-const files = readdirSync(photoDir).filter((f) => /\.(jpe?g|mrk|csv|gpx|srt)$/i.test(f)).map((f) => join(photoDir, f));
+const files = readdirSync(photoDir).filter((f) => /\.(jpe?g|mrk|csv|gpx|srt)$/i.test(f) && !(process.env.EXCLUDE && new RegExp(process.env.EXCLUDE).test(f))).map((f) => join(photoDir, f));
 const t0 = Date.now();
 // echo new log lines as they appear (shows where a slow or stuck run is)
 let shown = 0;
@@ -49,6 +49,9 @@ console.log('quality:', (await page.textContent('#qualityStats')).replace(/\s+/g
 console.log('advice:', (await page.$$eval('#advice li', (ls) => ls.map((l) => `[${l.className}] ${l.textContent}`))).join('\n  '));
 await page.screenshot({ path: join(outDir, '1_quality.png') });
 await page.click(`#presetSeg button[data-p="${preset}"]`);
+if (process.env.EDGES) await page.selectOption('#optEdges', process.env.EDGES);
+if (process.env.GAPS) await page.selectOption('#optGaps', process.env.GAPS);
+if (process.env.GAPCOLOR) await page.$eval('#optGapColor', (el, v) => { el.value = v; el.dispatchEvent(new Event('input')); }, process.env.GAPCOLOR);
 await page.click('#btnBuild');
 await page.waitForSelector('#cardResult:not([hidden])', { timeout: 3600000 });
 await page.waitForFunction(() => !document.querySelector('#btnBuild').disabled, null, { timeout: 60000 });

@@ -318,6 +318,21 @@ function fillZoomOptions() {
 $('btnBuild').addEventListener('click', build);
 $('btnCancel').addEventListener('click', () => { project.cancel(); addLog('Cancelled.', 'warn'); setBusy(false); });
 
+// ---- map edge and gap options (kept between visits) ----
+const MAPOPTS = 'om.mapopts';
+function mapOpts() { return { edges: $('optEdges').value, gaps: $('optGaps').value, gapColor: $('optGapColor').value }; }
+function mapOptsChanged() {
+  const o = mapOpts();
+  $('gapColorRow').hidden = o.gaps !== 'color';
+  $('edgeNote').textContent = o.edges === 'trim'
+    ? 'Trimming removes the outer ring that only one or two photos see at a steep angle, where features can double up or bend. Open water at the edge has no tie points and is trimmed too.'
+    : 'Everything the photos see is kept. The outer ring is seen by one oblique photo edge with no 3D information, so features there can double up, smear or bend.';
+  localStorage.setItem(MAPOPTS, JSON.stringify(o));
+}
+try { const o = JSON.parse(localStorage.getItem(MAPOPTS) || '{}'); if (o.edges) $('optEdges').value = o.edges; if (o.gaps) $('optGaps').value = o.gaps; if (o.gapColor) $('optGapColor').value = o.gapColor; } catch {}
+for (const id of ['optEdges', 'optGaps', 'optGapColor']) $(id).addEventListener('input', mapOptsChanged);
+mapOptsChanged();
+
 async function build() {
   if (busy || !project.ds?.ok) return;
   setBusy(true);
@@ -333,6 +348,7 @@ async function build() {
       drawPhotoLayers();
     }
     const zOverride = $('zoomSel').value ? +$('zoomSel').value : undefined;
+    project.renderOpts = mapOpts();
     showOrtho(project.zoomFor(preset, zOverride).z, true);
     await project.render(preset, zOverride);
     showOrtho(project.map.z, false);

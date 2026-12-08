@@ -338,6 +338,8 @@ export class Project {
     const hf = heightFn(r.surface);
     const zmin = r.surface.zmin ?? r.groundZ, zmax = r.surface.zmax ?? r.groundZ;
     const margin = P.blend === 'multiband' ? 64 : 0;
+    const RO = { edges: 'trim', gaps: 'transparent', gapColor: '#ffffff', ...(this.renderOpts || {}) };
+    const gapTiles = new Set();
     // per-image data
     const info = ims.map((im) => {
       const K = ds.cameras[im.cam].K;
@@ -377,15 +379,23 @@ export class Project {
       const job = {
         z, px0: b.px0, py0: b.py0, w: b.size, h: b.size, frame: { lat0: frame.lat0, lon0: frame.lon0, h0: frame.h0 },
         surface: subSurface(r.surface, sb[0], sb[1], sb[2], sb[3]), beta: r.beta, images,
-        opts: { blend: P.blend, sharp: P.sharp, interp: P.interp, margin, levels: 5 },
+        mask: r.coverage ? subSurface(r.coverage, sb[0], sb[1], sb[2], sb[3]) : null,
+        opts: { blend: P.blend, sharp: P.sharp, interp: P.interp, margin, levels: 5, trim: RO.edges !== 'all', gapColor: RO.gaps === 'color' ? hexRGB(RO.gapColor) : null },
       };
       const res = await this.pool.run('render', { job, sources, z, tx0: b.bx * BT, ty0: b.by * BT, nx: BT, ny: BT, down: 2, format: P.format, quality: P.quality });
-      for (const t of res.tiles) this.store.set(t.z, t.x, t.y, t.blob);
+      for (const t of res.tiles) {
+        if (t.blob) this.store.set(t.z, t.x, t.y, t.blob);
+        if (t.gap) gapTiles.add(t.x + ',' + t.y);
+      }
       this.progress({ stage: 'render', f: ++done / blocks.length });
     }));
     this.checkCancel();
     this.log(`Rendered ${this.store.count.toLocaleString()} tiles in ${((performance.now() - t0) / 1000).toFixed(0)} s.`);
     await this.buildPyramid(z - 2, P);
+    if (gapTiles.size) {
+      if (RO.gaps === 'fill') await this.fillGaps(gapTiles, P);
+      else this.log(`${gapTiles.size} map tile(s) have gaps no photo covers${RO.gaps === 'color' ? ' (filled with the gap colour)' : ''}.`);
+    }
     this.stage = 'rendered';
     return this.map;
   }
@@ -408,6 +418,39 @@ export class Project {
       this.map.minZ = z;
     }
     this.map.minZ = Math.min(this.map.minZ, z);
+  }
+
+  /**
+   * Fill gaps from their surroundings (push-pull across the tile pyramid): the overviews already
+   * average the pixels around a hole, so going from the coarsest level up, each tile takes the
+   * missing pixels from its (already filled) parent, smoothly interpolated. Only pixels inside the
+   * mapped area are touched, so the map's outline stays as it is.
+   */
+  async fillGaps(gapTiles, P) {
+    const { z, minZ } = this.map;
+    const frame = { lat0: this.ds.frame.lat0, lon0: this.ds.frame.lon0, h0: this.ds.frame.h0 };
+    const F = new LocalFrame(frame.lat0, frame.lon0, frame.h0);
+    const cov = this.recon.coverage;
+    if (!cov) return;
+    // candidate tiles per level: the gap tiles and all their ancestors
+    const levels = new Map([[z, new Set(gapTiles)]]);
+    for (let L = z - 1; L >= minZ; L--) levels.set(L, new Set([...levels.get(L + 1)].map((k) => { const [x, y] = k.split(',').map(Number); return (x >> 1) + ',' + (y >> 1); })));
+    let filled = 0;
+    for (let L = minZ; L <= z; L++) {
+      await Promise.all([...levels.get(L)].map(async (k) => {
+        const [x, y] = k.split(',').map(Number);
+        const cs = [[0, 0], [256, 0], [256, 256], [0, 256]].map(([dx, dy]) => { const g = pxToLonLat(x * 256 + dx, y * 256 + dy, L); return F.toENU(g[1], g[0], frame.h0); });
+        const xs = cs.map((c) => c[0]), ys = cs.map((c) => c[1]);
+        const mask = subSurface(cov, Math.min(...xs) - 2, Math.min(...ys) - 2, Math.max(...xs) + 2, Math.max(...ys) + 2);
+        const blob = await this.pool.run('fillGaps', {
+          blob: this.store.get(L, x, y), parent: L > minZ ? this.store.get(L - 1, x >> 1, y >> 1) : null,
+          z: L, x, y, frame, mask, format: P.format, quality: P.quality,
+        });
+        if (blob) { this.store.set(L, x, y, blob); if (L === z) filled++; }
+      }));
+      this.checkCancel();
+    }
+    this.log(`Filled gaps in ${filled} map tile(s) from their surroundings.`);
   }
 
   /** Lat/lon bounds of the rendered map. */
@@ -452,6 +495,8 @@ function cropFor(d, corners, hf, zmin, zmax) {
   if (x1 - x0 < 4 || y1 - y0 < 4) return null;
   return [x0, y0, x1 - x0, y1 - y0];
 }
+
+function hexRGB(h) { const v = parseInt(String(h || '#ffffff').slice(1), 16); return [(v >> 16) & 255, (v >> 8) & 255, v & 255]; }
 
 /** Turn a camera (R: world→camera, row-major) about the vertical axis by `deg` degrees. */
 export function yawRotate(R, deg) {

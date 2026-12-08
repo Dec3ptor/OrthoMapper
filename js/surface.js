@@ -129,6 +129,113 @@ export function gaussBlur(z, w, h, sigma) {
   return o;
 }
 
+/**
+ * Where the photos tie together: grid cells holding tie points, closed over small gaps (lawn,
+ * roofs, shadows), with enclosed holes filled and a small margin added. Outside it the surface is
+ * only extrapolated and each spot is seen by one oblique photo edge, which is where duplicated and
+ * bent features come from. Returns a grid like a surface, z = 0..1 (smoothed), threshold 0.5.
+ */
+export function coverageMask(xyz, n, bounds, { cell, closeM, marginM = 2, sees = null } = {}) {
+  const area = (bounds.x1 - bounds.x0) * (bounds.y1 - bounds.y0);
+  cell = cell || Math.max(0.5, Math.min(5, 1.5 * Math.sqrt(area / Math.max(1, n))));
+  closeM = closeM ?? Math.max(4, 5 * cell);
+  const w = Math.max(2, Math.ceil((bounds.x1 - bounds.x0) / cell) + 1), h = Math.max(2, Math.ceil((bounds.y1 - bounds.y0) / cell) + 1);
+  const cnt = new Uint16Array(w * h);
+  for (let i = 0; i < n; i++) {
+    const cx = Math.round((xyz[3 * i] - bounds.x0) / cell), cy = Math.round((xyz[3 * i + 1] - bounds.y0) / cell);
+    if (cx >= 0 && cy >= 0 && cx < w && cy < h && cnt[cy * w + cx] < 65535) cnt[cy * w + cx]++;
+  }
+  // occupied: ≥2 points, or 1 point with an occupied neighbour (drops stray outliers)
+  let m = new Uint8Array(w * h);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const k = y * w + x;
+    if (cnt[k] >= 2) { m[k] = 1; continue; }
+    if (!cnt[k]) continue;
+    for (let dy = -1; dy <= 1 && !m[k]; dy++) for (let dx = -1; dx <= 1; dx++) {
+      const X = x + dx, Y = y + dy;
+      if ((dx || dy) && X >= 0 && Y >= 0 && X < w && Y < h && cnt[Y * w + X]) { m[k] = 1; break; }
+    }
+  }
+  const R = Math.max(1, Math.round(closeM / cell));
+  m = threshold(distance(m, w, h, 1), R, true);        // dilate
+  m = threshold(distance(m, w, h, 0), R, false);       // erode
+  // fill enclosed holes: anything not reachable from the border through empty cells
+  const out = new Uint8Array(w * h), stack = [];
+  for (let x = 0; x < w; x++) for (const y of [0, h - 1]) if (!m[y * w + x]) { out[y * w + x] = 1; stack.push(y * w + x); }
+  for (let y = 0; y < h; y++) for (const x of [0, w - 1]) if (!m[y * w + x] && !out[y * w + x]) { out[y * w + x] = 1; stack.push(y * w + x); }
+  while (stack.length) {
+    const k = stack.pop(), x = k % w, y = (k / w) | 0;
+    for (const [X, Y] of [[x + 1, y], [x - 1, y], [x, y + 1], [x, y - 1]]) {
+      if (X < 0 || Y < 0 || X >= w || Y >= h) continue;
+      const q = Y * w + X;
+      if (!m[q] && !out[q]) { out[q] = 1; stack.push(q); }
+    }
+  }
+  for (let k = 0; k < w * h; k++) m[k] = out[k] ? 0 : 1;
+  const D = Math.round(marginM / cell);
+  if (D > 0) m = threshold(distance(m, w, h, 1), D, true);
+  // never reach past what the photos see (sees(E, N) tests a ground point against the photos): the
+  // outline is pulled in by a cell; enclosed unseen holes stay inside, as gaps
+  if (sees) {
+    let seen = new Uint8Array(w * h);
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) if (m[y * w + x] && sees(bounds.x0 + x * cell, bounds.y0 + y * cell)) seen[y * w + x] = 1;
+    seen = fillHoles(seen);
+    seen = threshold(distance(seen, w, h, 0), 1, false);
+    for (let k = 0; k < w * h; k++) m[k] &= seen[k];
+  }
+  let any = 0;
+  for (let k = 0; k < w * h; k++) any += m[k];
+  if (!any) return null;
+  // a smooth outline (threshold 0.5 of a blurred mask), with the margin making up for the blur
+  const z = gaussBlur(Float32Array.from(m), w, h, Math.max(1, 2.5 / Math.sqrt(cell)));
+  return { x0: bounds.x0, y0: bounds.y0, cell, w, h, z, mask: true };
+
+  // chamfer distance (in cells) to the nearest cell whose value is `target`
+  function distance(a, w, h, target) {
+    const d = new Float32Array(w * h).fill(1e9);
+    for (let k = 0; k < w * h; k++) if (a[k] === target) d[k] = 0;
+    const D1 = 1, D2 = Math.SQRT2;
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      const k = y * w + x;
+      if (x > 0) d[k] = Math.min(d[k], d[k - 1] + D1);
+      if (y > 0) {
+        d[k] = Math.min(d[k], d[k - w] + D1);
+        if (x > 0) d[k] = Math.min(d[k], d[k - w - 1] + D2);
+        if (x < w - 1) d[k] = Math.min(d[k], d[k - w + 1] + D2);
+      }
+    }
+    for (let y = h - 1; y >= 0; y--) for (let x = w - 1; x >= 0; x--) {
+      const k = y * w + x;
+      if (x < w - 1) d[k] = Math.min(d[k], d[k + 1] + D1);
+      if (y < h - 1) {
+        d[k] = Math.min(d[k], d[k + w] + D1);
+        if (x < w - 1) d[k] = Math.min(d[k], d[k + w + 1] + D2);
+        if (x > 0) d[k] = Math.min(d[k], d[k + w - 1] + D2);
+      }
+    }
+    return d;
+  }
+  function fillHoles(a) {
+    const o = new Uint8Array(w * h), st = [];
+    const push = (k) => { if (!a[k] && !o[k]) { o[k] = 1; st.push(k); } };
+    for (let x = 0; x < w; x++) { push(x); push((h - 1) * w + x); }
+    for (let y = 0; y < h; y++) { push(y * w); push(y * w + w - 1); }
+    while (st.length) {
+      const k = st.pop(), x = k % w, y = (k / w) | 0;
+      if (x > 0) push(k - 1); if (x < w - 1) push(k + 1); if (y > 0) push(k - w); if (y < h - 1) push(k + w);
+    }
+    const r = new Uint8Array(w * h);
+    for (let k = 0; k < w * h; k++) r[k] = o[k] ? 0 : 1;
+    return r;
+  }
+  // dilate: within R of a set cell; erode: set unless within R of an empty cell
+  function threshold(d, R, dilate) {
+    const o = new Uint8Array(d.length);
+    for (let k = 0; k < d.length; k++) o[k] = dilate ? (d[k] <= R ? 1 : 0) : (d[k] <= R ? 0 : 1);
+    return o;
+  }
+}
+
 /** Bilinear height lookup function for a grid (clamped at the borders). */
 export function heightFn(S) {
   if (!S) return () => 0;
