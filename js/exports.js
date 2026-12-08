@@ -2,7 +2,7 @@
 // elevation model (UTM GeoTIFF), map tiles (ZIP), camera positions (CSV), quality report (HTML).
 import { writeTiff, deflateFloatTile } from './tiff.js';
 import { writeZip } from './zip.js';
-import { pxToMerc, pxToLonLat, MERC_MAX, worldPx, LocalFrame, toUTM, fromUTM, utmZone, utmEpsg, convexHull, pointInPolygonXY } from './geo.js';
+import { pxToMerc, pxToLonLat, equirectRows, MERC_MAX, worldPx, LocalFrame, toUTM, fromUTM, utmZone, utmEpsg, convexHull, pointInPolygonXY } from './geo.js';
 import { heightFn } from './surface.js';
 import { enabledImages, timeOrder } from './dataset.js';
 import { yprFromRotation } from './camera.js';
@@ -112,7 +112,13 @@ export async function exportPNG(project) {
 }
 
 export async function exportKMZ(project) {
-  const { canvas, z, px0, py0 } = await compose(project, 8192, 48);
+  const { canvas: merc, z, px0, py0 } = await compose(project, 8192, 48);
+  // Google Earth spreads the rows evenly in latitude: redraw each row at its latitude
+  const rows = equirectRows(merc.height, py0, z);
+  const canvas = document.createElement('canvas');
+  canvas.width = merc.width; canvas.height = merc.height;
+  const g = canvas.getContext('2d');
+  for (let j = 0; j < rows.length; j++) g.drawImage(merc, 0, rows[j] - 0.5, merc.width, 1, 0, j, merc.width, 1);
   const png = await toBlob(canvas, 'image/png');
   const nw = pxToLonLat(px0, py0, z), se = pxToLonLat(px0 + canvas.width, py0 + canvas.height, z);
   const name = baseName(project);

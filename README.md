@@ -202,7 +202,18 @@ waypoint limit, battery). The *Custom* profile covers other cameras.
   used).
 - **Accuracy** is that of the drone's GPS: internally consistent to centimetres, but possibly offset
   by 1–3 m overall (more on older drones). RTK photos (M3E with an RTK module; positions from `.MRK`
-  files are used when present) or GCPs give centimetre positions.
+  files are used when present) or GCPs give centimetre positions. The map is placed only by the
+  photos' GPS: on the Brighton Beach test the aligned cameras sit on average 0.2 m from their GPS
+  positions, so the app adds no shift of its own.
+- **Compared with Google Earth or other background imagery** the map can look shifted by a few
+  metres, all in one direction. Most of that is the drone's GPS (above) and the imagery's own error:
+  satellite and aerial imagery is often a few metres out, and different dates of it disagree with
+  each other. National coordinate systems (ETRS89 in Europe, GDA2020 in Australia, NAD83 in North
+  America and others) also drift from the WGS 84 that GPS uses as the continents move, by up to a
+  metre or two today, so imagery or survey data tied to one of them can differ by that much. To tell
+  which is off, compare the map with two different imagery sources (for example the app's own
+  background and Google Earth): if they disagree with each other by a similar amount, it is the
+  imagery. For a map that is right in absolute terms, use GCPs or RTK.
 - **GCP datums**: GCP coordinates are converted to WGS 84 for the map. British National Grid uses the
   standard seven-parameter conversion, good to a few metres (OSTN15 is not included), and the
   ETRS89 / NAD83 / GDA systems are taken as WGS 84 (they differ by up to about a metre). The map
