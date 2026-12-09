@@ -56,7 +56,7 @@ function newProject() {
 let crumb = null;
 function crumbSave() { try { if (crumb) localStorage.setItem(CRUMB, JSON.stringify(crumb)); } catch { /* full or private */ } }
 function crumbStart(what) {
-  crumb = { what, preset, photos: enabledImages(project.ds).length, lowMem: !!project.lowMem, stage: '', log: [] };
+  crumb = { what, preset, photos: enabledImages(project.ds).length, lowMem: !!project.lowMem, stage: '', log: [], trace: [], t0: performance.now() };
   crumbSave();
 }
 function crumbEnd(ok) {
@@ -70,6 +70,7 @@ function crumbCheck() {
   if (!c) return;
   const stage = STAGES[c.stage] || c.stage || 'getting ready', last = c.log[c.log.length - 1];
   addLog(`The last ${c.what} (${PRESETS[c.preset]?.label || c.preset}, ${c.photos} photos${c.lowMem ? ', low-memory mode' : ''}) stopped while ${stage.toLowerCase()}${last ? ` (last step: “${last}”)` : ''}. The browser reloaded the page, which on a phone means it ran out of memory.`, 'warn');
+  if (c.trace?.length) addLog(`Its last steps (time since the start): ${c.trace.join(' · ')}`, 'warn');
   try { localStorage.setItem(LOWMEM, '1'); } catch { /* ignore */ }
   project.setLowMemory(true);
   addLog('Low-memory mode is on until a build finishes: one step at a time, slower, the same map. Load the photos again to start.', 'warn');
@@ -216,6 +217,11 @@ const live = { dots: L.layerGroup(), links: L.layerGroup(), blocks: L.layerGroup
 let liveBounds = null, blockRects = [], pointsLayer = null, pointsShownByBuild = false;
 let areaDraw = null, areaPreview = null; // the area to map (see the end of this file)
 function onEvent(type, d) {
+  if (type === 'trace') {
+    // steps inside a stage, kept only for the report after a crash
+    if (crumb) { (crumb.trace ||= []).push(`${((performance.now() - crumb.t0) / 1000).toFixed(1)} s ${d.text}`); if (crumb.trace.length > 12) crumb.trace.shift(); crumbSave(); }
+    return;
+  }
   if (type === 'photoRead') {
     const ll = L.latLng(d.lat, d.lon);
     L.circleMarker(ll, { renderer: liveRenderer, radius: 3.5, color: '#fff', weight: 1, fillColor: '#0b7a75', fillOpacity: 0.9, interactive: false }).addTo(live.dots);

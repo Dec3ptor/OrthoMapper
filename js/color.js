@@ -31,7 +31,7 @@ export function exposurePrior(meta) {
  * images: [{ id, K, R, prior (log, or null), group }]
  * Returns { byId: Map id -> { x, group }, beta: Float64Array(groups*NPHI), groups, stats }
  */
-export function solveRadiometry(tracks, images, { huber = 0.08, priorW = 8, priorWNoExif = 1, ridge = 200, iterations = 4 } = {}) {
+export function solveRadiometry(tracks, images, { huber = 0.08, priorW = 8, priorWNoExif = 1, ridge = 200, iterations = 4, maxRows = Infinity, trace = null } = {}) {
   const idx = new Map(images.map((im, i) => [im.id, i]));
   const n = images.length;
   const groups = Math.max(1, ...images.map((im) => (im.group || 0) + 1));
@@ -39,12 +39,17 @@ export function solveRadiometry(tracks, images, { huber = 0.08, priorW = 8, prio
   // observation differences between consecutive observations of each track. Typed arrays: a big
   // flight has millions of observations. Features are stored once per observation (F, NPHI each);
   // row k joins observations RA[k] (previous) and RB[k] of photos A[k] and B[k].
-  const cap = tracks.start[tracks.n] || 0;
+  // maxRows: use every k-th tie point to stay under it (off by default: fewer comparisons shift the
+  // view terms by several per cent on a big flight)
+  const obs = tracks.start[tracks.n] || 0;
+  const stride = Math.max(1, Math.ceil((obs - tracks.n) / maxRows));
+  let cap = 0;
+  for (let t = 0; t < tracks.n; t += stride) cap += tracks.start[t + 1] - tracks.start[t];
   const F = new Float64Array(cap * NPHI);
   let nf = 0, m = 0;
   const A = new Int32Array(cap), B = new Int32Array(cap), RA = new Int32Array(cap), RB = new Int32Array(cap), Y = new Float64Array(cap);
   const f = new Float64Array(NPHI);
-  for (let t = 0; t < tracks.n; t++) {
+  for (let t = 0; t < tracks.n; t += stride) {
     const s = tracks.start[t], e = tracks.start[t + 1];
     let prev = -1, pf = -1;
     for (let o = s; o < e; o++) {
@@ -62,6 +67,7 @@ export function solveRadiometry(tracks, images, { huber = 0.08, priorW = 8, prio
       prev = o; pf = ff;
     }
   }
+  trace?.(`brightness: ${m.toLocaleString()} comparisons${stride > 1 ? ` (every ${stride} tie points)` : ''}`);
   const GA = new Int32Array(m), GB = new Int32Array(m);
   for (let k = 0; k < m; k++) { GA[k] = (images[A[k]].group || 0) * NPHI; GB[k] = (images[B[k]].group || 0) * NPHI; }
   const prior = new Float64Array(n), pw = new Float64Array(n);

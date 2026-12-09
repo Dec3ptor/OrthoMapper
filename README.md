@@ -363,9 +363,11 @@ waypoint limit, battery). The *Custom* profile covers other cameras.
     fresh one: Safari's JavaScript engine (JavaScriptCore, measured with Bun) holds about twice
     what the alignment uses until it ends, and reuses its working arrays between passes.
   - If the browser still ends a build, the app notices when the page opens again: the log says
-    which stage it stopped in, and the next build runs in **low-memory mode**. One job runs at a
-    time, workers are replaced after each heavy job, and there are longer pauses between stages.
-    It is slower, the map is the same, and the mode turns off once a build finishes.
+    which stage it stopped in and its last steps inside that stage, with sizes, and the next build
+    runs in **low-memory mode**. One job runs at a time, workers are replaced after each heavy job,
+    there are longer pauses between stages, and the brightness balance runs on the page rather
+    than in a worker (the screen waits a moment). It is slower, the map is the same, and the mode
+    turns off once a build finishes.
 
   None of this changes the result. The tests check the leaner code against the earlier versions.
   Brighton Beach at Max gives the same tiles, GeoTIFF and DSM, byte for byte, as before these

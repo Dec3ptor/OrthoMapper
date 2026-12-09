@@ -15,6 +15,7 @@ import { subSeams, seamShare } from './seams.js';
 import { analyse } from './analysis.js';
 import { median } from './linalg.js';
 import { newScratchSession, sweepScratch, removeScratch } from './scratch.js';
+import { finishAlignment } from './finish.js';
 
 const DEG = Math.PI / 180;
 const MB = 1048576;
@@ -258,6 +259,7 @@ export class Project {
     // the matches are handed over, not copied (the page has no further use for them), and the
     // adjustment runs on its own: nothing else starts while it holds the tie points
     const onMsg = (msg) => {
+      if (msg.trace) this.event('trace', { text: msg.trace });
       if (msg.log) this.log(msg.log);
       if (msg.f != null) this.progress({ stage: 'adjust', f: msg.f });
       if (msg.cams) this.event('cams', { cams: msg.cams });
@@ -267,14 +269,29 @@ export class Project {
       opts: { freeIntrinsics: ['f', 'cx', 'cy', 'k1', 'k2', 'p1', 'p2'], huber: 1.5 / s, gcps: this.gcpInput(), releasePairs: true },
     }, results.map((x) => x.matches.buffer), onMsg, Infinity);
     results.length = 0;
+    this.event('trace', { text: 'alignment received' });
     // end the alignment worker before the rest: Safari gives a worker's memory back only when it ends
     this.pool.recycle();
     if (!a.ok) throw new Error(a.reason || 'Alignment failed.');
     await this.settle();
     const T = a.trackData, tf = new Set([a.points.xyz, a.points.err, ...Object.values(T)].filter((x) => ArrayBuffer.isView(x)).map((x) => x.buffer));
-    const fin = await this.pool.run('reconFinish', { ds: a.ds, points: a.points, trackData: T, surfaceMode: P.surface }, [...tf], onMsg, Infinity);
-    this.pool.recycle();
+    const job = { ds: a.ds, points: a.points, trackData: T, surfaceMode: P.surface };
+    let fin;
+    if (this.lowMem) {
+      // low-memory mode: on the page itself (no worker, nothing copied); the screen waits a moment
+      this.event('trace', { text: 'brightness on the page' });
+      await new Promise((r) => setTimeout(r, 50));
+      fin = finishAlignment(job, onMsg).result;
+      this.event('trace', { text: 'results ready' });
+    } else {
+      this.event('trace', { text: 'starting the brightness worker' });
+      fin = await this.pool.run('reconFinish', job, [...tf], onMsg, Infinity);
+      this.event('trace', { text: 'results received' });
+      this.pool.recycle();
+      this.event('trace', { text: 'worker ended' });
+    }
     await this.settle();
+    this.event('trace', { text: 'applying the alignment' });
     const r = { ok: true, rms: a.rms, aligned: a.aligned, unconnected: a.unconnected, tracks: a.tracks, gpsResidualMedian: a.gpsResidualMedian, intrinsics: a.intrinsics, gcp: a.gcp, ...fin };
     // apply results
     for (const u of r.images) {
