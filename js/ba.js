@@ -347,7 +347,11 @@ function solveBlocks(data, list, diagSlot, b, NG, gOff, gSz, dim) {
  * Returns { P, trackIds } (tracks that triangulated).
  */
 export function problemFromTracks(tracks, camOf, cams, intr, { maxTracks = Infinity, minAngleDeg = 0.5 } = {}) {
-  const X = [], obsCam = [], obsU = [], obsV = [], ptStart = [0], trackIds = [];
+  // typed arrays sized for every track (a big flight has millions of observations), trimmed at the end
+  const capPts = Math.min(tracks.n, maxTracks), capObs = tracks.start[tracks.n] || 0;
+  const X = new Float64Array(3 * capPts), obsCam = new Int32Array(capObs), obsU = new Float64Array(capObs), obsV = new Float64Array(capObs);
+  const ptStart = new Int32Array(capPts + 1), trackIds = [];
+  let M = 0, O = 0;
   const minCos = Math.cos(minAngleDeg * Math.PI / 180);
   for (let t = 0; t < tracks.n && trackIds.length < maxTracks; t++) {
     const s = tracks.start[t], e = tracks.start[t + 1];
@@ -368,13 +372,13 @@ export function problemFromTracks(tracks, camOf, cams, intr, { maxTracks = Infin
     if (!ok) continue;
     for (let a = 0; a < dirs.length; a++) for (let c = a + 1; c < dirs.length; c++) maxAng = Math.max(maxAng, 1 - (dirs[a][0] * dirs[c][0] + dirs[a][1] * dirs[c][1] + dirs[a][2] * dirs[c][2]));
     if (1 - maxAng > minCos) continue;
-    X.push(...Xp);
-    for (const o of obs) { obsCam.push(o.ci); obsU.push(o.u); obsV.push(o.v); }
-    ptStart.push(obsCam.length);
+    X[3 * M] = Xp[0]; X[3 * M + 1] = Xp[1]; X[3 * M + 2] = Xp[2];
+    for (const o of obs) { obsCam[O] = o.ci; obsU[O] = o.u; obsV[O] = o.v; O++; }
+    ptStart[++M] = O;
     trackIds.push(t);
   }
   return {
-    P: { cams, intr, X: Float64Array.from(X), obsCam: Int32Array.from(obsCam), obsU: Float64Array.from(obsU), obsV: Float64Array.from(obsV), ptStart: Int32Array.from(ptStart) },
+    P: { cams, intr, X: X.slice(0, 3 * M), obsCam: obsCam.slice(0, O), obsU: obsU.slice(0, O), obsV: obsV.slice(0, O), ptStart: ptStart.slice(0, M + 1) },
     trackIds,
   };
 }

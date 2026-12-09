@@ -36,32 +36,34 @@ export function solveRadiometry(tracks, images, { huber = 0.08, priorW = 8, prio
   const n = images.length;
   const groups = Math.max(1, ...images.map((im) => (im.group || 0) + 1));
   const nb = groups * NPHI, N = n + nb;
-  // observation differences between consecutive observations of each track
-  const A = [], B = [], Y = [], D = [];
+  // observation differences between consecutive observations of each track. Typed arrays: a big
+  // flight has millions of observations. Features are stored once per observation (F, NPHI each);
+  // row k joins observations RA[k] (previous) and RB[k] of photos A[k] and B[k].
+  const cap = tracks.start[tracks.n] || 0;
+  const F = new Float64Array(cap * NPHI);
+  let nf = 0, m = 0;
+  const A = new Int32Array(cap), B = new Int32Array(cap), RA = new Int32Array(cap), RB = new Int32Array(cap), Y = new Float64Array(cap);
   const f = new Float64Array(NPHI);
-  const featAt = (o) => {
-    const im = images[idx.get(tracks.cam[o])];
-    const d = pixelRay(im.K, im.R, tracks.u[o], tracks.v[o]);
-    return Array.from(phi(im.K, d[0], d[1], d[2], tracks.u[o], tracks.v[o], f));
-  };
   for (let t = 0; t < tracks.n; t++) {
     const s = tracks.start[t], e = tracks.start[t + 1];
-    let prev = -1, pf = null;
+    let prev = -1, pf = -1;
     for (let o = s; o < e; o++) {
       const L = tracks.lum[o];
       if (!idx.has(tracks.cam[o]) || !(L > 12 && L < 243)) continue;
-      const ff = featAt(o);
+      const im = images[idx.get(tracks.cam[o])];
+      const d = pixelRay(im.K, im.R, tracks.u[o], tracks.v[o]);
+      F.set(phi(im.K, d[0], d[1], d[2], tracks.u[o], tracks.v[o], f), nf * NPHI);
+      const ff = nf++;
       if (prev >= 0 && tracks.cam[prev] !== tracks.cam[o]) {
-        const a = idx.get(tracks.cam[prev]), b = idx.get(tracks.cam[o]);
-        A.push(a); B.push(b); Y.push(Math.log(tracks.lum[prev] / L));
-        const ga = (images[a].group || 0) * NPHI, gb = (images[b].group || 0) * NPHI;
+        A[m] = idx.get(tracks.cam[prev]); B[m] = idx.get(tracks.cam[o]); Y[m] = Math.log(tracks.lum[prev] / L);
         // row: x_a - x_b + beta_ga . f_prev - beta_gb . f_o
-        D.push([ga, pf, gb, ff]);
+        RA[m] = pf * NPHI; RB[m] = ff * NPHI; m++;
       }
       prev = o; pf = ff;
     }
   }
-  const m = Y.length;
+  const GA = new Int32Array(m), GB = new Int32Array(m);
+  for (let k = 0; k < m; k++) { GA[k] = (images[A[k]].group || 0) * NPHI; GB[k] = (images[B[k]].group || 0) * NPHI; }
   const prior = new Float64Array(n), pw = new Float64Array(n);
   let pm = 0, pc = 0;
   for (let i = 0; i < n; i++) if (images[i].prior != null) { pm += images[i].prior; pc++; }
@@ -74,15 +76,15 @@ export function solveRadiometry(tracks, images, { huber = 0.08, priorW = 8, prio
   const x = new Float64Array(N);
   for (let i = 0; i < n; i++) x[i] = prior[i];
   const rowDot = (k, v) => {
-    const [ga, fa, gb, fb] = D[k];
+    const ga = n + GA[k], fa = RA[k], gb = n + GB[k], fb = RB[k];
     let s = v[A[k]] - v[B[k]];
-    for (let q = 0; q < NPHI; q++) s += v[n + ga + q] * fa[q] - v[n + gb + q] * fb[q];
+    for (let q = 0; q < NPHI; q++) s += v[ga + q] * F[fa + q] - v[gb + q] * F[fb + q];
     return s;
   };
   const rowAdd = (k, c, out) => {
-    const [ga, fa, gb, fb] = D[k];
+    const ga = n + GA[k], fa = RA[k], gb = n + GB[k], fb = RB[k];
     out[A[k]] += c; out[B[k]] -= c;
-    for (let q = 0; q < NPHI; q++) { out[n + ga + q] += c * fa[q]; out[n + gb + q] -= c * fb[q]; }
+    for (let q = 0; q < NPHI; q++) { out[ga + q] += c * F[fa + q]; out[gb + q] -= c * F[fb + q]; }
   };
   const applyA = (v, out) => {
     out.fill(0);
@@ -97,9 +99,9 @@ export function solveRadiometry(tracks, images, { huber = 0.08, priorW = 8, prio
     const e = new Float64Array(N); e.fill(0);
     for (let k = 0; k < m; k++) {
       rowAdd(k, w[k] * Y[k], b);
-      const [ga, fa, gb, fb] = D[k];
+      const ga = GA[k], fa = RA[k], gb = GB[k], fb = RB[k];
       M[A[k]] += w[k]; M[B[k]] += w[k];
-      for (let q = 0; q < NPHI; q++) { M[n + ga + q] += w[k] * fa[q] * fa[q]; M[n + gb + q] += w[k] * fb[q] * fb[q]; }
+      for (let q = 0; q < NPHI; q++) { M[n + ga + q] += w[k] * F[fa + q] * F[fa + q]; M[n + gb + q] += w[k] * F[fb + q] * F[fb + q]; }
     }
     for (let i = 0; i < n; i++) { b[i] += pw[i] * prior[i]; M[i] += pw[i]; }
     for (let j = n; j < N; j++) M[j] += ridge;

@@ -181,7 +181,8 @@ export async function exportDSM(project) {
 
 export async function exportTiles(project) {
   const files = [];
-  const ext = (b) => (b.type === 'image/webp' ? 'webp' : b.type === 'image/jpeg' ? 'jpg' : 'png');
+  // tiles kept on the device's storage are files with no MIME type: their name ends in the format
+  const ext = (b) => { const t = b.type || ({ webp: 'image/webp', jpg: 'image/jpeg' })[String(b.name || '').split('.').pop()]; return t === 'image/webp' ? 'webp' : t === 'image/jpeg' ? 'jpg' : 'png'; };
   for (const [k, b] of project.store.tiles) files.push({ name: `tiles/${k}.${ext(b)}`, data: new Uint8Array(await b.arrayBuffer()) });
   const b = project.mapBounds();
   files.push({ name: 'tiles/metadata.json', data: JSON.stringify({ scheme: 'xyz', minzoom: project.map.minZ, maxzoom: project.map.z, bounds: [b[0][1], b[0][0], b[1][1], b[1][0]], format: ext(project.store.tiles.values().next().value) }, null, 1) });

@@ -52,7 +52,24 @@ function sampleBicubicRGB(d, w, h, x, y, out) {
  * Returns Uint8ClampedArray RGBA of w×h (alpha 0 where no photo covers the ground), with
  *   .gapFlags (Uint8Array w×h, 1 = gap) when there are gaps.
  */
+/**
+ * Render one chunk. pixels: Map id -> { data (RGBA), w, h, ox, oy, s } with the photo crops.
+ * Returns RGBA (w × h), with .gapFlags when there are gaps.
+ */
 export function renderChunk(job, pixels) {
+  const g = renderSteps(job, pixels);
+  let r = g.next();
+  while (!r.done) r = g.next(pixels.get(r.value).data);
+  return r.value;
+}
+
+/**
+ * renderChunk as steps, for photo crops loaded only when needed: pixels may give just where each
+ * crop lies (w, h, ox, oy, s, no data). The generator then yields a photo's id when it needs its
+ * pixels and takes them as the reply. Photos that turn out not to be needed are never asked for,
+ * and the multi-band blend asks for one photo at a time and lets go of it once added.
+ */
+export function* renderSteps(job, pixels) {
   const { z, px0, py0, w, h, opts = {} } = job;
   const multiband = opts.blend === 'multiband';
   const margin = multiband ? (opts.margin ?? 64) : 0;
@@ -97,6 +114,8 @@ export function renderChunk(job, pixels) {
   const n = imgs.length;
   let out = new Uint8ClampedArray(w * h * 4);
   if (!n) return out;
+  // feathering samples every photo at every pixel: all of them now (multi-band: one by one, later)
+  if (!multiband) for (const im of imgs) if (!im.d) im.d = yield im.id;
   const tau = opts.sharp ?? 0.03;
   const sample = opts.interp === 'bicubic' ? sampleBicubicRGB : sampleBilinearRGB;
   const U = new Float64Array(n), V = new Float64Array(n), FU = new Float64Array(n), FV = new Float64Array(n);
@@ -192,7 +211,7 @@ export function renderChunk(job, pixels) {
       out[o] = sr / sw; out[o + 1] = sg / sw; out[o + 2] = sb / sw; out[o + 3] = 255;
     }
   }
-  if (multiband) out = multibandBlend(imgs, bestIdx, PE, PN, PZ, beta, W, H, w, h, margin, opts.levels ?? 5, sample);
+  if (multiband) out = yield* multibandSteps(imgs, bestIdx, PE, PN, PZ, beta, W, H, w, h, margin, opts.levels ?? 5, sample);
   if (gapFlags) {
     const c = opts.gapColor;
     if (c) for (let i = 0; i < w * h; i++) if (gapFlags[i]) { out[4 * i] = c[0]; out[4 * i + 1] = c[1]; out[4 * i + 2] = c[2]; out[4 * i + 3] = 255; }
@@ -202,9 +221,11 @@ export function renderChunk(job, pixels) {
 }
 
 // ---------- multi-band blending ----------
-function reduce(src, w, h) {
+// The pyramid helpers write into buffers they are given (t: scratch of at least ⌈w/2⌉·h, o: the
+// result), so a block reuses the same few buffers for every photo instead of allocating new ones:
+// the garbage would otherwise pile up between collections, several times the block's own size.
+function reduce(src, w, h, t = new Float32Array(Math.ceil(w / 2) * h), o = new Float32Array(Math.ceil(w / 2) * Math.ceil(h / 2))) {
   const W = Math.ceil(w / 2), H = Math.ceil(h / 2);
-  const t = new Float32Array(W * h), o = new Float32Array(W * H);
   for (let y = 0; y < h; y++) for (let X = 0; X < W; X++) {
     const x = 2 * X, r = y * w;
     t[y * W + X] = (src[r + Math.max(0, x - 2)] + 4 * src[r + Math.max(0, x - 1)] + 6 * src[r + x] + 4 * src[r + Math.min(w - 1, x + 1)] + src[r + Math.min(w - 1, x + 2)]) / 16;
@@ -215,9 +236,8 @@ function reduce(src, w, h) {
   }
   return o;
 }
-function expand(src, W, H, w, h) {
+function expand(src, W, H, w, h, t = new Float32Array(W * h), o = new Float32Array(w * h)) {
   // upsample to w×h (w ≈ 2W) with the same 5-tap kernel
-  const t = new Float32Array(W * h), o = new Float32Array(w * h);
   for (let y = 0; y < h; y++) {
     const yy = y / 2, y0 = Math.floor(yy);
     for (let X = 0; X < W; X++) {
@@ -237,25 +257,33 @@ function expand(src, W, H, w, h) {
   }
   return o;
 }
-/** Fill pixels where mask=0 with a smooth extension of the valid ones (push-pull). */
-export function fillInvalid(ch, mask, w, h) {
+/**
+ * Fill pixels where mask=0 with a smooth extension of the valid ones (push-pull).
+ * scratch: optional array the coarser levels' buffers are kept in, for calls of the same size.
+ */
+export function fillInvalid(ch, mask, w, h, scratch = null, depth = 0) {
   let any = false;
   for (let i = 0; i < w * h; i++) if (!mask[i]) { any = true; break; }
   if (!any || w * h <= 1) return;
   const W = Math.ceil(w / 2), H = Math.ceil(h / 2);
-  const c = new Float32Array(W * H), m = new Uint8Array(W * H);
+  let lv = scratch?.[depth];
+  if (!lv || lv.c.length !== W * H) {
+    lv = { c: new Float32Array(W * H), m: new Uint8Array(W * H) };
+    if (scratch) scratch[depth] = lv;
+  }
+  const { c, m } = lv;
   for (let Y = 0; Y < H; Y++) for (let X = 0; X < W; X++) {
     let s = 0, k = 0;
     for (let dy = 0; dy < 2; dy++) for (let dx = 0; dx < 2; dx++) {
       const x = 2 * X + dx, y = 2 * Y + dy;
       if (x < w && y < h && mask[y * w + x]) { s += ch[y * w + x]; k++; }
     }
-    if (k) { c[Y * W + X] = s / k; m[Y * W + X] = 1; }
+    c[Y * W + X] = k ? s / k : 0; m[Y * W + X] = k ? 1 : 0;
   }
   let anyValid = false;
   for (let i = 0; i < W * H; i++) if (m[i]) { anyValid = true; break; }
   if (!anyValid) return;
-  fillInvalid(c, m, W, H);
+  fillInvalid(c, m, W, H, scratch, depth + 1);
   // bilinear upsampling, so the fill is smooth rather than made of blocks
   for (let y = 0; y < h; y++) {
     const v = Math.min(H - 1, Math.max(0, (y + 0.5) / 2 - 0.5)), v0 = Math.min(H - 2, v | 0), fv = v - Math.max(0, v0);
@@ -268,7 +296,14 @@ export function fillInvalid(ch, mask, w, h) {
   }
 }
 
-function multibandBlend(imgs, bestIdx, PE, PN, PZ, beta, W, H, w, h, margin, levels, sample) {
+/** Multi-band blend of the photos chosen per pixel (bestIdx); imgs must carry their pixels (d). */
+export function multibandBlend(...args) {
+  const r = multibandSteps(...args).next();
+  if (!r.done) throw new Error('multibandBlend: a photo has no pixels');
+  return r.value;
+}
+
+function* multibandSteps(imgs, bestIdx, PE, PN, PZ, beta, W, H, w, h, margin, levels, sample) {
   const used = new Set();
   for (let i = 0; i < W * H; i++) if (bestIdx[i] !== 255) used.add(bestIdx[i]);
   const sizes = [[W, H]];
@@ -277,11 +312,18 @@ function multibandBlend(imgs, bestIdx, PE, PN, PZ, beta, W, H, w, h, margin, lev
   const accum = sizes.map(([a, b]) => [new Float32Array(a * b), new Float32Array(a * b), new Float32Array(a * b)]);
   const wsum = sizes.map(([a, b]) => new Float32Array(a * b));
   const rgb = new Float64Array(3), f = new Float64Array(NPHI);
+  // working buffers, the same for every photo: its colours and weights, their pyramids, scratch
+  const N = W * H, mask = new Uint8Array(N), wt = new Float32Array(N);
+  const ch = [new Float32Array(N), new Float32Array(N), new Float32Array(N)];
+  const gws = sizes.map(([a, b], l) => (l ? new Float32Array(a * b) : wt));
+  const pyr = sizes.map(([a, b], l) => (l ? new Float32Array(a * b) : null));
+  const tmp = new Float32Array(Math.ceil(W / 2) * H), up = new Float32Array(N), fill = [];
   for (const i of used) {
-    const im = imgs[i];
-    const mask = new Uint8Array(W * H), wt = new Float32Array(W * H);
-    const ch = [new Float32Array(W * H), new Float32Array(W * H), new Float32Array(W * H)];
-    for (let p = 0; p < W * H; p++) {
+    const im = imgs[i], lazy = !im.d;
+    if (lazy) im.d = yield im.id;
+    mask.fill(0); wt.fill(0);
+    for (const c of ch) c.fill(0);
+    for (let p = 0; p < N; p++) {
       if (bestIdx[p] === 255) continue;
       const pr = project(im.K, im.R, im.C, PE[p], PN[p], PZ[p], im.r2);
       if (!pr) continue;
@@ -293,21 +335,19 @@ function multibandBlend(imgs, bestIdx, PE, PN, PZ, beta, W, H, w, h, margin, lev
       mask[p] = 1;
       if (bestIdx[p] === i) wt[p] = 1;
     }
-    for (const c of ch) fillInvalid(c, mask, W, H);
+    if (lazy) im.d = null; // its pixels are all sampled: let them go before the next photo is loaded
+    for (const c of ch) fillInvalid(c, mask, W, H, fill);
     // Gaussian pyramid of weights; Laplacian of colours
-    let gw = wt;
-    const gws = [gw];
-    for (let l = 1; l <= levels; l++) { gw = reduce(gw, sizes[l - 1][0], sizes[l - 1][1]); gws.push(gw); }
+    for (let l = 1; l <= levels; l++) reduce(gws[l - 1], sizes[l - 1][0], sizes[l - 1][1], tmp, gws[l]);
     for (let c = 0; c < 3; c++) {
       let cur = ch[c];
       for (let l = 0; l <= levels; l++) {
         const [a, b] = sizes[l];
         let lap;
         if (l < levels) {
-          const nxt = reduce(cur, a, b);
-          const up = expand(nxt, sizes[l + 1][0], sizes[l + 1][1], a, b);
-          lap = new Float32Array(a * b);
-          for (let p = 0; p < a * b; p++) lap[p] = cur[p] - up[p];
+          const nxt = reduce(cur, a, b, tmp, pyr[l + 1]);
+          lap = expand(nxt, sizes[l + 1][0], sizes[l + 1][1], a, b, tmp, up);
+          for (let p = 0; p < a * b; p++) lap[p] = cur[p] - lap[p];
           cur = nxt;
         } else lap = cur;
         const A = accum[l][c], Wl = gws[l];
@@ -316,16 +356,16 @@ function multibandBlend(imgs, bestIdx, PE, PN, PZ, beta, W, H, w, h, margin, lev
       }
     }
   }
-  // normalise and collapse
+  // normalise and collapse (into the working buffers, free now)
   const res = [];
   for (let c = 0; c < 3; c++) {
     let cur = null;
     for (let l = levels; l >= 0; l--) {
       const [a, b] = sizes[l];
       const A = accum[l][c], S = wsum[l];
-      const lvl = new Float32Array(a * b);
+      const lvl = l ? pyr[l] : ch[c];
       for (let p = 0; p < a * b; p++) lvl[p] = S[p] > 1e-6 ? A[p] / S[p] : 0;
-      if (cur) { const up = expand(cur, sizes[l + 1][0], sizes[l + 1][1], a, b); for (let p = 0; p < a * b; p++) lvl[p] += up[p]; }
+      if (cur) { expand(cur, sizes[l + 1][0], sizes[l + 1][1], a, b, tmp, up); for (let p = 0; p < a * b; p++) lvl[p] += up[p]; }
       cur = lvl;
     }
     res.push(cur);

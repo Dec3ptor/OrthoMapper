@@ -24,10 +24,16 @@ export function downsampleRGBA(src, w, h) {
 }
 
 /** Encode RGBA 256×256 to an image blob (png = lossless; webp/jpeg take quality 0..1). */
+/**
+ * Give a canvas's pixels back now. Safari caps the memory of all canvases together, and a canvas
+ * no longer used keeps its pixels until garbage collection gets to it.
+ */
+export function freeCanvas(c) { c.width = 0; c.height = 0; }
+
 export async function encodeTile(rgba, format = 'image/png', quality = 0.92, w = 256, h = 256) {
   const c = new OffscreenCanvas(w, h);
   c.getContext('2d').putImageData(new ImageData(rgba, w, h), 0, 0);
-  return c.convertToBlob({ type: format, quality });
+  try { return await c.convertToBlob({ type: format, quality }); } finally { freeCanvas(c); }
 }
 
 export async function decodeTile(blob, w = 256, h = 256) {
@@ -36,10 +42,12 @@ export async function decodeTile(blob, w = 256, h = 256) {
   const ctx = c.getContext('2d', { willReadFrequently: true });
   ctx.drawImage(bmp, 0, 0);
   bmp.close();
-  return ctx.getImageData(0, 0, w, h).data;
+  const d = ctx.getImageData(0, 0, w, h).data;
+  freeCanvas(c);
+  return d;
 }
 
-/** Tile pyramid held in memory (Blobs are disk-backed by the browser when large). */
+/** Tile pyramid: blobs, or files on the device's storage (see keepTile in worker.js). */
 export class TileStore {
   constructor() { this.tiles = new Map(); this.bytes = 0; this.listeners = new Set(); this.minZ = Infinity; this.maxZ = -Infinity; }
   key(z, x, y) { return z + '/' + x + '/' + y; }
@@ -47,13 +55,13 @@ export class TileStore {
   has(z, x, y) { return this.tiles.has(this.key(z, x, y)); }
   set(z, x, y, blob) {
     const k = this.key(z, x, y), old = this.tiles.get(k);
-    if (old) this.bytes -= old.size;
+    if (old) { this.bytes -= old.size; if (old !== blob) this.release?.(old); }
     if (!blob) { this.tiles.delete(k); return; }
     this.tiles.set(k, blob); this.bytes += blob.size;
     this.minZ = Math.min(this.minZ, z); this.maxZ = Math.max(this.maxZ, z);
     for (const f of this.listeners) f(z, x, y);
   }
-  clear() { this.tiles.clear(); this.bytes = 0; this.minZ = Infinity; this.maxZ = -Infinity; for (const f of this.listeners) f(null); }
+  clear() { if (this.release) for (const b of this.tiles.values()) this.release(b); this.tiles.clear(); this.bytes = 0; this.minZ = Infinity; this.maxZ = -Infinity; for (const f of this.listeners) f(null); }
   keysAt(z) {
     const out = [];
     const p = z + '/';

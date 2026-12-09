@@ -344,9 +344,33 @@ waypoint limit, battery). The *Custom* profile covers other cameras.
   so.
 - **Memory**: everything runs in the browser. Hundreds of photos are fine on a desktop with 16 GB;
   for very large jobs, build at Standard first. Phones are much tighter: iPhone Safari allows a tab
-  about 1.5–3 GB, workers included. On phones the app uses fewer workers, matches fewer photos at
-  once and frees workers between stages. A few dozen photos build at High; Max on a phone is only
-  safe for small sets.
+  about 1.5–3 GB, workers included, and reloads the page when it takes more. Safari doesn't say how
+  much memory the phone has, so the app assumes 2 GB and keeps a build well inside it:
+  - Each heavy step (reading a photo, matching a pair, drawing a block of the map) says how much
+    memory it needs, and steps run side by side only while they fit within 30% of that on a phone
+    (45% on a computer). The alignment runs on its own, with the tie points handed over rather than
+    copied, and works on compact arrays.
+  - The match-size grey copies of the photos and the finished map tiles are kept in the browser's
+    private storage on the device (Origin Private File System) rather than in memory, on a phone
+    always and on a computer when there are many. Toledo at Max uses about 660 MB of storage. It is
+    cleared when photos are next loaded. Where the storage can't be used (private browsing, a full
+    device) they stay in memory.
+  - Drawing loads only the photos that reach each block of the map. Multi-band blending (Max) takes
+    them one at a time and lets each go once it is added.
+  - On a phone, the workers that decode whole photos are replaced every few photos, so the memory
+    they used is given back.
+
+  None of this changes the result. The tests check the leaner code against the earlier versions.
+  Brighton Beach at Max gives the same tiles, GeoTIFF and DSM, byte for byte, as before these
+  changes, with and without storage. Toledo (87 photos) at Max, measured in Chromium emulating an
+  iPhone 13 (the whole tab, workers included):
+
+  | | Before | After |
+  |---|---|---|
+  | Peak memory | 2.7 GB | 0.82 GB |
+  | Photo check | 1.6 GB | 0.6 GB |
+  | Alignment | 1.15 GB | 0.68 GB |
+  | Build time | 563 s | 446 s |
 - **Remaining misalignment**: photos are aligned to about a pixel (the build shows the error). What is
   left shows as a slight double edge only where a seam crosses a sharp line. Shooting on the move
   with a rolling shutter (Mini series) skews each photo slightly, which no alignment can remove.

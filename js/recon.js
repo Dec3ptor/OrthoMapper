@@ -11,7 +11,8 @@ const DEG = Math.PI / 180;
 /**
  * ds: dataset (images with R, C, priors; cameras with K)
  * kps: Map id -> { kp, s, w, h }   pairs: [{i, j, matches}]
- * opts: { freeIntrinsics: [...], matchScale (full/match px), maxBATracks, log(msg), progress(f),
+ * opts: { freeIntrinsics: [...], matchScale (full/match px), maxBATracks, releasePairs (empty pairs once
+ *         the tracks are built, to free their memory), log(msg), progress(f),
  *         gcps: [{ name, X: [E, N, U] surveyed, sigma: [m, m, m], check, obs: [{ id, u, v }] }] }
  * Ground control points: the block is first moved onto the control points (a shift, or a similarity
  * with three or more), which also removes the GPS offset from the camera priors; then the control
@@ -21,6 +22,8 @@ export function reconstruct(ds, kps, pairs, opts = {}) {
   const log = opts.log || (() => {});
   const progress = opts.progress || (() => {});
   const tracks = buildTracks(kps, pairs);
+  // the matches are in the tracks now; let them go when the caller has no other use for them
+  if (opts.releasePairs) pairs.length = 0;
   const ts = trackStats(tracks);
   log(`Tie points: ${ts.tracks.toLocaleString()} tracks, ${ts.observations.toLocaleString()} observations (mean ${ts.meanLength.toFixed(2)} photos each).`);
 
@@ -228,14 +231,17 @@ function subsampleProblem(P, maxPts) {
   const rest = order.slice(longCount);
   const step = Math.max(1, rest.length / (maxPts - longCount));
   for (let i = 0; i < rest.length; i += step) keep[rest[Math.floor(i)]] = 1;
-  const X = [], cam = [], u = [], v = [], start = [0];
+  let nk = 0, no = 0;
+  for (let p = 0; p < M; p++) if (keep[p]) { nk++; no += P.ptStart[p + 1] - P.ptStart[p]; }
+  const X = new Float64Array(3 * nk), cam = new Int32Array(no), u = new Float64Array(no), v = new Float64Array(no), start = new Int32Array(nk + 1);
+  let k = 0, o2 = 0;
   for (let p = 0; p < M; p++) {
     if (!keep[p]) continue;
-    X.push(P.X[3 * p], P.X[3 * p + 1], P.X[3 * p + 2]);
-    for (let o = P.ptStart[p]; o < P.ptStart[p + 1]; o++) { cam.push(P.obsCam[o]); u.push(P.obsU[o]); v.push(P.obsV[o]); }
-    start.push(cam.length);
+    X[3 * k] = P.X[3 * p]; X[3 * k + 1] = P.X[3 * p + 1]; X[3 * k + 2] = P.X[3 * p + 2];
+    for (let o = P.ptStart[p]; o < P.ptStart[p + 1]; o++) { cam[o2] = P.obsCam[o]; u[o2] = P.obsU[o]; v[o2] = P.obsV[o]; o2++; }
+    start[++k] = o2;
   }
-  return { cams: P.cams, intr: P.intr, X: Float64Array.from(X), obsCam: Int32Array.from(cam), obsU: Float64Array.from(u), obsV: Float64Array.from(v), ptStart: Int32Array.from(start) };
+  return { cams: P.cams, intr: P.intr, X, obsCam: cam, obsU: u, obsV: v, ptStart: start };
 }
 
 /** Triangulate all tracks; keep points whose max reprojection error is below maxErr. */

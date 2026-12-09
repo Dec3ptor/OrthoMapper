@@ -53,36 +53,43 @@ export function sampleBilinear(img, w, h, x, y) {
  * Returns Float32Array [x, y, score, ...] (pixel centres).
  */
 export function detectCorners(img, w, h, { cell = 32, perCell = 3, border = 12, minRel = 0.01, max = 8000 } = {}) {
-  const gx = new Float32Array(w * h), gy = new Float32Array(w * h);
-  for (let y = 1; y < h - 1; y++) for (let x = 1; x < w - 1; x++) {
-    const i = y * w + x;
-    gx[i] = (img[i + 1] - img[i - 1]) * 0.5;
-    gy[i] = (img[i + w] - img[i - w]) * 0.5;
-  }
-  // structure tensor with 5×5 box (separable sums)
-  const R = new Float32Array(w * h);
-  const sxx = new Float32Array(w * h), syy = new Float32Array(w * h), sxy = new Float32Array(w * h);
-  const rad = 2;
-  for (let y = 0; y < h; y++) {
+  // Structure tensor with a 5×5 box (separable sums) and its smaller eigenvalue R. Gradients are
+  // taken on the fly and the horizontal sums kept for the last six rows only: the only full-size
+  // image held is R (a phone has little memory to spare at Max match size).
+  const rad = 2, RB = 2 * rad + 2;
+  const gxAt = (i) => (img[i + 1] - img[i - 1]) * 0.5, gyAt = (i) => (img[i + w] - img[i - w]) * 0.5;
+  const hxx = new Float32Array(RB * w), hyy = new Float32Array(RB * w), hxy = new Float32Array(RB * w);
+  // horizontal box sums of gx², gy², gx·gy along row y (gradients are 0 on the image border)
+  const rowSums = (y) => {
+    const o = (y % RB) * w, inner = y >= 1 && y < h - 1;
     let a = 0, b = 0, c = 0;
     for (let x = -rad; x < w; x++) {
       const xi = x + rad;
-      if (xi < w) { const i = y * w + xi; a += gx[i] * gx[i]; b += gy[i] * gy[i]; c += gx[i] * gy[i]; }
+      if (xi < w && inner && xi >= 1 && xi < w - 1) { const i = y * w + xi, gx = gxAt(i), gy = gyAt(i); a += gx * gx; b += gy * gy; c += gx * gy; }
       const xo = x - rad - 1;
-      if (xo >= 0) { const i = y * w + xo; a -= gx[i] * gx[i]; b -= gy[i] * gy[i]; c -= gx[i] * gy[i]; }
-      if (x >= 0) { const i = y * w + x; sxx[i] = a; syy[i] = b; sxy[i] = c; }
+      if (xo >= 0 && inner && xo >= 1 && xo < w - 1) { const i = y * w + xo, gx = gxAt(i), gy = gyAt(i); a -= gx * gx; b -= gy * gy; c -= gx * gy; }
+      if (x >= 0) { hxx[o + x] = a; hyy[o + x] = b; hxy[o + x] = c; }
     }
-  }
+  };
+  const R = new Float32Array(w * h);
+  const ca = new Float64Array(w), cb = new Float64Array(w), cc = new Float64Array(w);
   let maxR = 0;
-  for (let x = 0; x < w; x++) {
-    let a = 0, b = 0, c = 0;
-    for (let y = -rad; y < h; y++) {
-      const yi = y + rad;
-      if (yi < h) { const i = yi * w + x; a += sxx[i]; b += syy[i]; c += sxy[i]; }
-      const yo = y - rad - 1;
-      if (yo >= 0) { const i = yo * w + x; a -= sxx[i]; b -= syy[i]; c -= sxy[i]; }
-      if (y >= 0) {
+  for (let y = -rad; y < h; y++) {
+    const yi = y + rad;
+    if (yi < h) {
+      rowSums(yi);
+      const o = (yi % RB) * w;
+      for (let x = 0; x < w; x++) { ca[x] += hxx[o + x]; cb[x] += hyy[o + x]; cc[x] += hxy[o + x]; }
+    }
+    const yo = y - rad - 1;
+    if (yo >= 0) {
+      const o = (yo % RB) * w;
+      for (let x = 0; x < w; x++) { ca[x] -= hxx[o + x]; cb[x] -= hyy[o + x]; cc[x] -= hxy[o + x]; }
+    }
+    if (y >= 0) {
+      for (let x = 0; x < w; x++) {
         // min eigenvalue
+        const a = ca[x], b = cb[x], c = cc[x];
         const tr = a + b, det = a * b - c * c;
         const disc = Math.sqrt(Math.max(0, tr * tr / 4 - det));
         const v = tr / 2 - disc;

@@ -14,8 +14,16 @@ import { heightFn, subSurface } from './surface.js';
 import { subSeams, seamShare } from './seams.js';
 import { analyse } from './analysis.js';
 import { median } from './linalg.js';
+import { newScratchSession, sweepScratch, removeScratch } from './scratch.js';
 
 const DEG = Math.PI / 180;
+const MB = 1048576;
+
+// Peak memory of a worker job in MB (what it holds at once; see worker.js), for the pool's budget.
+// prep: the decoded photo (as much again while it is scaled), its match-size canvas, RGBA
+// copy and grey, and the corner score image. match/shift: both grey copies and their pyramids.
+const memPrep = (W, H, mw, mh) => (W * H * 8 + mw * mh * 14) / MB + 24;
+const memPair = (a, b) => ((a.w * a.h + b.w * b.h) * 6) / MB + 24;
 
 export const PRESETS = {
   draft: {
@@ -55,6 +63,14 @@ export class Project {
     const hc = navigator.hardwareConcurrency || 4;
     this.poolSize = poolSize || Math.max(2, Math.min(this.mobile ? 3 : 8, hc - 1));
     this.pool = new Pool(new URL('./worker.js', import.meta.url), this.poolSize);
+    // memory for worker jobs running together: what is left after the page itself, generously
+    // on a computer, carefully on a phone (the tab is ended, not slowed, when it takes too much)
+    this.pool.memBudget = this.memMB * (this.mobile ? 0.3 : 0.45);
+    // on a phone, workers that decode whole photos are replaced every few photos (see Pool.retire)
+    if (this.mobile) for (const [t, n] of [['prep', 4], ['render', 3], ['crop', 4]]) this.pool.retire.set(t, n);
+    // grey photo copies go to the device's storage when there would be too many to hold
+    this.scratchOK = !!globalThis.navigator?.storage?.getDirectory;
+    this.scratch = null;
     this.reset();
   }
 
@@ -76,7 +92,14 @@ export class Project {
     this.area = null; // the area to map, [[lat, lon], ...], or null for everything
     this.analysis = null;
     this.recon = null;
+    this.spill = false; // whether new grey copies go to scratch files
+    if (this.scratch) { const old = this.scratch; old.release(); removeScratch(old.name); }
+    this.scratch = this.scratchOK ? newScratchSession() : null;
+    if (this.scratch) sweepScratch([this.scratch.name]);
     this.store = new TileStore();
+    // a tile kept on storage is deleted once replaced (a little later: the map may still be drawing it)
+    const session = this.scratch?.name;
+    this.store.release = (b) => { if (session && b instanceof File && b.name) setTimeout(() => removeScratch(session, b.name), 30000); };
     this.map = null; // { z, minZ, bounds }
     this.stage = 'empty';
   }
@@ -150,8 +173,10 @@ export class Project {
     const P = PRESETS[preset];
     const ims = enabledImages(this.ds);
     const need = () => enabledImages(this.ds).filter((im) => { const p = this.prep.get(im.id); return !p || p.matchSize !== P.matchSize; });
-    const mp = Math.max(1, median(ims.map((im) => im.meta.width * im.meta.height)) / 1e6);
-    this.pool.limit('prep', Math.max(1, Math.min(this.poolSize, Math.floor((this.memMB * 0.3) / (mp * 10)))));
+    // grey copies of every photo at match size: kept on the device's storage instead of in memory
+    // on a phone, or on a computer when there are enough of them to matter
+    const greyMB = ims.reduce((t, im) => { const s = Math.min(1, P.matchSize / Math.max(im.meta.width, im.meta.height)); return t + (im.meta.width * im.meta.height * s * s) / MB; }, 0);
+    this.spill = !!this.scratch && (this.mobile || greyMB > this.memMB * 0.15);
     await this.prepList(need(), P);
     this.pool.recycle();
     if (this.ds.frame.groundGuess != null) {
@@ -176,10 +201,13 @@ export class Project {
       const W = im.meta.width, H = im.meta.height;
       const s = Math.min(1, P.matchSize / Math.max(W, H));
       const mw = Math.round(W * s), mh = Math.round(H * s);
-      const r = await this.pool.run('prep', { file: this.files.get(im.id), mw, mh, kpCell: P.kpCell, perCell: 2 });
+      const scratch = this.spill ? { session: this.scratch.name, name: `${im.id}-${mw}x${mh}.grey` } : null;
+      const r = await this.pool.run('prep', { file: this.files.get(im.id), mw, mh, kpCell: P.kpCell, perCell: 2, scratch }, [], null, memPrep(W, H, mw, mh));
       if (r.decodedW !== W || r.decodedH !== H) this.log(`${im.name}: decoded size ${r.decodedW}×${r.decodedH} differs from metadata ${W}×${H}.`, 'warn');
+      if (r.scratchFailed && this.spill) { this.spill = false; this.log('Could not keep the photo copies on this device\'s storage, so they stay in memory (private browsing, or the storage is full).', 'warn'); }
       const old = this.prep.get(im.id);
       if (old?.thumbURL) URL.revokeObjectURL(old.thumbURL);
+      if (old?.ref && old.ref.name !== r.ref?.name) removeScratch(old.ref.session, old.ref.name);
       this.prep.set(im.id, { ...r, s: mw / W, matchSize: P.matchSize, thumbURL: URL.createObjectURL(r.thumb) });
       done++;
       this.progress({ stage: 'prep', f: done / todo.length, done, total: todo.length, id: im.id });
@@ -198,9 +226,6 @@ export class Project {
     const ims = enabledImages(ds);
     this.log(`Matching ${pairs.length} overlapping photo pairs…`);
     this.event('pairs', { n: pairs.length });
-    // a match job holds two match-size photos, their pyramids and working buffers
-    const matchMP = median(ims.map((im) => { const p = this.prep.get(im.id); return p ? (p.w * p.h) / 1e6 : 0; })) || 2;
-    this.pool.limit('match', Math.max(1, Math.min(this.poolSize, Math.floor((this.memMB * 0.3) / (matchMP * 40 + 30)))));
     const t0 = performance.now();
     let done = 0;
     const results = [];
@@ -210,10 +235,10 @@ export class Project {
       if (!pa || !pb) return null;
       const cam = { KI: ds.cameras[a.cam].K, RI: a.R, CI: a.C, sI: pa.s, KJ: ds.cameras[b.cam].K, RJ: b.R, CJ: b.C, sJ: pb.s, groundZ: ds.groundZ };
       const r = await this.pool.run('match', {
-        I: { grey: pa.grey, w: pa.w, h: pa.h, kp: pa.kp }, J: { grey: pb.grey, w: pb.w, h: pb.h }, cam,
+        I: { ...this.greyArg(a.id), kp: pa.kp }, J: this.greyArg(b.id), cam,
         // search radius: what the GPS may be off by (standard GPS: several metres, worse with lag on older drones)
         opts: { priorErrPx: Math.max(1, 5 * Math.max(a.sigmaXY ?? 3, b.sigmaXY ?? 3)) / (a.gsd / pa.s) },
-      });
+      }, [], null, memPair(pa, pb));
       return r.n ? { i: p.i, j: p.j, matches: r.matches } : null;
     };
     await Promise.all(pairs.map(async (p) => {
@@ -232,14 +257,17 @@ export class Project {
     const s = median(ims.map((im) => this.prep.get(im.id)?.s || 1));
     const dsPlain = plainDataset(ds);
     const P = PRESETS[preset];
+    // the matches are handed over, not copied (the page has no further use for them), and the
+    // adjustment runs on its own: nothing else starts while it holds the tie points
     const r = await this.pool.run('recon', {
       ds: dsPlain, kps, pairs: results, surfaceMode: P.surface,
-      opts: { freeIntrinsics: ['f', 'cx', 'cy', 'k1', 'k2', 'p1', 'p2'], huber: 1.5 / s, gcps: this.gcpInput() },
-    }, [], (msg) => {
+      opts: { freeIntrinsics: ['f', 'cx', 'cy', 'k1', 'k2', 'p1', 'p2'], huber: 1.5 / s, gcps: this.gcpInput(), releasePairs: true },
+    }, results.map((x) => x.matches.buffer), (msg) => {
       if (msg.log) this.log(msg.log);
       if (msg.f != null) this.progress({ stage: 'adjust', f: msg.f });
       if (msg.cams) this.event('cams', { cams: msg.cams });
-    });
+    }, Infinity);
+    results.length = 0;
     this.pool.recycle();
     if (!r.ok) throw new Error(r.reason || 'Alignment failed.');
     // apply results
@@ -258,13 +286,26 @@ export class Project {
     return r;
   }
 
+  /** A photo's grey copy for a worker job: the copy itself, or where it is kept and how to remake it. */
+  greyArg(id) {
+    const p = this.prep.get(id);
+    return p.grey ? { grey: p.grey, w: p.w, h: p.h } : { ref: p.ref, file: this.files.get(id), w: p.w, h: p.h };
+  }
+  seamGrey(id) {
+    const g = this.greyArg(id);
+    return { grey: g.grey, ref: g.ref, file: g.file, gw: g.w, gh: g.h };
+  }
+
+  /** Scratch session for finished tiles: on a phone (or a very big job) they go to storage too. */
+  get tileKeep() { return this.spill ? this.scratch.name : null; }
+
   /** Image shift between two prepared photos (cached per match size). */
   async shift(a, b) {
     const pa = this.prep.get(a.id), pb = this.prep.get(b.id);
     if (!pa || !pb) return null;
     this.shifts ??= new Map();
     const key = a.id + '-' + b.id + '-' + pa.w;
-    if (!this.shifts.has(key)) this.shifts.set(key, this.pool.run('shift', { I: { grey: pa.grey, w: pa.w, h: pa.h }, J: { grey: pb.grey, w: pb.w, h: pb.h } }));
+    if (!this.shifts.has(key)) this.shifts.set(key, this.pool.run('shift', { I: this.greyArg(a.id), J: this.greyArg(b.id) }, [], null, memPair(pa, pb)));
     return this.shifts.get(key);
   }
 
@@ -449,9 +490,6 @@ export class Project {
       if (!cand.length) continue;
       blocks.push({ bx, by, px0, py0, size, corners, cand });
     }
-    // render memory: crops plus a full decode per source
-    const mp = median(ims.map((im) => im.meta.width * im.meta.height)) / 1e6;
-    this.pool.limit('render', Math.max(1, Math.min(this.poolSize, Math.floor((this.memMB * 0.35) / (mp * 6 + 150)))));
     this.map = { z, minZ: z, pixel, preset, blocks: blocks.length, bounds: [bx0 * BT, by0 * BT, (bx1 + 1) * BT - 1, (by1 + 1) * BT - 1] };
     this.log(`Rendering ${blocks.length} blocks at zoom ${z} (${(pixel * 100).toFixed(1)} cm/px)…`);
     this.event('blocks', { z, size: BT * 256, blocks: blocks.map((b) => [b.bx, b.by]) });
@@ -491,7 +529,7 @@ export class Project {
       if (!crop) continue;
       const gsdImg = Math.max(1e-3, (d.im.C[2] - r.groundZ) / d.K.f);
       const sc = Math.min(1, (gsdImg / pixel) * 1.25);
-      sources.push({ id: d.im.id, file: this.files.get(d.im.id), sx: crop[0], sy: crop[1], sw: crop[2], sh: crop[3], dw: Math.max(2, Math.round(crop[2] * sc)), dh: Math.max(2, Math.round(crop[3] * sc)) });
+      sources.push({ id: d.im.id, file: this.files.get(d.im.id), sx: crop[0], sy: crop[1], sw: crop[2], sh: crop[3], dw: Math.max(2, Math.round(crop[2] * sc)), dh: Math.max(2, Math.round(crop[3] * sc)), fw: d.K.w, fh: d.K.h });
       images.push({ id: d.im.id, K: d.K, R: d.im.R, C: d.im.C, rad: d.im.rad, penalty: d.penalty });
     }
     if (!images.length) return null;
@@ -512,7 +550,7 @@ export class Project {
     const wj = this.windowJob(ctx, { corners: b.corners, px0: b.px0, py0: b.py0, w: b.size, h: b.size, z: ctx.z, pixel: ctx.pixel }, b.cand);
     if (!wj) return [];
     // the pool reports progress { started } when a worker takes the job
-    const res = await this.pool.run('render', { ...wj, z: ctx.z, tx0: b.bx * ctx.BT, ty0: b.by * ctx.BT, nx: ctx.BT, ny: ctx.BT, down: 2, format: ctx.P.format, quality: ctx.P.quality }, [], onStart && ((m) => { if (m.started) onStart(); }));
+    const res = await this.pool.run('render', { ...wj, z: ctx.z, tx0: b.bx * ctx.BT, ty0: b.by * ctx.BT, nx: ctx.BT, ny: ctx.BT, down: 2, format: ctx.P.format, quality: ctx.P.quality, keep: this.tileKeep }, [], onStart && ((m) => { if (m.started) onStart(); }), renderMem(wj));
     const gaps = [];
     for (const t of res.tiles) {
       if (t.blob) this.store.set(t.z, t.x, t.y, t.blob);
@@ -564,7 +602,7 @@ export class Project {
     for (const id of ids) jobs.push([id, this.windowJob(ctx, win(0), cand, { only: id, opts: { blend: 'feather', trim: false, gapColor: null, margin: 0 } })]);
     await Promise.all(jobs.map(async ([key, wj]) => {
       if (!wj) { onEach(key, null); return; }
-      try { onEach(key, await this.pool.run('preview', wj)); } catch { onEach(key, null); }
+      try { onEach(key, await this.pool.run('preview', wj, [], null, renderMem(wj))); } catch { onEach(key, null); }
     }));
     return { z: zp, px0, py0, pixel };
   }
@@ -602,8 +640,8 @@ export class Project {
       if (!d || !pr || !d.im.footprint) return null;
       const res = await this.pool.run('seamSamples', {
         grid, surface: sub, im: { id: pid, K: d.K, R: d.im.R, C: d.im.C, rad: d.im.rad, penalty: d.penalty, footprint: d.im.footprint },
-        beta: r.beta, grey: pr.grey, gw: pr.w, gh: pr.h,
-      });
+        beta: r.beta, ...this.seamGrey(pid),
+      }, [], null, (pr.w * pr.h * 2) / MB + 16);
       return res.idx.length ? res : null;
     }))).filter(Boolean);
     if (!photos.some((ph) => ph.id === id)) return { changed: 0 };
@@ -669,7 +707,7 @@ export class Project {
         for (const [x, y] of keys.values()) parents.set((x >> 1) + ',' + (y >> 1), [x >> 1, y >> 1]);
         await Promise.all([...parents.values()].map(async ([px, py]) => {
           const children = [[0, 0], [1, 0], [0, 1], [1, 1]].map(([dx, dy]) => this.store.get(L, 2 * px + dx, 2 * py + dy));
-          const blob = await this.pool.run('pyramid', { children, format: P.format, quality: P.quality });
+          const blob = await this.pool.run('pyramid', { children, format: P.format, quality: P.quality, keep: this.tileKeep, z: L - 1, x: px, y: py });
           if (blob) this.store.set(L - 1, px, py, blob);
         }));
         keys = parents;
@@ -690,7 +728,7 @@ export class Project {
       for (const [x, y] of keys) parents.set((x >> 1) + ',' + (y >> 1), [x >> 1, y >> 1]);
       await Promise.all([...parents.values()].map(async ([px, py]) => {
         const children = [[0, 0], [1, 0], [0, 1], [1, 1]].map(([dx, dy]) => this.store.get(z, 2 * px + dx, 2 * py + dy));
-        const blob = await this.pool.run('pyramid', { children, format: P.format, quality: P.quality });
+        const blob = await this.pool.run('pyramid', { children, format: P.format, quality: P.quality, keep: this.tileKeep, z: z - 1, x: px, y: py });
         if (blob) this.store.set(z - 1, px, py, blob);
       }));
       z--;
@@ -723,7 +761,7 @@ export class Project {
         const mask = subSurface(cov, Math.min(...xs) - 2, Math.min(...ys) - 2, Math.max(...xs) + 2, Math.max(...ys) + 2);
         const blob = await this.pool.run('fillGaps', {
           blob: this.store.get(L, x, y), parent: L > minZ ? this.store.get(L - 1, x >> 1, y >> 1) : null,
-          z: L, x, y, frame, mask, area: this.rctx?.area || null, format: P.format, quality: P.quality,
+          z: L, x, y, frame, mask, area: this.rctx?.area || null, format: P.format, quality: P.quality, keep: this.tileKeep,
         });
         if (blob) { this.store.set(L, x, y, blob); if (L === z) filled++; }
       }));
@@ -764,8 +802,8 @@ export class Project {
       const res = await this.pool.run('seamSamples', {
         grid, surface: subSurface(r.surface, Math.min(...xs) - 5, Math.min(...ys) - 5, Math.max(...xs) + 5, Math.max(...ys) + 5),
         im: { id: d.im.id, K: d.K, R: d.im.R, C: d.im.C, rad: d.im.rad, penalty: d.penalty, footprint: d.im.footprint },
-        beta: r.beta, grey: pr.grey, gw: pr.w, gh: pr.h,
-      });
+        beta: r.beta, ...this.seamGrey(d.im.id),
+      }, [], null, (pr.w * pr.h * 2) / MB + 16);
       this.progress({ stage: 'seams', f: 0.8 * (++done / info.length) });
       return res.idx.length ? res : null;
     }))).filter(Boolean);
@@ -1005,7 +1043,8 @@ export class Project {
     size = Math.max(16, Math.round(size));
     const sx = Math.round(cx - size / 2), sy = Math.round(cy - size / 2);
     this.pool.limit('crop', this.mobile ? 1 : 3);
-    const blob = await this.pool.run('crop', { file: this.files.get(id), sx, sy, sw: size, sh: size, dw: out, dh: out });
+    const im = this.ds.images[id];
+    const blob = await this.pool.run('crop', { file: this.files.get(id), sx, sy, sw: size, sh: size, dw: out, dh: out }, [], null, (im.meta.width * im.meta.height * 4 + out * out * 8) / MB + 10);
     return { blob, sx, sy, size, out };
   }
 
@@ -1040,6 +1079,19 @@ const surfBounds = (cs) => { const xs = cs.map((c) => c[0]), ys = cs.map((c) => 
 function winCorners(px0, py0, size, z, margin, frame) {
   return [[px0 - margin, py0 - margin], [px0 + size + margin, py0 - margin], [px0 + size + margin, py0 + size + margin], [px0 - margin, py0 + size + margin]]
     .map(([x, y]) => { const g = pxToLonLat(x, y, z); return frame.toENU(g[1], g[0], frame.h0).slice(0, 2); });
+}
+
+/**
+ * Peak memory of a render or preview job (MB): the photo crops it holds, one photo decoded whole
+ * while a crop is cut, and the window's working images (more for multi-band blending). Feathering
+ * holds the crops of all the photos that reach the window; multi-band blending takes them one at a
+ * time (counted twice: the last one may not be collected yet).
+ */
+function renderMem({ job, sources }) {
+  const m = job.opts?.margin || 0, px = (job.w + 2 * m) * (job.h + 2 * m), multiband = job.opts?.blend === 'multiband';
+  let crops = 0, big = 0, decode = 0;
+  for (const s of sources) { crops += s.dw * s.dh * 4; big = Math.max(big, s.dw * s.dh * 4); decode = Math.max(decode, (s.fw || s.sw) * (s.fh || s.sh) * 4); }
+  return ((multiband ? Math.min(crops, 2 * big) : crops) + decode + px * (multiband ? 90 : 30)) / MB + 20;
 }
 
 function cropFor(d, corners, hf, zmin, zmax) {
