@@ -845,6 +845,7 @@ export class Project {
     while (((b.x1 - b.x0) / cell) * ((b.y1 - b.y0) / cell) > cap) cell *= 1.2;
     const grid = { x0: b.x0, y0: b.y0, cell, w: Math.ceil((b.x1 - b.x0) / cell), h: Math.ceil((b.y1 - b.y0) / cell) };
     const t0 = performance.now();
+    this.event('trace', { text: `seam grid ${grid.w} × ${grid.h} cells of ${cell.toFixed(2)} m` });
     let done = 0;
     const photos = (await Promise.all(info.map(async (d) => {
       const pr = this.prep.get(d.im.id);
@@ -860,8 +861,10 @@ export class Project {
     }))).filter(Boolean);
     this.checkCancel();
     if (photos.length < 2) return null;
+    this.event('trace', { text: `seam samples: ${photos.reduce((t, ph) => t + ph.idx.length, 0).toLocaleString()} from ${photos.length} photos` });
     const transfer = photos.flatMap((ph) => [ph.idx.buffer, ph.cost.buffer, ph.samp.buffer]);
     const ids = await this.pool.run('seams', { grid, photos, opts: {} }, transfer);
+    this.event('trace', { text: 'seams placed' });
     this.progress({ stage: 'seams', f: 1 });
     this.log(`Placed seams between photos (${(cell * 100).toFixed(0)} cm cells) in ${((performance.now() - t0) / 1000).toFixed(1)} s.`);
     return { ...grid, ids };

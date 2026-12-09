@@ -19,7 +19,7 @@ const fmt = (n, d = 0) => (n == null || !isFinite(n) ? '–' : Number(n).toLocal
 const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
 
 // ---------------- map ----------------
-const map = L.map('map', { zoomControl: true, maxZoom: 25, zoomSnap: 0.25, zoomDelta: 0.5, wheelPxPerZoomLevel: 90 }).setView([30, 0], 2);
+const map = L.map('map', { zoomControl: true, minZoom: 0, maxZoom: 25, zoomSnap: 0.25, zoomDelta: 0.5, wheelPxPerZoomLevel: 90 }).setView([30, 0], 2);
 const esri = L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', {
   maxZoom: 25, maxNativeZoom: 19, attribution: 'Imagery © Esri, Maxar, Earthstar Geographics',
 });
@@ -265,9 +265,15 @@ function onEvent(type, d) {
     const r = blockRects[d.k];
     if (!r) return;
     if (d.state === 'start') r.setStyle({ color: '#ffd600', weight: 2.5, dashArray: null, opacity: 1 });
-    else live.blocks.removeLayer(r);
+    else { r.done = true; styleDoneBlocks([r]); }
   }
 }
+/** A drawn block: shown by its tiles when the map is close enough for them (see showOrtho), else filled. */
+function styleDoneBlocks(rects = blockRects) {
+  const near = !!orthoLayer?._map && Math.round(map.getZoom()) >= (orthoLayer.options.minZoom ?? 0);
+  for (const r of rects) if (r.done) r.setStyle(near ? { opacity: 0, fill: false } : { color: '#1a8f3c', weight: 1, dashArray: null, opacity: 0.9, fill: true, fillColor: '#1a8f3c', fillOpacity: 0.35 });
+}
+map.on('zoomend', () => { if (blockRects.length) styleDoneBlocks(); });
 /** Clear what was drawn while working (called when the work ends). */
 function endLive() {
   live.dots.clearLayers(); live.links.clearLayers(); live.blocks.clearLayers();
@@ -677,13 +683,31 @@ async function build() {
   } catch (e) { report(e); } finally { crumbEnd(ok); setBusy(false); }
 }
 
+// While a map is drawn only its three finest zoom levels exist (the overviews come at the end).
+// Shown with the map zoomed further out, each screen pixel would need many tiles: at Max on a
+// phone, thousands of them, each a picture and a layer of its own, more than the browser can
+// hold. So the tiles show from two levels out (at most ~100 on a phone screen) and only over the
+// photos; further out the blocks' outlines show the progress (see styleDoneBlocks).
+const LIVE_OUT = 2;
 function showOrtho(z, during) {
   if (orthoLayer) procLayers.removeLayer(orthoLayer);
   const minZ = during ? z - 2 : project.map.minZ;
-  const b = project.mapBounds && project.map ? project.mapBounds() : null;
-  orthoLayer = storeLayer(L, project.store, { className: 'ortho-layer', nativeZoom: z, pixelated: $('optPixel').checked, minNativeZoom: minZ, maxZoom: 25, minZoom: 0, bounds: b ? L.latLngBounds(b).pad(0.05) : undefined, opacity: +$('orthoOpacity').value, zIndex: 5 });
+  const b = !during && project.mapBounds && project.map ? project.mapBounds() : null;
+  const bounds = b ? L.latLngBounds(b).pad(0.05) : during ? photoBounds()?.pad(0.05) : undefined;
+  orthoLayer = storeLayer(L, project.store, { className: 'ortho-layer', nativeZoom: z, pixelated: $('optPixel').checked, minNativeZoom: minZ, maxZoom: 25, minZoom: during ? minZ - LIVE_OUT : 0, bounds, opacity: +$('orthoOpacity').value, zIndex: 5 });
   if ($('lyrOrtho').checked) orthoLayer.addTo(procLayers);
+  if (during) onEvent('trace', { text: `map view at zoom ${fmt(map.getZoom(), 2)}, live tiles from zoom ${minZ - LIVE_OUT}: ${Object.keys(orthoLayer._tiles || {}).length} on screen` });
   if (!during && b) map.fitBounds(b);
+}
+/** What the photos in use cover, as map bounds (null before the footprints are known). */
+function photoBounds() {
+  const fr = frame();
+  let b = null;
+  for (const im of enabledImages(project.ds)) for (const q of im.footprint || []) {
+    const g = fr.toGeodetic(q[0], q[1], 0);
+    if (b) b.extend([g[0], g[1]]); else b = L.latLngBounds([g[0], g[1]], [g[0], g[1]]);
+  }
+  return b;
 }
 
 function showResult() {
