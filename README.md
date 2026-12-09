@@ -71,7 +71,8 @@ them, to centimetres instead of the metres a drone's GPS can be off by.
    it, and after two they are usually within a few pixels (the dashed circle). Mark each point in at
    least three photos, ideally from different flight lines.
 5. Set any point to *Check* to keep it out of the fit and use it only to measure the accuracy, set
-   the survey accuracy (1–10 cm), and build again at any quality.
+   the survey accuracy (1–10 cm), and build again at any quality. A *type* column in the file
+   (`control` or `check`) sets this when the file is loaded.
 
 The block of photos is first moved, turned and scaled onto the control points, then adjusted again
 with the points held to the survey accuracy, which also corrects the small scale drift that GPS
@@ -79,6 +80,37 @@ heights leave in a flight with a vertical camera. With one or two control points
 fitted. The error at each point (horizontal / vertical) shows in the card, on the pins and in the
 report. *Download marks* saves a `gcp_list.txt` (EPSG:4326) for OpenDroneMap or WebODM, and loading
 it again restores the marks.
+
+**Do the GCPs agree with the drone?** Before the points move the photos, the app works out where the
+photos' own positions (RTK or GPS) put each marked target and compares that with the survey. The card,
+the log and the report say what the difference looks like:
+
+- the same shift at every point: the GCPs are probably in a different coordinate system or datum from
+  the drone (an approximate conversion, ETRS89 / NAD83 / GDA against WGS 84, or an RTK base set up on
+  a wrong position). With RTK the two should agree to a few centimetres; without RTK, metres are normal;
+- different shifts at different points: a point marked on the wrong target, or a name or coordinate
+  mix-up (the point furthest out is named);
+- a scale of a few hundred parts per million: site ("ground") coordinates against grid coordinates;
+  a turn: easting and northing swapped or a wrong system;
+- a constant height difference: two height systems (above sea level against above the ellipsoid).
+
+Straight-down photos of flat ground can't fix a lens exactly, even with RTK. A lens worked out from the
+photos can move their ground by about 1–2% of the flying height (sideways and in height), and a
+factory-calibrated lens (DJI *DewarpData*) by a few tenths of a percent in height. A difference smaller
+than that is reported as possibly the lens, not as a problem with the coordinates. Whatever the
+reading, the map follows the GCPs.
+
+**Ask an AI.** If you are not sure what system the survey is in, or how to convert it,
+*Ground control points → Ask an AI…* writes a brief (Markdown; copy it or download it) for a chat
+assistant. It holds the site's location and UTM zone, the drone and its RTK status, the GCP file as
+loaded and the coordinates the app worked out from it, how well the GCPs agreed with the photos, and
+the photo positions. Give it to the assistant with the survey files (the GNSS controller's job or
+report, the base station or network details, any site calibration). The brief asks for a
+`name,lat,lon,height,type` file in the same frame as the drone's positions, using the official
+transformation (OSTN15 for British National Grid, for example). Paste the reply, code block and all,
+into the same window and press *Use these points*. The points replace the loaded ones and keep the
+marks you made (matched by name); build again and check the agreement. Nothing is sent anywhere by
+the app: you choose what to give the assistant.
 
 **Map edges and gaps.** The map is trimmed to the area the tie points cover and the photos see, so
 the stretched, doubled edges of the outermost photos are left out (*Map edges* can keep everything
@@ -218,6 +250,9 @@ waypoint limit, battery). The *Custom* profile covers other cameras.
   standard seven-parameter conversion, good to a few metres (OSTN15 is not included), and the
   ETRS89 / NAD83 / GDA systems are taken as WGS 84 (they differ by up to about a metre). The map
   still fits the GCPs to centimetres; only its position in the WGS 84 exports carries that difference.
+  The GCP card says so when the conversion is approximate. With RTK photos, which are usually in the
+  RTK network's own frame (ETRS89 in Great Britain and Europe), the difference also shows as a shift
+  against the photos: give the points as latitude/longitude in that frame (*Ask an AI* can help).
 - **Headings and heights are checked against the photos.** Some drones record a heading that is
   wrong, by up to 180° on a line flown backwards, or none at all. Each flight line's heading is
   measured from how the picture moves between consecutive photos. Without relative altitude (older
@@ -262,6 +297,16 @@ written as a UTM table with northing first and no header. The coordinate system 
 found from the photos, the first guess in a photo was 177 px out, 10 px after one mark and under a
 pixel after two. After the second build the photos had moved by the offset and the check point was
 within 0.6 cm horizontally and 4 cm vertically.
+
+The agreement check and *Ask an AI* were tested the same way with RTK: after a first build the
+aligned camera positions were written into the photos as RTK-fixed, and five GCPs were surveyed with
+a conversion error (1.2 m east, 0.8 m south, heights 47 m lower) as a latitude/longitude table. The
+second build reported a shift the same at every point (to 4 cm) and heights 46.5 m lower, as two
+height systems. The rest of the 1.44 m it found, about 0.4 m, was the self-calibrated lens:
+between the two builds the focal length moved by 1.6% and the lens centre by 27 px, which moves the
+ground by that much at 40 m. The brief, copied and downloaded, held the check, the file and the photo
+positions. Pasting the true positions back kept every mark, and after the third build what was left
+was reported as within the lens allowance.
 
 Measuring was checked on Brighton Beach at High: a distance and an area measured on the map agreed
 with the same points in UTM to 0.04% and 0.07%, and the volume above a level base equalled the area

@@ -5,7 +5,8 @@ import { LocalFrame, mercPixelSize } from './geo.js';
 import { timeOrder, enabledImages } from './dataset.js';
 import * as X from './exports.js';
 import { initPlanner } from './mission/ui.js';
-import { gcpCrsChoices } from './gcp.js';
+import { gcpCrsChoices, parseGcpFile } from './gcp.js';
+import { conversionNote } from './brief.js';
 import { initTools } from './tools.js';
 
 const L = window.L;
@@ -280,7 +281,7 @@ function makePointLayer(pts, fr) {
 }
 function setBusy(b) {
   busy = b;
-  $('btnBuild').disabled = b; $('btnAnalyse').disabled = b; $('btnClear').disabled = b;
+  $('btnBuild').disabled = b; $('btnAnalyse').disabled = b; $('btnClear').disabled = b; $('btnGcpAi').disabled = b;
   $('btnCancel').hidden = !b;
   if (!b) { hideProgress(); endLive(); }
   document.querySelectorAll('[data-export]').forEach((el) => { el.disabled = b; });
@@ -847,6 +848,11 @@ function showGcpCard() {
   if (!n) return;
   const c = project.gcpCrs;
   $('gcpInfo').innerHTML = `<b>${n}</b> point(s) from ${esc(project.gcpFileName || 'the file')}: ${esc(c.name)}${c.guessed ? ', worked out from where the photos are' : ''}.`;
+  // the app's own conversion is not exact for some systems: say so, and how to avoid it
+  const conv = conversionNote(c.epsg);
+  const rtkPhotos = project.rtkShare() >= 0.5;
+  $('gcpConv').hidden = !conv || (c.epsg !== 27700 && !rtkPhotos);
+  $('gcpConv').innerHTML = conv ? `<li class="${c.epsg === 27700 ? 'warn' : 'info'}">${esc(conv)} <i>Ask an AI…</i> can convert the survey for you.</li>` : '';
   const near = [project.ds.frame.lat0, project.ds.frame.lon0];
   $('gcpCrs').innerHTML = `<option value="">Automatic (${esc(c.name)})</option>` + gcpCrsChoices(near).map((x) => `<option value="${x.epsg}">${esc(x.name)}</option>`).join('');
   $('gcpCrs').value = project.gcpOverride?.epsg ? String(project.gcpOverride.epsg) : '';
@@ -864,6 +870,10 @@ function showGcpCard() {
   }).join('');
   const aligned = project.ds.images.some((im) => im.aligned);
   const G = project.recon?.gcp;
+  // the photos' own positions (RTK or GPS) against the survey, before the survey moved them
+  const A = stale ? null : project.gcpAgreement();
+  $('gcpCheck').hidden = !A;
+  $('gcpCheck').innerHTML = A ? A.notes.map((x) => `<li class="${x.level === 'good' ? 'ok' : x.level}">${esc(x.text)}</li>`).join('') : '';
   $('gcpHint').innerHTML = !aligned
     ? 'Next: <b>build a map</b> (Draft is quickest). The photos are then aligned, so the app can show where each target should be in each photo. Mark every target in 3 or more photos, then build again at the quality you want.'
     : stale ? `<b>Marks changed:</b> build the map again to place it on them. ${ready < 3 ? 'Three or more control points, spread around the area, work best.' : ''}`
@@ -914,6 +924,64 @@ $('gcpList').addEventListener('change', (e) => {
 });
 $('gcpList').addEventListener('click', (e) => { const b = e.target.closest('[data-mark]'); if (b) openGcp(project.gcps[+b.dataset.mark]); });
 $('btnGcpMarks').addEventListener('click', () => X.download(new Blob([project.gcpMarksFile()], { type: 'text/plain' }), 'gcp_list.txt'));
+
+// ---------------- Ask an AI: a brief to paste into an AI chat with the survey files ----------------
+const aiDialog = $('aiDialog');
+let aiBrief = '';
+$('btnGcpAi').addEventListener('click', () => {
+  if (busy || !project.ds?.ok) return;
+  try { aiBrief = project.aiBrief(); } catch (e) { report(e); return; }
+  $('aiText').value = aiBrief;
+  $('aiSize').textContent = `${fmt(aiBrief.split('\n').length)} lines, ${fmt(Math.round(aiBrief.length / 1024))} KB`;
+  $('aiPasteMsg').textContent = ''; $('aiPasteMsg').className = 'small';
+  $('aiUse').disabled = !parsedPaste();
+  aiDialog.showModal();
+});
+aiDialog.querySelector('.ai-close').addEventListener('click', () => aiDialog.close());
+aiDialog.addEventListener('click', (e) => { if (e.target === aiDialog) aiDialog.close(); }); // the backdrop
+$('aiCopy').addEventListener('click', async () => {
+  try { await navigator.clipboard.writeText(aiBrief); toast('Brief copied: paste it into an AI chat, with your survey files.'); }
+  catch {
+    // no clipboard permission: select the text so it can be copied by hand
+    aiDialog.querySelector('.ai-preview').open = true;
+    $('aiText').focus(); $('aiText').select();
+    toast('Select all and copy the brief below.');
+  }
+});
+$('aiDownload').addEventListener('click', () => X.download(new Blob([aiBrief], { type: 'text/markdown' }), `${X.baseName(project)}_gcp_brief.md`));
+function parsedPaste() {
+  const t = $('aiPaste').value.trim();
+  if (!t) return null;
+  // an AI often wraps the file in a code block
+  const body = (t.match(/```[a-z]*\n([\s\S]*?)```/i)?.[1] ?? t).trim();
+  const p = parseGcpFile(body);
+  return p.points.length ? { body, p } : { body: null, p };
+}
+$('aiPaste').addEventListener('input', () => {
+  const r = parsedPaste(), msg = $('aiPasteMsg');
+  $('aiUse').disabled = !r?.body;
+  if (!r) { msg.textContent = ''; msg.className = 'small'; return; }
+  const axes = { latlon: 'latitude, longitude', en: 'easting, northing' }[r.p.order] || 'coordinates';
+  msg.textContent = r.body ? `${r.p.points.length} point(s) read (${axes}${r.p.points.some((x) => x.check) ? `, ${r.p.points.filter((x) => x.check).length} check` : ''}).` : (r.p.warnings[0] || 'No points found.');
+  msg.className = `small ${r.body ? 'ok' : 'bad'}`;
+});
+$('aiUse').addEventListener('click', () => {
+  const r = parsedPaste();
+  if (!r?.body || busy) return;
+  try {
+    const kept = project.gcps.filter((g) => g.marks.size).map((g) => g.name);
+    project.loadGcpText(r.body, 'points from the AI');
+    const still = project.gcps.filter((g) => g.marks.size).length;
+    addLog(`Loaded ${project.gcps.length} point(s) from the AI's file${kept.length ? `; marks kept for ${still} of ${kept.length} marked point(s)` : ''}.`);
+    if (kept.length && still < kept.length) toast(`Marks kept for ${still} of ${kept.length} points: the others have new names.`, 6000);
+    aiDialog.close();
+    $('aiPaste').value = '';
+    $('cardGcp').open = true;
+    showGcpCard();
+    const b = L.latLngBounds(project.gcps.map((g) => [g.lat, g.lon]));
+    if (b.isValid()) map.fitBounds(b.extend(map.getBounds()).pad(0.05), { maxZoom: 19 });
+  } catch (err) { $('aiPasteMsg').textContent = err.message; $('aiPasteMsg').className = 'small bad'; }
+});
 
 /** Photo pixel size (m) of a photo, for sizing crops. */
 function photoGsd(id) {

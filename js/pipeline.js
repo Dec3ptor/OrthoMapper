@@ -5,9 +5,10 @@ import { parseLog } from './logs.js';
 import { buildDataset, computeFootprints, findPairs, enabledImages, pairMap, aglOf } from './dataset.js';
 import { Pool, mapLimit } from './pool.js';
 import { TileStore } from './tiles.js';
-import { LocalFrame, zoomForGsd, lonLatToPx, pxToLonLat, mercPixelSize, clipConvex, polygonAreaXY } from './geo.js';
+import { LocalFrame, zoomForGsd, lonLatToPx, pxToLonLat, mercPixelSize, clipConvex, polygonAreaXY, haversine, utmZone } from './geo.js';
 import { project, validR2, triangulate, pixelToSurface } from './camera.js';
-import { parseGcpFile, resolveGcps, writeOdmGcpList } from './gcp.js';
+import { parseGcpFile, resolveGcps, writeOdmGcpList, gcpAgreement } from './gcp.js';
+import { gcpBrief } from './brief.js';
 import { heightFn, subSurface } from './surface.js';
 import { subSeams, seamShare } from './seams.js';
 import { analyse } from './analysis.js';
@@ -233,6 +234,8 @@ export class Project {
     ds.groundZ = r.groundZ;
     this.recon = r;
     this.log(`Aligned ${r.aligned} of ${ims.length} photos, reprojection error ${r.rms.toFixed(2)} px; GPS corrections median ${r.gpsResidualMedian.toFixed(1)} m.`, r.unconnected ? 'warn' : 'ok');
+    const A = r.gcp && gcpAgreement(r.gcp.before, this.rtkShare(), r.gcp.geom);
+    if (A) for (const n of A.notes) this.log(`Ground control check: ${n.text}`, n.level === 'warn' ? 'warn' : n.level === 'good' ? 'ok' : 'info');
     this.event('aligned', { points: r.points });
     this.stage = 'aligned';
     return r;
@@ -738,19 +741,24 @@ export class Project {
   // ---------------- ground control points ----------------
 
   /** Read a GCP file (the photos must be loaded). Marks already made for points of the same name are kept. */
-  async loadGcps(file) {
-    const parsed = parseGcpFile(await file.text());
+  async loadGcps(file) { return this.loadGcpText(await file.text(), file.name); }
+
+  /** GCPs from the text of a GCP file (loaded, or pasted from an AI chat). Marks are kept by point name. */
+  loadGcpText(text, name = 'GCP file') {
+    const parsed = parseGcpFile(text);
     if (!parsed.points.length) throw new Error(parsed.warnings[0] || 'No points found in the GCP file.');
     this.gcpParsed = parsed;
-    this.gcpFileName = file.name;
+    this.gcpFileName = name;
+    this.gcpText = String(text).slice(0, 200000);
     this.gcpOverride = null;
-    this.resolveGcps();
-    for (const w of parsed.warnings.slice(0, 3)) this.log(`${file.name}: ${w}`, 'warn');
+    this.resolveGcps(null, true);
+    for (const w of parsed.warnings.slice(0, 3)) this.log(`${name}: ${w}`, 'warn');
     return this.gcps;
   }
 
-  /** Work out (or set: override { epsg, order }) the GCP file's coordinate system. */
-  resolveGcps(override = this.gcpOverride) {
+  /** Work out (or set: override { epsg, order }) the GCP file's coordinate system. fresh: a new file,
+   *  whose control/check column (if any) wins over the choices made for the last one. */
+  resolveGcps(override = this.gcpOverride, fresh = false) {
     if (!this.gcpParsed || !this.ds) return;
     const ims = this.ds.images.filter((im) => im.meta.lat != null);
     const near = [median(ims.map((im) => im.meta.lat)), median(ims.map((im) => im.meta.lon))];
@@ -768,13 +776,71 @@ export class Project {
         if (id == null) { unknown++; continue; }
         m.set(id, [mk.u, mk.v]); marks++;
       }
-      return { id: k, name: p.name, lat: p.lat, lon: p.lon, h: p.h, check: prev?.check ?? false, marks: m };
+      const check = fresh && p.check != null ? p.check : prev?.check ?? p.check ?? false;
+      return { id: k, name: p.name, lat: p.lat, lon: p.lon, h: p.h, a: p.a, b: p.b, c: p.c, check, marks: m };
     });
     this.gcpCrs = { name: r.crs.name, epsg: r.crs.epsg, order: r.order, guessed: r.guessed, distance: r.distance };
     const axes = { latlon: 'latitude, longitude', lonlat: 'longitude, latitude', en: 'easting, northing', ne: 'northing, easting' }[r.order];
     this.log(`Ground control: ${this.gcps.length} point(s) in ${r.crs.name} (${axes}${r.guessed ? ', worked out from where the photos are' : ''}), median ${r.distance < 1000 ? Math.round(r.distance) + ' m' : (r.distance / 1000).toFixed(1) + ' km'} from the photos` +
       (marks ? `; ${marks} mark(s) in the photos read from the file` : '') + (unknown ? `; ${unknown} mark(s) name photos that are not loaded` : '') + '.', r.distance > 3000 ? 'warn' : 'info');
     if (r.distance > 3000) this.log('The control points are far from the photos: check the coordinate system.', 'warn');
+  }
+
+  /** Share of the usable photos that are RTK-fixed. */
+  rtkShare() {
+    const ims = (this.ds?.images || []).filter((im) => im.enabled && im.C0);
+    return ims.length ? ims.filter((im) => im.rtk === 'fixed').length / ims.length : 0;
+  }
+
+  /** Whether the last build used the current GCPs and marks. */
+  gcpResultCurrent() { return !!(this.recon?.gcp && this.alignKey && this.alignKey.endsWith('|' + this.gcpKey())); }
+
+  /** How the photos' own positions agreed with the GCPs in the last build (see gcpAgreement), or null. */
+  gcpAgreement() { return this.gcpResultCurrent() ? gcpAgreement(this.recon.gcp.before, this.rtkShare(), this.recon.gcp.geom) : null; }
+
+  /** A brief for an AI assistant about the GCPs' coordinates (Markdown). */
+  aiBrief(now = new Date()) {
+    const ds = this.ds, ims = ds.images.filter((im) => im.enabled !== false);
+    const pos = (im) => (im.mrk ? { lat: im.mrk.lat, lon: im.mrk.lon, alt: im.mrk.h } : { lat: im.meta.lat, lon: im.meta.lon, alt: im.meta.absAlt });
+    const located = ims.filter((im) => pos(im).lat != null);
+    const F = new LocalFrame(ds.frame.lat0, ds.frame.lon0, 0);
+    const en = located.map((im) => F.toENU(pos(im).lat, pos(im).lon, 0));
+    const ext = (a) => (a.length ? Math.max(...a) - Math.min(...a) : 0);
+    const times = ims.map((im) => im.meta.time).filter(Number.isFinite);
+    const q = (im) => (im.mrk ? im.mrk.q : im.meta.rtkFlag);
+    const rtk = { fixed: 0, float: 0, single: 0, none: 0, unknown: 0 };
+    for (const im of located) { const k = q(im); if (k === 50) rtk.fixed++; else if (k === 34) rtk.float++; else if (k === 16) rtk.single++; else if (k === 0) rtk.none++; else rtk.unknown++; }
+    const fixed = located.filter((im) => q(im) === 50);
+    const stdOf = (im) => (im.mrk?.std || im.meta.rtkStd || []);
+    const zone = utmZone(ds.frame.lat0, ds.frame.lon0);
+    const c = this.gcpCrs;
+    const info = {
+      now,
+      site: {
+        lat: ds.frame.lat0, lon: ds.frame.lon0, width: ext(en.map((p) => p[0])), height: ext(en.map((p) => p[1])),
+        utm: `${zone}${ds.frame.lat0 < 0 ? 'S' : 'N'} (EPSG:${ds.frame.lat0 < 0 ? 32700 + zone : 32600 + zone})`,
+        date: times.length ? new Date(Math.min(...times)).toISOString().slice(0, 10) : null,
+        cameras: [...new Set(Object.values(ds.cameras).map((cm) => cm.info?.name || cm.model).filter(Boolean))],
+        drones: [...new Set(ims.map((im) => im.meta.droneModel).filter(Boolean))],
+        photos: ims.length, located: located.length, flights: new Set(ims.map((im) => im.flight)).size,
+      },
+      positioning: {
+        mrk: located.filter((im) => im.mrk).length, xmp: located.filter((im) => !im.mrk).length, rtk,
+        std: [0, 1, 2].map((a) => median(fixed.map((im) => stdOf(im)[a]).filter(Number.isFinite))),
+        absAlt: median(located.map((im) => pos(im).alt).filter(Number.isFinite)),
+        relAlt: median(located.map((im) => im.meta.relAlt).filter(Number.isFinite)),
+        logs: (this.logs || []).map((l) => l.path || l.name).filter(Boolean),
+      },
+      photos: ims.slice().sort((a, b) => (a.meta.time || 0) - (b.meta.time || 0)).map((im) => ({ name: im.name, time: im.meta.time, lat: pos(im).lat, lon: pos(im).lon, absAlt: pos(im).alt, relAlt: im.meta.relAlt, rtk: q(im) })),
+      gcp: this.gcps.length && c ? {
+        fileName: this.gcpFileName, text: this.gcpText || '', format: this.gcpParsed?.format, order: c.order, override: !!this.gcpOverride,
+        crs: c, warnings: this.gcpParsed?.warnings || [],
+        points: this.gcps.map((g) => ({ name: g.name, a: g.a, b: g.b, c: g.c, lat: g.lat, lon: g.lon, h: g.h, check: g.check, marks: g.marks.size,
+          nearest: Math.min(...located.map((im) => haversine(g.lat, g.lon, pos(im).lat, pos(im).lon))) })),
+      } : null,
+      result: this.recon?.gcp ? { stale: !this.gcpResultCurrent(), rtkShare: this.rtkShare(), gcp: this.recon.gcp } : null,
+    };
+    return gcpBrief(info);
   }
 
   /** A GCP's surveyed position in the local frame. */

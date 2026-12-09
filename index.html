@@ -101,9 +101,12 @@
         <div class="row wrap">
           <label class="btn">Load GCP file<input type="file" id="pickGcp" accept=".txt,.csv,.tsv" hidden></label>
           <button id="btnGcpMarks" class="btn" disabled>Download marks</button>
+          <button id="btnGcpAi" class="btn" title="A brief to paste into an AI chat with your survey files, to get the coordinates converted properly">Ask an AI…</button>
         </div>
+        <p class="muted small">Not sure which coordinate system the survey is in, or how to convert it? <i>Ask an AI…</i> writes a brief to paste into an AI chat with your survey files; it sends back a file the app reads.</p>
         <div id="gcpSettings" hidden>
           <p id="gcpInfo" class="small"></p>
+          <ul id="gcpConv" class="advice" hidden></ul>
           <div class="grid2">
             <label class="field">Coordinate system <select id="gcpCrs"></select></label>
             <label class="field">Survey accuracy
@@ -111,6 +114,7 @@
             </label>
           </div>
           <div id="gcpList"></div>
+          <ul id="gcpCheck" class="advice" hidden></ul>
           <p id="gcpHint" class="muted small"></p>
         </div>
       </details>
@@ -314,5 +318,18 @@
 
 <script src="vendor/leaflet/leaflet.js"></script>
 <script type="module" src="js/app.js"></script>
+<dialog id="aiDialog" class="ai-dialog" aria-labelledby="aiTitle">
+  <div class="ai-head"><h2 id="aiTitle">Get help from an AI with the coordinates</h2><button type="button" class="ai-close" aria-label="Close" title="Close">✕</button></div>
+  <ol class="small ai-steps">
+    <li><b>Copy</b> or <b>download</b> the brief. It describes the flight, the photo positions and how the app read your GCP file.</li>
+    <li>Open an AI chat (Claude, ChatGPT or similar), paste the brief, and attach your survey files: the GCP list, the survey or job report, the base station or NTRIP details, and anything else that names a coordinate system.</li>
+    <li>It sends back the points as latitude/longitude in a CSV. Paste that below, or save it and use <i>Load GCP file</i>. Marks you made in the photos are kept by point name.</li>
+  </ol>
+  <div class="row wrap"><button type="button" class="btn primary" id="aiCopy">Copy brief</button><button type="button" class="btn" id="aiDownload">Download brief</button><span id="aiSize" class="muted small"></span></div>
+  <details class="ai-preview"><summary class="small">Show the brief</summary><textarea id="aiText" readonly rows="12" aria-label="The brief"></textarea></details>
+  <label class="field ai-paste">The AI's file<textarea id="aiPaste" rows="6" spellcheck="false" placeholder="name,lat,lon,height,type&#10;GCP1,51.50123456,-0.12345678,12.345,control"></textarea></label>
+  <div class="row wrap"><button type="button" class="btn primary" id="aiUse" disabled>Use these points</button><span id="aiPasteMsg" class="small"></span></div>
+  <p class="muted small">The brief contains the site's location and the photo positions. Nothing leaves this device unless you paste or upload it somewhere.</p>
+</dialog>
 </body>
 </html>

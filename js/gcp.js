@@ -14,8 +14,9 @@ const num = (s) => { const v = Number(String(s).trim().replace(/^\+/, '')); retu
  *  - A table (comma, semicolon, tab or space separated), with or without a header row: a name, then
  *    two horizontal coordinates and a height. Header words (lat/lon/easting/northing/x/y/z/elevation…)
  *    say which column is which; otherwise the order is worked out from where the photos are.
- * Returns { format, crs: { epsg, name } | null, order, points: [{ name, a, b, c, marks: [{ image, u, v }] }], warnings }.
- * a, b, c are the file's values (order says what a and b are, when known).
+ * Returns { format, crs: { epsg, name } | null, order, points: [{ name, a, b, c, check?, marks: [{ image, u, v }] }], warnings }.
+ * a, b, c are the file's values (order says what a and b are, when known); check is set when a
+ * type/role column says control or check.
  */
 export function parseGcpFile(text) {
   const lines = String(text).replace(/^﻿/, '').split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith('#'));
@@ -37,7 +38,7 @@ export function parseGcpFile(text) {
   const sep = /\t/.test(lines[0]) ? /\t/ : /;/.test(lines[0]) && !/,\d/.test(lines[0]) ? /;/ : /,/.test(lines[0]) ? /,/ : /\s+/;
   const rows = lines.map((l) => l.split(sep).map((x) => x.trim().replace(/^"(.*)"$/, '$1')));
   const isHeader = rows[0].filter((x) => num(x) == null).length >= 2;
-  let cols = null, order = null, crs = null;
+  let cols = null, order = null, crs = null, roleCol = -1;
   const warnings = [];
   if (isHeader) {
     const h = rows[0].map((x) => x.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim());
@@ -49,6 +50,7 @@ export function parseGcpFile(text) {
     if (lat >= 0 && lon >= 0) { cols = [lat, lon]; order = 'latlon'; }
     else if (east >= 0 && north >= 0) { cols = [east, north]; order = 'en'; }
     if (cols) cols = [name, ...cols, hgt];
+    roleCol = h.findIndex((x) => /^(type|role|use|usage|kind|purpose|check|control check)$/.test(x));
     const epsgCol = h.findIndex((x) => /epsg|crs|datum|projection/.test(x));
     if (epsgCol >= 0) crs = parseCrs(rows[1]?.[epsgCol] || '');
     for (const x of rows[0]) crs ??= parseCrs(x);
@@ -68,7 +70,9 @@ export function parseGcpFile(text) {
   body.forEach((r, k) => {
     const a = num(r[cols[1]]), b = num(r[cols[2]]), c = cols[3] >= 0 ? num(r[cols[3]]) : 0;
     if (a == null || b == null) { if (r.some((x) => x)) warnings.push(`Line ${k + 1 + (isHeader ? 1 : 0)} skipped: no coordinates.`); return; }
-    points.push({ name: (cols[0] >= 0 && r[cols[0]]) || `GCP ${points.length + 1}`, a, b, c: c ?? 0, marks: [] });
+    const pt = { name: (cols[0] >= 0 && r[cols[0]]) || `GCP ${points.length + 1}`, a, b, c: c ?? 0, marks: [] };
+    if (roleCol >= 0) pt.check = /^(check|cp|chk|check ?point|checkpoint|ck|yes|y|true|1)$/i.test(String(r[roleCol] || '').trim());
+    points.push(pt);
   });
   if (cols[3] < 0) warnings.push('No height column: heights set to 0, so only the horizontal position is used.');
   return { format: 'table', crs, order, points, warnings, noHeight: cols[3] < 0 };
@@ -272,6 +276,117 @@ export function writeOdmGcpList(gcps, nameOf) {
     out.push([g.lon.toFixed(9), g.lat.toFixed(9), (+g.h).toFixed(4), u.toFixed(2), v.toFixed(2), nameOf(id), g.name.replace(/\s+/g, '_')].join(' '));
   }
   return out.join('\n') + '\n';
+}
+
+/** "1.84 m south-west" for a horizontal vector (east, north) in metres. */
+export function compass(e, n) {
+  const names = ['north', 'north-east', 'east', 'south-east', 'south', 'south-west', 'west', 'north-west'];
+  const az = (Math.atan2(e, n) * 180) / Math.PI;
+  return names[((Math.round(az / 45) % 8) + 8) % 8];
+}
+const fmtM = (v) => (Math.abs(v) < 1 ? `${(v * 100).toFixed(Math.abs(v) < 0.1 ? 1 : 0)} cm` : `${v.toFixed(2)} m`);
+
+/**
+ * Scale and turn between two sets of horizontal positions (a 2D similarity, src → dst), with how
+ * sure they are: sigma is the relative uncertainty of the scale (and of the turn, in radians) from
+ * the leftover differences. Needs three or more points.
+ */
+function helmert2D(src, dst) {
+  const n = src.length;
+  if (n < 3) return null;
+  const mid = (A, i) => A.reduce((s, x) => s + x[i], 0) / n;
+  const s0 = [mid(src, 0), mid(src, 1)], d0 = [mid(dst, 0), mid(dst, 1)];
+  const P = src.map((x) => [x[0] - s0[0], x[1] - s0[1]]), Q = dst.map((x) => [x[0] - d0[0], x[1] - d0[1]]);
+  let pp = 0, a = 0, b = 0;
+  for (let i = 0; i < n; i++) {
+    pp += P[i][0] ** 2 + P[i][1] ** 2;
+    a += P[i][0] * Q[i][0] + P[i][1] * Q[i][1];
+    b += P[i][0] * Q[i][1] - P[i][1] * Q[i][0];
+  }
+  if (!(pp > 1e-6)) return null;
+  a /= pp; b /= pp;
+  let ss = 0;
+  for (let i = 0; i < n; i++) ss += (Q[i][0] - a * P[i][0] + b * P[i][1]) ** 2 + (Q[i][1] - b * P[i][0] - a * P[i][1]) ** 2;
+  return { s: Math.hypot(a, b), angle: Math.atan2(b, a), sigma: Math.sqrt(ss / (2 * n - 4 || 1)) / Math.sqrt(pp), size: Math.max(...P.map((p) => Math.hypot(p[0], p[1]))) };
+}
+
+// How far the lens alone can move the photos' ground before the GCPs join, as a share of the flying
+// height. Straight-down photos of flat ground can't pin the focal length (that moves heights: the
+// usual reason RTK-only heights are off by a few tenths) or, for a lens worked out from the photos,
+// its centre (that moves everything sideways) and its distortion (that can shrink or stretch the
+// ground against the cameras by a few tenths of a percent). A factory calibration (DJI DewarpData)
+// fixes all but the focal length, which moves heights only.
+const LENS = { calibrated: { xy: 0.002, z: 0.005, scale: 200e-6 }, self: { xy: 0.015, z: 0.02, scale: 5000e-6 } };
+
+/**
+ * How the photos' own positions agree with the surveyed points, measured before the points moved the
+ * photos. before: [{ name, check, d: [east, north, up] (where the photos put the point minus its
+ * surveyed position, m), X: surveyed position (local east/north/up, m) }]. rtk: share of RTK-fixed photos.
+ * geom: { agl: flying height above the points (m), calibrated: lens from a factory calibration }.
+ * Returns { n, rtk, shift: survey minus photos [e, n, u], spread: { xy, z }, worst, scalePpm, turnDeg,
+ * size, lens: { xy, z (m), ppm } (what the lens alone could account for), notes: [{ level: 'good'|'info'|'warn', text }] },
+ * or null with no points.
+ */
+export function gcpAgreement(before, rtk = 0, geom = null) {
+  const pts = (before || []).filter((p) => p && p.d);
+  const n = pts.length;
+  if (!n) return null;
+  const isRtk = rtk >= 0.5;
+  const mean = [0, 1, 2].map((a) => pts.reduce((s, p) => s + p.d[a], 0) / n);
+  const res = pts.map((p) => ({ p, e: p.d[0] - mean[0], n: p.d[1] - mean[1], u: p.d[2] - mean[2] }));
+  const spread = { xy: Math.sqrt(res.reduce((s, r) => s + r.e ** 2 + r.n ** 2, 0) / n), z: Math.sqrt(res.reduce((s, r) => s + r.u ** 2, 0) / n) };
+  const worst = res.reduce((w, r) => (Math.hypot(r.e, r.n) > Math.hypot(w.e, w.n) ? r : w), res[0]);
+  const shift = [-mean[0], -mean[1], -mean[2]];
+  const h = Math.hypot(shift[0], shift[1]);
+  const agl = geom?.agl > 0 ? geom.agl : 0;
+  const L = LENS[geom?.calibrated ? 'calibrated' : 'self'];
+  const lens = { xy: agl * L.xy, z: agl * L.z, ppm: geom ? L.scale * 1e6 : 0 };
+  // scale and turn of the survey against the photos (horizontal; three or more points spread out),
+  // reported when they stand out from the point-to-point differences
+  let scalePpm = null, turnDeg = null, size = 0, scaleSure = false, turnSure = false;
+  const H = pts.every((p) => p.X) ? helmert2D(pts.map((p) => p.X), pts.map((p) => [p.X[0] + p.d[0], p.X[1] + p.d[1]])) : null;
+  if (H) {
+    size = H.size;
+    scalePpm = (1 / H.s - 1) * 1e6;
+    turnDeg = (-H.angle * 180) / Math.PI; // the survey against the photos, anticlockwise positive
+    scaleSure = n >= 4 && Math.abs(H.s - 1) > 3 * H.sigma;
+    turnSure = n >= 4 && Math.abs(H.angle) > 3 * H.sigma;
+  }
+  const tol = isRtk ? { xy: 0.1, spread: 0.08, z: 0.15, warp: 0.03 } : { xy: 10, spread: 1.5, z: 5, warp: 1 };
+  const src = isRtk ? 'the RTK photo positions' : "the drone's GPS";
+  const lensWhy = geom?.calibrated ? 'the focal length' : 'the lens';
+  const notes = [];
+  if (isRtk) {
+    if (h > Math.max(tol.xy, lens.xy)) {
+      notes.push({ level: 'warn', text: `The GCPs are ${fmtM(h)} ${compass(shift[0], shift[1])} of where the RTK photos put the targets` +
+        (n > 1 && spread.xy < Math.max(tol.spread, h / 4) ? `, by about the same at every point (within ${fmtM(spread.xy)})` : '') +
+        '. RTK photos and a correct survey normally agree to a few centimetres. A shift that is the same everywhere usually means the GCP coordinates are in a different coordinate system or datum from the drone\'s RTK (for example converted with an approximate formula, or between ETRS89, NAD83 or GDA and WGS 84), or the RTK base station was set up on a wrong position. The map follows the GCPs.' });
+    } else if (h > tol.xy) {
+      notes.push({ level: 'info', text: `The GCPs are ${fmtM(h)} ${compass(shift[0], shift[1])} of where the RTK photos put the targets. That is within what ${lensWhy} alone can account for at this flying height (up to about ${fmtM(lens.xy)}: straight-down photos of flat ground can't pin it exactly), so it doesn't show a problem with the coordinates by itself. A small datum difference is possible too (ETRS89 and WGS 84 are now about 0.9 m apart). The map follows the GCPs.` });
+    } else notes.push({ level: 'good', text: `The GCPs and the RTK photo positions agree: ${fmtM(h)} apart on average${n > 1 ? `, ${fmtM(spread.xy)} point to point` : ''}.` });
+  } else if (h > tol.xy) {
+    notes.push({ level: 'warn', text: `The GCPs are ${fmtM(h)} ${compass(shift[0], shift[1])} of where the drone's GPS puts the targets: more than a drone's GPS is usually out (1–5 m). Check the coordinate system of the GCP file.` });
+  } else notes.push({ level: 'info', text: `The drone's GPS put the targets ${fmtM(h)} from the GCPs, which is normal without RTK; the GCPs correct it.` });
+  if (n >= 2 && spread.xy > Math.max(tol.spread, h / 4)) {
+    notes.push({ level: 'warn', text: `The points disagree with each other by ${fmtM(spread.xy)} (compared with ${src}): ${worst.p.name} is furthest out, by ${fmtM(Math.hypot(worst.e, worst.n))}. Check it is marked on the right target in each photo, and that its name and coordinates match the survey.` });
+  }
+  if (scaleSure && Math.abs(scalePpm) > Math.max(100, lens.ppm) && Math.abs(scalePpm) * 1e-6 * size > tol.warp) {
+    notes.push({ level: 'warn', text: `The survey puts the points ${Math.abs(scalePpm).toFixed(0)} parts per million (${(Math.abs(scalePpm) / 1e4).toFixed(3)}%) ${scalePpm > 0 ? 'further apart' : 'closer together'} than ${src} does. A difference like this often means site ("ground") coordinates rather than projected grid coordinates, or a scale factor applied twice.` });
+  }
+  if (turnSure && Math.abs(turnDeg) > 0.05 && (Math.abs(turnDeg) * Math.PI) / 180 * size > tol.warp) {
+    notes.push({ level: 'warn', text: `The survey is turned ${Math.abs(turnDeg).toFixed(2)}° ${turnDeg > 0 ? 'anticlockwise' : 'clockwise'} against ${src}. Check the axis order (easting/northing) and the coordinate system.` });
+  }
+  const z = Math.abs(shift[2]), above = shift[2] > 0 ? 'above' : 'below';
+  const photoH = isRtk ? 'the RTK photo heights' : "the drone's GPS heights";
+  if (z > (isRtk ? Math.max(tol.z, lens.z) : tol.z)) {
+    const same = n === 1 || spread.z < Math.max(tol.z, z / 4);
+    notes.push(same
+      ? { level: 'info', text: `The GCP heights are ${fmtM(z)} ${above} ${photoH}${n > 1 ? ' at every point' : ''}. ${isRtk ? (z > 2 ? 'That is usually two height systems (for example above sea level and above the ellipsoid) and is expected.' : 'That may be two height systems (for example a geoid model applied on one side only), or the RTK base height.') : 'GPS heights are often this far out.'} The map's heights follow the GCPs.` }
+      : { level: 'warn', text: `The GCP heights disagree with ${src} by different amounts at different points (${fmtM(spread.z)} spread). Check the heights in the survey file are all in one height system.` });
+  } else if (isRtk && z > tol.z) {
+    notes.push({ level: 'info', text: `The GCP heights are ${fmtM(z)} ${above} ${photoH}. That is within what the focal length alone can account for at this flying height (up to about ${fmtM(lens.z)}; it is the usual reason RTK-only heights are a few tenths out), so it may not be the survey. The map's heights follow the GCPs.` });
+  }
+  return { n, rtk: isRtk, shift, spread, worst: { name: worst.p.name, e: worst.e, n: worst.n }, scalePpm, turnDeg, scaleSure, turnSure, size, agl, lens, notes };
 }
 
 /** UTM easting/northing of a point, for showing GCP errors in metres. */

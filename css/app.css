@@ -241,3 +241,16 @@ details > summary { margin: 6px 0; }
   .pick-panel.tool-panel { max-height: 56%; }
   .mvals { grid-template-columns: 1fr 1fr; }
 }
+
+/* Ask an AI: the brief to copy, and the file to paste back */
+.ai-dialog { width: min(640px, calc(100vw - 24px)); max-height: calc(100vh - 24px); border: none; border-radius: 14px; padding: 14px 16px 12px; box-shadow: 0 12px 40px rgba(0,0,0,.35); color: var(--ink, #10262b); }
+.ai-dialog::backdrop { background: rgba(8, 24, 28, .45); }
+.ai-dialog .ai-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.ai-dialog h2 { font-size: 17px; margin: 0; }
+.ai-dialog .ai-close { background: none; border: none; font-size: 18px; padding: 4px 8px; cursor: pointer; }
+.ai-dialog .ai-steps { padding-left: 20px; margin: 8px 0 10px; display: flex; flex-direction: column; gap: 4px; }
+.ai-dialog textarea { width: 100%; box-sizing: border-box; font: 12px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; border: 1px solid var(--line); border-radius: 8px; padding: 6px 8px; resize: vertical; }
+.ai-dialog .ai-preview { margin: 8px 0; }
+.ai-dialog .ai-paste { display: block; margin-top: 6px; }
+.ai-dialog #aiPasteMsg.bad { color: var(--bad); } .ai-dialog #aiPasteMsg.ok { color: var(--good); }
+#gcpConv, #gcpCheck { margin: 8px 0; }

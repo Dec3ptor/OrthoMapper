@@ -85,6 +85,19 @@ export function reconstruct(ds, kps, pairs, opts = {}) {
   const gcps = (opts.gcps || []).filter((g) => g.obs.filter((o) => camOf.has(o.id)).length >= 2);
   let gcpT = null;
   if (opts.gcps?.length && !gcps.length) log('Ground control: no point is marked in two or more aligned photos, so none is used.');
+  // where the photos' own positions (GPS or RTK) put each point, before the points move the block:
+  // the difference from the survey shows whether the two agree (a shift that is the same at every
+  // point is a coordinate system or datum mismatch; differences that vary point to point are marks)
+  const before = gcps.map((g) => {
+    const t = triangulateGcp(g, camOf, cams, intr);
+    return t && { name: g.name, check: !!g.check, d: [t.X[0] - g.X[0], t.X[1] - g.X[1], t.X[2] - g.X[2]], X: g.X };
+  }).filter(Boolean);
+  // flying height above the targets and whether the lens came calibrated: straight-down photos of
+  // flat ground can't pin a lens, so these set how far the photos' ground can be off on its own
+  const geom = before.length ? {
+    agl: median(cams.map((c) => c.C[2])) - median(before.map((b) => b.X[2] + b.d[2])),
+    calibrated: keys.every((k) => ds.cameras[k].calibrated),
+  } : null;
   if (gcps.length) gcpT = fitToControl(Pba, cams, camOf, intr, gcps, log);
   const fin = stage('Final adjustment', (x) => allFree[intr.indexOf(x)], gcpT ? 40 : 30, 0.65, 0.95);
 
@@ -116,6 +129,8 @@ export function reconstruct(ds, kps, pairs, opts = {}) {
     const rmsOf = (check, f) => { const r = rows.filter((x) => x.check === check && x.d); return r.length ? Math.sqrt(r.reduce((s, x) => s + f(x.d), 0) / r.length) : null; };
     gcp = {
       transform: gcpT && { kind: gcpT.kind, shift: gcpT.t, angle: simAngle(gcpT), scale: gcpT.s },
+      before,
+      geom,
       points: rows,
       control: { n: rows.filter((x) => !x.check && x.d).length, xy: rmsOf(false, (d) => d[0] ** 2 + d[1] ** 2), z: rmsOf(false, (d) => d[2] ** 2) },
       check: { n: rows.filter((x) => x.check && x.d).length, xy: rmsOf(true, (d) => d[0] ** 2 + d[1] ** 2), z: rmsOf(true, (d) => d[2] ** 2) },

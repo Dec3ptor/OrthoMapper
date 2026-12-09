@@ -221,7 +221,7 @@ ${row('Area covered', s.area ? `${(s.area / 10000).toFixed(2)} ha` : '–')}${ro
 ${row('Side overlap (median)', a?.overlap.side != null ? `${Math.round(a.overlap.side * 100)}%` : '–')}${row('Photos per ground point (median)', a?.coverage.median ?? '–')}</table>
 <h2>Recommendations</h2><ul>${(a?.advice || []).map((x) => `<li class="${x.level}">${esc(x.text)}</li>`).join('')}</ul>
 ${r ? `<h2>Alignment</h2><table>${row('Aligned photos', `${r.aligned} of ${s.usable}`)}${row('Reprojection error (RMS)', `${r.rms.toFixed(2)} px`)}${row('Tie points', r.tracks?.tracks?.toLocaleString?.() ?? '')}${row('GPS correction (median)', `${r.gpsResidualMedian.toFixed(2)} m`)}${row('Lens model', (r.intrinsics || []).map((k) => `${k.key}: f=${k.K.f.toFixed(1)} px, k1=${k.K.k1.toFixed(4)}, k2=${k.K.k2.toFixed(4)}`).join(' | '))}</table>` : ''}
-${r?.gcp ? gcpTable(r.gcp, esc) : ''}
+${r?.gcp ? gcpTable(r.gcp, esc, project.gcpAgreement?.()) : ''}
 ${project.measureReport ? project.measureReport() : ''}
 ${m ? `<h2>Map</h2><table>${row('Zoom level', m.z)}${row('Map pixel size', `${(m.pixel * 100).toFixed(2)} cm`)}${row('Quality preset', m.preset)}${row('Tiles', project.store.count)}</table>` : ''}
 ${flagged ? `<h2>Flagged photos</h2><table>${flagged}</table>` : ''}
@@ -231,13 +231,14 @@ ${flagged ? `<h2>Flagged photos</h2><table>${flagged}</table>` : ''}
 }
 
 /** The ground control section of the report. */
-function gcpTable(G, esc) {
+function gcpTable(G, esc, A = null) {
   const cm = (v) => (v == null ? '–' : (v * 100).toFixed(1));
   const rows = G.points.map((p) => `<tr><td>${esc(p.name)}</td><td>${p.check ? 'check' : 'control'}</td><td>${p.n}</td>` +
     (p.d ? `<td>${cm(p.d[0])}</td><td>${cm(p.d[1])}</td><td>${cm(p.d[2])}</td><td>${cm(Math.hypot(p.d[0], p.d[1]))}</td><td>${p.rms.toFixed(2)}</td>` : '<td colspan="5">not marked in two aligned photos</td>') + '</tr>').join('');
   const sum = (x, label) => (x.n ? `<p>${label}: ${cm(x.xy)} cm horizontal, ${cm(x.z)} cm vertical (RMS of ${x.n}).</p>` : '');
   const T = G.transform;
-  return `<h2>Ground control</h2>${sum(G.control, 'Control points')}${sum(G.check, 'Check points (not used to place the map)')}` +
+  const agree = A ? `<p>Before the control points were used, the photos were placed by ${A.rtk ? 'their RTK positions' : 'their GPS'}. Compared with the survey:</p><ul>${A.notes.map((n) => `<li class="${n.level === 'good' ? 'ok' : n.level}">${esc(n.text)}</li>`).join('')}</ul>` : '';
+  return `<h2>Ground control</h2>${sum(G.control, 'Control points')}${sum(G.check, 'Check points (not used to place the map)')}${agree}` +
     (T ? `<p>The photos were moved ${Math.hypot(T.shift[0], T.shift[1]).toFixed(2)} m sideways and ${T.shift[2].toFixed(2)} m up/down onto the control points${T.kind === 'similarity' ? `, turned ${T.angle.toFixed(2)}°, scale ${((T.scale - 1) * 100).toFixed(2)}%` : ''}.</p>` : '') +
     `<table><tr><th>Point</th><th>Use</th><th>Photos</th><th>East (cm)</th><th>North (cm)</th><th>Up (cm)</th><th>Horizontal (cm)</th><th>Marks (px RMS)</th></tr>${rows}</table>` +
     '<p>Errors are where the marks in the aligned photos put each point, minus its surveyed position.</p>';
