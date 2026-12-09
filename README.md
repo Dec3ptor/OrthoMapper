@@ -15,10 +15,12 @@ computer: there is no server, and the page works offline once it has loaded.
    exposure, flight lines, front/side overlap and how many photos see each spot. It flags problem photos
    (you can switch any photo off) and says what to change next time.
 3. Choose a quality and *Build map*. The photos are aligned (feature matching and bundle adjustment
-   with GPS and gimbal data as priors), a surface model is built from the tie points, brightness is
-   balanced between photos, and the map is rendered into tiles you can explore right away.
+   with GPS and gimbal data as priors), a surface model is built from the tie points (or, optionally,
+   a dense surface measured from the photos), brightness is balanced between photos, and the map is
+   rendered into tiles you can explore right away.
 4. Export: GeoTIFF (tiled, Deflate, with overviews; BigTIFF when large), PNG with world file, KMZ for
-   Google Earth, DSM (float32 GeoTIFF, UTM), XYZ tile ZIP, camera CSV and an HTML report.
+   Google Earth, DSM (float32 GeoTIFF, UTM), point cloud (LAS, UTM), XYZ tile ZIP, camera CSV and an
+   HTML report.
 
 | Quality  | Map pixel                      | Model             | Seams                          | Tiles       |
 |----------|--------------------------------|-------------------|--------------------------------|-------------|
@@ -143,15 +145,49 @@ Zooming past the finest level does not stretch tiles: the viewer resamples the s
 tile edges (bicubic, or nearest-neighbour with *Show pixels when zoomed in*), so there are no tile seams
 or blurry borders at any magnification.
 
+**Dense point cloud and true ortho.** By default the map is drawn on a smooth surface from the tie
+points (a few thousand), so things that stand up from the ground (walls, kerbs, fences, roof edges,
+trees) can lean, double up or break where one photo hands over to the next. *Dense point cloud*
+measures a height for every few photo pixels instead, by comparing small patches of the photos that
+overlap there at a range of heights (a plane sweep, coarse to fine), and the map is drawn on that:
+
+- **Density**: *Low*, *Medium*, *High* or *Ultra* measure a height every 8, 4, 2 or 1 photo pixels
+  (on a typical 2–3 cm flight: about 20, 10, 5 and 2.5 cm). Each step up is about four times the work.
+  On a phone, or when the grid would not fit in memory, the app picks a coarser cell and says so.
+- **Point filtering**: which heights are kept. *Moderate* keeps those that at least three photos
+  agree on clearly; *Mild* also keeps weaker matches and spots only two photos see (on the Brighton
+  Beach test set about twice the points: more of trees and grass, with some noise); *Aggressive*
+  keeps only the clearest. Heights are never kept where the ground has no texture (water, deep
+  shadow, smooth paint) or where several heights fit equally well (a straight edge along the flight
+  line). The surface the map is drawn on fills those places in from around them, falls back to the
+  tie-point surface where little was measured, and smooths tree crowns more than ground and roofs.
+- **Draw the map on**: the dense surface (the default), or still the tie-point surface. The dense
+  surface keeps walls, kerbs, fences and roof edges straight across seams. In woodland, where the
+  photos can't measure many crowns, the tie-point surface can give a smoother map. Either way, the
+  dense heights are used for measuring, the elevation model and the point cloud.
+- **True ortho** (on by default when the map is drawn on the dense surface): each spot of the map is taken only from photos
+  that see the ground there, not the side of a building or tree standing in front of it. Only
+  heights the photos measured reliably (roofs, walls, solid crowns) count as hiding the ground, and
+  hidden patches under about 75 cm across are ignored, so noise in the surface doesn't flip photos.
+
+The point cloud is exported as LAS 1.2 (point format 2, with colour; the match score is in the user
+data byte) in the map's UTM zone, heights as for the DSM, and the DSM export then uses the dense
+heights. With the dense cloud off, the LAS holds the tie points. On the Brighton Beach test set (18
+photos) *Medium* takes about a minute on a computer's CPU, on 6.7 cm cells: about 480,000 points
+with *Moderate* filtering and 1.2 million with *Mild*. On a phone (emulated), *Low* with *Mild* gave
+295,000 points in 45 s. The dense surface is kept between builds while the alignment, density and filtering stay the
+same.
+
 **GPU or CPU.** *Advanced → Processing* chooses where the heavy work runs. *Auto* (the default) uses
 the graphics processor through WebGPU when the browser offers one (Chrome and Edge on computers and
 Android, Safari 26 on iPhone, iPad and Mac), and the CPU otherwise; *GPU* and *CPU only* force one.
-The note under it says which GPU was found. The GPU currently draws the map (warping each photo onto
-the surface, the seams, feathering and multi-band blending), which is most of a build's drawing time;
-it gives the same map as the CPU (colours within a level or two, from rounding). If the GPU can't take
-a block (too many photos reach it, out of GPU memory, or the GPU stops), that block and the rest of
-the build go on the CPU and the log says so. Auto stays on the CPU in low-memory mode and when the only
-"GPU" is a software stand-in, which is slower than the CPU code.
+The note under it says which GPU was found. The GPU matches the photos (the patch comparisons behind
+the tie points), measures the dense surface, and draws the map (warping each photo onto the surface,
+the seams, feathering and multi-band blending): most of a build's time. It gives the same results as
+the CPU (the same tie points and heights, and colours within a level or two, from rounding). If the
+GPU can't take a piece of work (too many photos reach a block, out of GPU memory, or the GPU stops),
+that piece and the rest of that step go on the CPU and the log says so. Auto stays on the CPU in
+low-memory mode and when the only "GPU" is a software stand-in, which is slower than the CPU code.
 
 **Measure and analyse.** After a build, the ruler button at the top left of the map (or *Measure
 and analyse* in the side panel) opens the tools. Tap the map to place points; drag a point to move it,
@@ -179,10 +215,11 @@ any of them, at a chosen interval or one picked to suit the site, with every fif
 saved as DXF (3D polylines, in the map's UTM zone or the GCPs' projection) or GeoJSON.
 
 Heights are relative to the take-off point, or in the GCPs' height system when the map uses GCPs.
-They come from the surface model, which is built from the tie points (on the Brighton Beach test set
-at High, about 8,600 points on a 3.2 m grid), so mounds, banks, buildings and slopes show, but small
-things such as kerbs, pipes and posts do not. Standard smooths the ground more, and Draft treats it
-as flat, so only lengths and areas are offered there.
+They come from the surface model. Built from the tie points (on the Brighton Beach test set at High,
+about 8,600 points on a 3.2 m grid), it shows mounds, banks, buildings and slopes, but not small
+things such as kerbs, pipes and posts; with a dense point cloud those show too, down to a few cells
+across. Standard smooths the tie-point surface more, and Draft treats the ground as flat, so without a
+dense cloud only lengths and areas are offered there.
 
 **Survey plans and QGIS.** *Survey plan* (first in the exports) draws the map as an engineering
 sheet. It is in a survey grid, not Web Mercator: the GCPs' projection when the map uses GCPs (British
@@ -305,9 +342,9 @@ waypoint limit, battery). The *Custom* profile covers other cameras.
 
 ## Notes and limitations
 
-- **Coordinates**: map tiles and the GeoTIFF/PNG use Web Mercator (EPSG:3857). The DSM is a UTM
-  GeoTIFF with heights relative to the take-off point, or GPS altitude when the photos lack relative
-  altitude. With GCPs, DSM heights are in the GCPs' height system (whatever datum or geoid the survey
+- **Coordinates**: map tiles and the GeoTIFF/PNG use Web Mercator (EPSG:3857). The DSM and the LAS
+  point cloud are in UTM (WGS 84, EPSG:326xx/327xx, written into the files) with heights relative to
+  the take-off point, or GPS altitude when the photos lack relative altitude. With GCPs, DSM heights are in the GCPs' height system (whatever datum or geoid the survey
   used). The survey plan and the QGIS package are in the GCPs' projection, or UTM without GCPs. The
   photo map is resampled into that grid, and the package's tiles use the map's own pixel size or a
   coarser one, so that very large maps fit in a phone's memory.

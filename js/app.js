@@ -32,7 +32,7 @@ L.control.scale({ imperial: false, maxWidth: 160 }).addTo(map);
 const logLines = [];
 const CRUMB = 'om.buildRunning', LOWMEM = 'om.lowMem', PROC = 'om.processing'; // see crumbCheck
 // shown in each build's log and in the report after a crash, to tell which version of the app ran
-const APP_VERSION = '2026-12-09d';
+const APP_VERSION = '2026-12-09e';
 let project = newProject();
 let preset = localStorage.getItem('om.preset') || 'high';
 if (!PRESETS[preset]) preset = 'high';
@@ -645,7 +645,7 @@ $('btnCancel').addEventListener('click', () => { project.cancel(); addLog('Cance
 
 // ---- map edge and gap options (kept between visits) ----
 const MAPOPTS = 'om.mapopts';
-function mapOpts() { return { edges: $('optEdges').value, gaps: $('optGaps').value, gapColor: $('optGapColor').value, seams: $('optSeams').checked, dense: $('optDense').value, trueOrtho: $('optTrueOrtho').checked }; }
+function mapOpts() { return { edges: $('optEdges').value, gaps: $('optGaps').value, gapColor: $('optGapColor').value, seams: $('optSeams').checked, dense: $('optDense').value, filter: $('optFilter').value, drawOn: $('optDrawOn').value, trueOrtho: $('optTrueOrtho').checked }; }
 function mapOptsChanged() {
   const o = mapOpts();
   $('gapColorRow').hidden = o.gaps !== 'color';
@@ -655,12 +655,13 @@ function mapOptsChanged() {
   const px = { low: 8, medium: 4, high: 2, ultra: 1 }[o.dense];
   $('denseNote').textContent = !o.dense
     ? 'The map is drawn on a smooth surface from the tie points, so things that stand up (walls, kerbs, fences, roof edges) can lean, double or break at seams.'
-    : `Measures a height for ${px > 1 ? `every ${px} × ${px} photo pixels` : 'every photo pixel'} where the overlapping photos agree, and draws the map on that surface, so straight edges stay straight across seams. Adds a dense point cloud (LAS) and a finer elevation model to the exports.${px <= 2 ? ' Slow without a GPU.' : ''}`;
-  $('trueOrthoRow').hidden = !o.dense;
+    : `Measures a height for ${px > 1 ? `every ${px} × ${px} photo pixels` : 'every photo pixel'} where the overlapping photos agree, and (unless you choose otherwise below) draws the map on that surface, so straight edges stay straight across seams. Adds a dense point cloud (LAS) and a finer elevation model to the exports.${px <= 2 ? ' Slow without a GPU.' : ''}`;
+  $('filterRow').hidden = $('drawOnRow').hidden = !o.dense;
+  $('trueOrthoRow').hidden = !o.dense || o.drawOn === 'sparse';
   localStorage.setItem(MAPOPTS, JSON.stringify(o));
 }
-try { const o = JSON.parse(localStorage.getItem(MAPOPTS) || '{}'); if (o.edges) $('optEdges').value = o.edges; if (o.gaps) $('optGaps').value = o.gaps; if (o.gapColor) $('optGapColor').value = o.gapColor; if (o.seams === false) $('optSeams').checked = false; if (o.dense != null) $('optDense').value = o.dense; if (o.trueOrtho === false) $('optTrueOrtho').checked = false; } catch {}
-for (const id of ['optEdges', 'optGaps', 'optGapColor', 'optSeams', 'optDense', 'optTrueOrtho']) $(id).addEventListener('input', mapOptsChanged);
+try { const o = JSON.parse(localStorage.getItem(MAPOPTS) || '{}'); if (o.edges) $('optEdges').value = o.edges; if (o.gaps) $('optGaps').value = o.gaps; if (o.gapColor) $('optGapColor').value = o.gapColor; if (o.seams === false) $('optSeams').checked = false; if (o.dense != null) $('optDense').value = o.dense; if (o.trueOrtho === false) $('optTrueOrtho').checked = false; if (o.filter) $('optFilter').value = o.filter; if (o.drawOn) $('optDrawOn').value = o.drawOn; } catch {}
+for (const id of ['optEdges', 'optGaps', 'optGapColor', 'optSeams', 'optDense', 'optFilter', 'optDrawOn', 'optTrueOrtho']) $(id).addEventListener('input', mapOptsChanged);
 mapOptsChanged();
 
 // ---- processing: GPU or CPU (kept between visits) ----
@@ -702,7 +703,7 @@ async function build() {
       // let the screen show the alignment's result before the map is started
       await new Promise((r) => requestAnimationFrame(() => setTimeout(r, 0)));
     }
-    await project.densify($('optDense').value || null);
+    await project.densify($('optDense').value || null, $('optFilter').value, $('optDrawOn').value);
     const zOverride = $('zoomSel').value ? +$('zoomSel').value : undefined;
     project.renderOpts = mapOpts();
     showOrtho(project.zoomFor(preset, zOverride).z, true);

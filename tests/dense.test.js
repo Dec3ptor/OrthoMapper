@@ -51,3 +51,23 @@ test('dense surface finds the ground and a block on it', () => {
   assert.ok(errGround.length > 2000 && med(errGround) < 0.08 && p90(errGround) < 0.25, `ground: median ${med(errGround)}, p90 ${p90(errGround)} of ${errGround.length}`);
   assert.equal(r.rgb.length, job.w * job.h * 3);
 });
+
+test('dense filtering: mild keeps at least what moderate keeps, aggressive no more', () => {
+  const cams = [[0, 0, 30], [-6, 0, 30], [6, 0, 30]];
+  const views = cams.map((C, i) => ({ id: i, K, R, C, rgba: render(C), pw: K.w, ph: K.h, ox: 0, oy: 0, s: 1 }));
+  const cell = 0.15, up = 6, down = 3;
+  const base = { x0: -5, y0: -5, cell, w: 67, h: 67, levels: levelsFor(cell, up + down), up, down, surface: { plane: { a: 0, b: 0, c: 0 } } };
+  const count = (f) => denseTile({ ...base, ...f }, views).score.reduce((a, s) => a + (s > 0), 0);
+  const mild = count({ minScore: 0.3, unique: 0.02, agree: 4 }), mod = count({ minScore: 0.5, unique: 0.05, agree: 2 }), agg = count({ minScore: 0.65, unique: 0.08, agree: 1.5 });
+  assert.ok(mild >= mod && mod >= agg && agg > 0, `mild ${mild}, moderate ${mod}, aggressive ${agg}`);
+});
+
+test('blendSurface works with coarse cells (one cell per block)', async () => {
+  const { blendSurface } = await import('../js/dense.js');
+  const w = 40, h = 40, cell = 0.3, n = w * h;
+  const zfine = new Float32Array(n).fill(5), rel = new Uint8Array(n), zmeas = new Float32Array(n).fill(2), ok = new Uint8Array(n);
+  for (let k = 0; k < n; k += 2) ok[k] = 1;
+  const out = blendSurface({ w, h, cell }, zfine, rel, zmeas, ok, zfine);
+  assert.notEqual(out, zfine, 'a blended surface, not the fallback');
+  assert.ok(Math.abs(out[20 * w + 20] - 2) < 0.01, `unreliable cells follow the measurements: ${out[20 * w + 20]}`);
+});

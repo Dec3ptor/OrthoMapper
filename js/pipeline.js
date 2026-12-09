@@ -27,10 +27,39 @@ const MB = 1048576;
 const memPrep = (W, H, mw, mh) => (W * H * 8 + mw * mh * 14) / MB + 24;
 const memPair = (a, b) => ((a.w * a.h + b.w * b.h) * 6) / MB + 24;
 
-/** Dense surface densities: cell size in photo pixels. */
-export /** True ortho: the finest cell (m) of the surface photos are checked against for what hides what. */
+/**
+ * Dense point filtering: which measured heights are kept. minScore: the photos' agreement (mean
+ * NCC), unique: how far the best height must beat any other, agree: how many height steps a point
+ * may be off its neighbours, minViews: how many photos must see it (two can agree on a wrong height
+ * along an edge). Mild keeps the most (trees, grass, some noise); aggressive the fewest.
+ */
+export const FILTER = {
+  mild: { minScore: 0.3, unique: 0.02, agree: 4, minViews: 2 },
+  moderate: { minScore: 0.5, unique: 0.05, agree: 2, minViews: 3 },
+  aggressive: { minScore: 0.65, unique: 0.08, agree: 1.5, minViews: 3 },
+};
+/** Grey-scale opening of a height grid (lowest, then highest, over squares of 2r + 1): peaks narrower than that go. */
+function greyOpen(z, w, h, r) {
+  const run = (src, max) => {
+    const t = new Float32Array(w * h), o = new Float32Array(w * h), pick = max ? Math.max : Math.min;
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      let v = src[y * w + x];
+      for (let i = Math.max(0, x - r); i <= Math.min(w - 1, x + r); i++) v = pick(v, src[y * w + i]);
+      t[y * w + x] = v;
+    }
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      let v = t[y * w + x];
+      for (let j = Math.max(0, y - r); j <= Math.min(h - 1, y + r); j++) v = pick(v, t[j * w + x]);
+      o[y * w + x] = v;
+    }
+    return o;
+  };
+  return run(run(z, false), true);
+}
+/** True ortho: the finest cell (m) of the surface photos are checked against for what hides what. */
 const OCCL_CELL = 0.15;
-const DENSITY = {
+/** Dense surface densities: cell size in photo pixels. */
+export const DENSITY = {
   low: { px: 8, label: 'Low' },
   medium: { px: 4, label: 'Medium' },
   high: { px: 2, label: 'High' },
@@ -328,18 +357,26 @@ export class Project {
 
   /**
    * Dense surface and point cloud (see dense.js), after the alignment: density 'low' | 'medium' |
-   * 'high' | 'ultra' (cells of 8, 4, 2 or 1 photo pixels), or null for the tie points only. The map
-   * is then drawn on it (r.surface; the tie-point surface is kept as r.surfaceSparse). Kept between
-   * builds while the alignment and the density stay the same.
+   * 'high' | 'ultra' (cells of 8, 4, 2 or 1 photo pixels), or null for the tie points only; filter
+   * 'mild' | 'moderate' | 'aggressive' (see FILTER). The map is then drawn on it (r.surface; the
+   * tie-point surface is kept as r.surfaceSparse), or with drawOn 'sparse' still on the tie-point
+   * surface (the dense one is then only for heights and exports). Kept between builds while the
+   * alignment, the density and the filter stay the same.
    */
-  async densify(density) {
+  async densify(density, filter = 'moderate', drawOn = 'dense') {
     this.cancelled = false;
     const r = this.recon, ds = this.ds;
     if (!r.surfaceSparse) r.surfaceSparse = r.surface;
     const area = this.areaENU();
-    const key = density + '|' + JSON.stringify(area);
+    const flt = FILTER[filter] || FILTER.moderate;
+    const key = density + '|' + filter + '|' + JSON.stringify(area);
     if (!density) { r.surface = r.surfaceSparse; r.dense = null; return null; }
-    if (r.dense?.key === key) { r.surface = r.dense.surface; this.log(`Using the dense surface already made (${r.dense.label}).`); return r.dense; }
+    const onDense = drawOn !== 'sparse';
+    if (r.dense?.key === key) {
+      r.surface = onDense ? r.dense.surface : r.surfaceSparse;
+      this.log(`Using the dense surface already made (${r.dense.label})${onDense ? '' : '; the map is drawn on the tie-point surface'}.`);
+      return r.dense;
+    }
     r.surface = r.surfaceSparse; r.dense = null;
     const sparse = r.surfaceSparse;
     const ims = enabledImages(ds).filter((im) => im.aligned && im.footprint);
@@ -371,7 +408,7 @@ export class Project {
     const zmin = (sparse.zmin ?? r.groundZ) - down, zmax = (sparse.zmax ?? r.groundZ) + up;
     const info = ims.map((im) => ({ im, K: ds.cameras[im.cam].K }));
     const gpu = await this.chooseGPU();
-    this.log(`Making the dense surface (${DENSITY[density].label}): ${W.toLocaleString()} × ${H.toLocaleString()} cells of ${fmtCm(cell)}, ${nx * ny} tiles${gpu ? ` on the GPU (${gpu.name})` : ''}…`);
+    this.log(`Making the dense surface (${DENSITY[density].label}, ${filter} filtering): ${W.toLocaleString()} × ${H.toLocaleString()} cells of ${fmtCm(cell)}, ${nx * ny} tiles${gpu ? ` on the GPU (${gpu.name})` : ''}…`);
     const t0 = performance.now();
     // measured heights (the point cloud), the surface the map is drawn on, scores and colours
     const z = new Float32Array(W * H), zs = new Float32Array(W * H), rel = new Uint8Array(W * H), score = new Uint8Array(W * H), rgb = new Uint8Array(W * H * 3);
@@ -401,7 +438,7 @@ export class Project {
           sources.push({ id: d.im.id, file: this.files.get(d.im.id), sx: crop[0], sy: crop[1], sw: crop[2], sh: crop[3], dw: Math.max(8, Math.round(crop[2] * sc)), dh: Math.max(8, Math.round(crop[3] * sc)), fw: d.K.w, fh: d.K.h });
           images.push({ id: d.im.id, K: d.K, R: d.im.R, C: d.im.C });
         }
-        const job = { x0, y0, cell, w, h, levels, up, down, minScore: 0.5, surface: subSurface(sparse, x0 - 5, y0 - 5, x0 + w * cell + 5, y0 + h * cell + 5), images };
+        const job = { x0, y0, cell, w, h, levels, up, down, ...flt, surface: subSurface(sparse, x0 - 5, y0 - 5, x0 + w * cell + 5, y0 + h * cell + 5), images };
         const mem = (sources.reduce((a, s) => a + s.dw * s.dh * 6 + s.fw * s.fh * 4, 0) + w * h * 40) / MB + 24;
         const res = await this.pool.run('dense', { job, sources, gpu: !!this.gpu?.dense }, [], null, mem);
         if (res.gpuError) this.gpuFailed('the dense surface', res.gpuError);
@@ -421,14 +458,21 @@ export class Project {
       this.event('denseTile', { x0: bx0 + i0 * cell, y0: by0 + j0 * cell, x1: bx0 + (i0 + iw) * cell, y1: by0 + (j0 + jh) * cell });
     });
     this.checkCancel();
-    const zd = blendSurface({ w: W, h: H, cell }, zs, rel, z, score, zs);
+    const zd = blendSurface({ w: W, h: H, cell }, zs, rel, z, score, zs, (i, j) => hf(bx0 + i * cell, by0 + j * cell));
     zs.set(zd);
     let n = 0, zlo = Infinity, zhi = -Infinity;
     for (let k = 0; k < W * H; k++) { if (score[k]) n++; if (zs[k] < zlo) zlo = zs[k]; if (zs[k] > zhi) zhi = zs[k]; }
+    // how much of the mapped ground (the tie points' coverage) was measured
+    let seen = 0, hit = 0;
+    const cov = r.coverage ? heightFn(r.coverage) : null;
+    for (let j = 0; j < H; j += 2) for (let i = 0; i < W; i += 2) {
+      if (cov && cov(bx0 + i * cell, by0 + j * cell) < 0.5) continue;
+      seen++; if (score[j * W + i]) hit++;
+    }
     const surface = { x0: bx0, y0: by0, cell, w: W, h: H, z: zs, zmin: zlo, zmax: zhi, mode: 'dense' };
-    r.dense = { key, density, label: DENSITY[density].label, surface, z, score, rgb, n, cell };
-    r.surface = surface;
-    this.log(`Dense surface: ${n.toLocaleString()} points measured (${Math.round((100 * n) / (W * H))}% of the cells) in ${((performance.now() - t0) / 1000).toFixed(0)} s.`, 'ok');
+    r.dense = { key, density, filter, label: DENSITY[density].label, surface, z, score, rgb, rel, n, cell };
+    r.surface = onDense ? surface : r.surfaceSparse;
+    this.log(`Dense surface: ${n.toLocaleString()} points, measured on ${Math.round((100 * hit) / Math.max(1, seen))}% of the mapped ground (the rest is filled in), in ${((performance.now() - t0) / 1000).toFixed(0)} s.`, 'ok');
     this.event('dense', { n });
     return r.dense;
   }
@@ -766,17 +810,24 @@ export class Project {
     const ix0 = Math.max(0, Math.floor((sb[0] - reach - S.x0) / S.cell)), iy0 = Math.max(0, Math.floor((sb[1] - reach - S.y0) / S.cell));
     const ix1 = Math.min(S.w, Math.ceil((sb[2] + reach - S.x0) / S.cell) + 1), iy1 = Math.min(S.h, Math.ceil((sb[3] + reach - S.y0) / S.cell) + 1);
     if (ix1 - ix0 < 2 || iy1 - iy0 < 2) return null;
-    // coarser cells keep the highest point in each: the tops are what hide things
-    const f = Math.max(1, Math.round(OCCL_CELL / S.cell));
-    const w = Math.ceil((ix1 - ix0) / f), h = Math.ceil((iy1 - iy0) / f), z = new Float32Array(w * h).fill(-Infinity);
+    // coarser cells keep the highest point in each (the tops are what hide things), counting only
+    // heights the photos agree on (rel): elsewhere the tie-point surface, so that the dense surface's
+    // guesses (filled-in gaps, tree crowns it couldn't measure) never hide the ground
+    const f = Math.max(1, Math.round(OCCL_CELL / S.cell)), rel = r.dense.rel, base = heightFn(r.surfaceSparse);
+    const w = Math.ceil((ix1 - ix0) / f), h = Math.ceil((iy1 - iy0) / f), z = new Float32Array(w * h);
+    const x0 = S.x0 + (ix0 + (f - 1) / 2) * S.cell, y0 = S.y0 + (iy0 + (f - 1) / 2) * S.cell, cell = f * S.cell;
+    for (let j = 0; j < h; j++) for (let i = 0; i < w; i++) z[j * w + i] = base(x0 + i * cell, y0 + j * cell);
     for (let y = iy0; y < iy1; y++) {
       const row = Math.floor((y - iy0) / f) * w;
       for (let x = ix0; x < ix1; x++) {
-        const k = row + Math.floor((x - ix0) / f), v = S.z[y * S.w + x];
-        if (v > z[k]) z[k] = v;
+        const c = y * S.w + x;
+        if (rel[c] < 128) continue;
+        const k = row + Math.floor((x - ix0) / f);
+        if (S.z[c] > z[k]) z[k] = S.z[c];
       }
     }
-    return { x0: S.x0 + (ix0 + (f - 1) / 2) * S.cell, y0: S.y0 + (iy0 + (f - 1) / 2) * S.cell, cell: f * S.cell, w, h, z };
+    // and narrow spikes (noise, poles, wires) go: a grey opening over about a metre
+    return { x0, y0, cell, w, h, z: greyOpen(z, w, h, Math.max(1, Math.round(0.45 / cell))), zref: r.groundZ };
   }
 
   /** Render one block into tiles at the map zoom and two levels below; returns tiles with gaps ("x,y"). */

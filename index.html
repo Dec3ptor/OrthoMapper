@@ -93,6 +93,19 @@
           </select>
         </label>
         <p class="muted small" id="denseNote"></p>
+        <label class="field" id="filterRow">Point filtering
+          <select id="optFilter">
+            <option value="mild">Mild: most points (trees, grass), some noise</option>
+            <option value="moderate" selected>Moderate</option>
+            <option value="aggressive">Aggressive: fewest points, cleanest</option>
+          </select>
+        </label>
+        <label class="field" id="drawOnRow">Draw the map on
+          <select id="optDrawOn">
+            <option value="dense">The dense surface: straight edges across seams</option>
+            <option value="sparse">The tie-point surface: smoother in trees</option>
+          </select>
+        </label>
         <label class="check" id="trueOrthoRow"><input type="checkbox" id="optTrueOrtho" checked> True ortho: in each spot, use only photos that see the ground there, not the side of a tree or building in front of it</label>
         <label class="field" id="gapColorRow" hidden>Gap colour<input type="color" id="optGapColor" value="#ffffff"></label>
         <p class="muted small" id="edgeNote"></p>

@@ -54,12 +54,13 @@ function viewAt(v, l) {
 
 /**
  * The search at one level (the CPU version; gpudense.js does the same on the GPU).
- * g: { x0, y0, cell, w, h }; zc: centre heights (w·h); lo, hi: search from zc + lo to zc + hi in
- * steps of dz; views: viewAt(...) of the tile's photos. Returns { z, score }: the best height and its
- * score per cell (score −2 where fewer than two photos see the cell or the ground has no texture).
+ * g: { x0, y0, cell, w, h, unique (by how much the best height must beat any other, default
+ * UNIQUE), minViews (photos that must see a cell, at least 2) }; zc: centre heights (w·h); lo, hi: search from zc + lo to zc + hi in steps of dz; views:
+ * viewAt(...) of the tile's photos. Returns { z, score }: the best height and its score per cell
+ * (score −2 where fewer than two photos see the cell or the ground has no texture, −1 not unique).
  */
 export function denseLevel(g, zc, lo, hi, dz, views, half = HALF) {
-  const { x0, y0, cell, w, h } = g;
+  const { x0, y0, cell, w, h } = g, unique = g.unique ?? UNIQUE, minViews = Math.max(2, g.minViews ?? 2);
   const nv = views.length, np = (2 * half + 1) ** 2;
   const nz = Math.floor((hi - lo) / dz + 1e-9) + 1;
   const z = new Float32Array(w * h), score = new Float32Array(w * h);
@@ -99,7 +100,7 @@ export function denseLevel(g, zc, lo, hi, dz, views, half = HALF) {
       while (q > 0 && dist[q - 1] > d) { use[q] = use[q - 1]; dist[q] = dist[q - 1]; q--; }
       use[q] = k; dist[q] = d;
     }
-    if (nu < 2) continue;
+    if (nu < minViews) continue;
     if (nu > MAXC) nu = MAXC;
     const r = use[0], kc = Math.min(3, nu - 1);
     let best = -2, bk = -1;
@@ -157,7 +158,7 @@ export function denseLevel(g, zc, lo, hi, dz, views, half = HALF) {
       if (d < 0) off = Math.max(-0.5, Math.min(0.5, 0.5 * (sc[bk - 1] - sc[bk + 1]) / d));
     }
     z[c] = Zc + lo + (bk + off) * dz;
-    score[c] = best - far < UNIQUE ? -1 : best;
+    score[c] = best - far < unique ? -1 : best;
   }
   return { z, score };
 }
@@ -197,13 +198,14 @@ function upsample(zc, cw, ch, w, h) {
 /**
  * The dense surface of one tile, as steps: yields each level's search ({ g, zc, lo, hi, dz, views,
  * l }) and takes { z, score } back (from denseLevel, or the GPU). job: { x0, y0, cell, w, h,
- * levels, down, up, minScore, surface (tie-point surface around the tile) }; views: [{ id, K, R, C,
+ * levels, down, up, surface (tie-point surface around the tile), and the filter: minScore, unique,
+ * minViews (see denseLevel), agree (steps a height may be off its neighbours' median) }; views: [{ id, K, R, C,
  * rgba, pw, ph, ox, oy, s }] (crops as for drawing, at about a pixel per cell).
  * Returns { z (w·h heights), score (Uint8, 0 = not measured, else 1 + 254·NCC), rgb (3 per cell) }.
  */
 export function* denseSteps(job, views) {
   const { x0, y0, cell, w, h } = job;
-  const minScore = job.minScore ?? 0.5;
+  const minScore = job.minScore ?? 0.5, agree = job.agree ?? 2;
   const hf = heightFn(job.surface);
   const vs = views.map((v) => {
     const grey = rgbaToGray(v.rgba, v.pw, v.ph);
@@ -213,7 +215,7 @@ export function* denseSteps(job, views) {
   });
   let prev = null, res = null, clean = null;
   for (const L of denseLevels(job)) {
-    const g = { x0, y0, cell: L.cell, w: L.w, h: L.h };
+    const g = { x0, y0, cell: L.cell, w: L.w, h: L.h, unique: job.unique ?? UNIQUE, minViews: job.minViews ?? 3 };
     let zc, lo, hi;
     if (!prev) {
       zc = new Float32Array(L.w * L.h);
@@ -225,7 +227,7 @@ export function* denseSteps(job, views) {
     }
     const dz = Math.max(L.cell, (hi - lo) / (MAXZ - 1));
     res = yield { g, zc, lo, hi, dz, l: L.l, views: vs.map((v) => viewAt(v, L.l)) };
-    clean = cleanLevel(res.z, res.score, L.w, L.h, minScore, 2 * dz, zc);
+    clean = cleanLevel(res.z, res.score, L.w, L.h, minScore, agree * dz, zc);
     prev = { z: clean.z, w: L.w, h: L.h, cell: L.cell };
   }
   // colour of each measured cell: from the most vertical photo that sees it
@@ -269,7 +271,8 @@ export function drawSurface(z, ok, w, h, cell, fallback, sigma) {
     return o;
   };
   const rho = box(ok, rad);
-  for (let k = 0; k < w * h; k++) rho[k] = Math.max(0, Math.min(1, (rho[k] - 0.35) / 0.3));
+  // (smooth ground, grass, is often only measured in every second or third cell, and is reliable)
+  for (let k = 0; k < w * h; k++) rho[k] = Math.max(0, Math.min(1, (rho[k] - 0.15) / 0.25));
   const zm = new Float32Array(w * h).fill(NaN), nb = new Float64Array(25);
   let n = 0;
   for (let j = 0; j < h; j++) for (let i = 0; i < w; i++) {
@@ -325,22 +328,40 @@ function minMax(src, w, h, r, f) {
 /**
  * The surface the map is drawn on, for the whole grid: the fine surface of drawSurface where the
  * measurements are reliable (rel), elsewhere a gentle one through the measured heights (their
- * median per block of about 25 cm, holes filled, smoothed over about 1.5 m), as the tie-point
- * surface is: in tree crowns the scattered heights would otherwise smear the map.
+ * median per block of about 25 cm, smoothed over about SOFT metres), as the tie-point surface is:
+ * in tree crowns the scattered heights would otherwise smear the map. With base(i, j) (the
+ * tie-point surface at a cell), the gentle surface is base plus the smoothed difference of the
+ * measurements from it, which fades to base where few blocks around were measured (map edges,
+ * water, dense trees): a few stray heights there are not spread across the gap. Where the
+ * measurements aren't reliable it doesn't go below base: what the photos can't measure is mostly
+ * tree crowns, which the tie points partly have.
  */
-export function blendSurface(S, zfine, rel, zmeas, ok, fallback) {
+export function blendSurface(S, zfine, rel, zmeas, ok, fallback, base = null) {
   const { w, h, cell } = S;
   const k = Math.max(1, Math.round(0.25 / cell)), cw = Math.ceil(w / k), ch = Math.ceil(h / k);
   const cz = new Float32Array(cw * ch).fill(NaN), buf = [];
   for (let J = 0; J < ch; J++) for (let I = 0; I < cw; I++) {
     buf.length = 0;
     for (let j = J * k; j < Math.min(h, J * k + k); j++) for (let i = I * k; i < Math.min(w, I * k + k); i++) if (ok[j * w + i]) buf.push(zmeas[j * w + i]);
-    if (buf.length >= Math.max(2, (k * k) / 8)) cz[J * cw + I] = buf.sort((a, b) => a - b)[buf.length >> 1];
+    // (an eighth of the block measured, at least two cells unless the block is a single cell)
+    if (buf.length && buf.length >= Math.min(2, k * k) && buf.length >= (k * k) / 8) cz[J * cw + I] = buf.sort((a, b) => a - b)[buf.length >> 1];
   }
   let any = false;
   for (let q = 0; q < cw * ch; q++) if (cz[q] === cz[q]) { any = true; break; }
   if (!any) return fallback;
-  const sm = gaussBlur(pushPullFill(cz, cw, ch), cw, ch, Math.max(1, SOFT / (k * cell)));
+  const sig = Math.max(1, SOFT / (k * cell));
+  let sm;
+  if (base) {
+    // the measurements' difference from the tie points, averaged with weight, shrunk where sparse
+    const r = new Float32Array(cw * ch), m = new Float32Array(cw * ch);
+    for (let J = 0; J < ch; J++) for (let I = 0; I < cw; I++) {
+      const q = J * cw + I;
+      if (cz[q] === cz[q]) { r[q] = cz[q] - base(Math.min(w - 1, I * k + (k >> 1)), Math.min(h - 1, J * k + (k >> 1))); m[q] = 1; }
+    }
+    const br = gaussBlur(r, cw, ch, sig), bm = gaussBlur(m, cw, ch, sig);
+    sm = new Float32Array(cw * ch);
+    for (let q = 0; q < cw * ch; q++) sm[q] = br[q] / (bm[q] + SPARSE);
+  } else sm = gaussBlur(pushPullFill(cz, cw, ch), cw, ch, sig);
   const out = new Float32Array(w * h);
   for (let j = 0; j < h; j++) for (let i = 0; i < w; i++) {
     const fx = Math.min(cw - 1, Math.max(0, (i + 0.5) / k - 0.5)), fy = Math.min(ch - 1, Math.max(0, (j + 0.5) / k - 0.5));
@@ -349,10 +370,17 @@ export function blendSurface(S, zfine, rel, zmeas, ok, fallback) {
     if (cw < 2 || ch < 2) g = sm[0];
     else { const tx = fx - x, ty = fy - y, q = y * cw + x; g = (sm[q] * (1 - tx) + sm[q + 1] * tx) * (1 - ty) + (sm[q + cw] * (1 - tx) + sm[q + cw + 1] * tx) * ty; }
     const t = rel[j * w + i] / 255;
-    out[j * w + i] = zfine[j * w + i] * t + g * (1 - t);
+    if (!base) { out[j * w + i] = zfine[j * w + i] * t + g * (1 - t); continue; }
+    // tree crowns the photos can't measure get the ground around them (or seen through gaps) from
+    // the fill: unless the measurements are reliable, never lower than the tie points, which sit on
+    // the treetops as well as the ground (by up to 10 m × rel below them as they become reliable)
+    const b = base(i, j);
+    out[j * w + i] = Math.max(zfine[j * w + i] * t + (g + b) * (1 - t), b - 10 * t);
   }
   return out;
 }
+/** blendSurface: where the measured share of blocks nearby falls below about this, follow the tie points. */
+const SPARSE = 0.15;
 
 /** The strong smoothing of drawSurface, in cells: about 0.6 m. */
 export const smoothCells = (cell) => Math.max(3, Math.min(24, 0.6 / cell));

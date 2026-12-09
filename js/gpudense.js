@@ -9,7 +9,7 @@ const VW = 32; // floats per photo record
 
 const SEARCH = /* wgsl */ `
 struct Prm {
-  x0: f32, y0: f32, cell: f32, lo: f32, hi: f32, dz: f32, unique: f32, pad0: f32,
+  x0: f32, y0: f32, cell: f32, lo: f32, hi: f32, dz: f32, unique: f32, minv: f32,
   w: u32, h: u32, nv: u32, nz: u32, hsz: u32, row: u32, maxc: u32, pad1: u32,
 };
 @group(0) @binding(0) var<uniform> P: Prm;
@@ -119,7 +119,7 @@ fn search(@builtin(global_invocation_id) g: vec3<u32>) {
     vu[q] = k;
     dist[q] = d;
   }
-  if (nu < 2u) { return; }
+  if (nu < max(2u, u32(P.minv))) { return; }
   nu = min(nu, P.maxc);
   let r = vu[0];
   let kc = min(3u, nu - 1u);
@@ -232,7 +232,7 @@ async function searchLevel(device, g, zc, lo, hi, dz, views) {
   device.queue.writeBuffer(zb, 0, zc);
   const groups = Math.ceil(n / 64), gx = Math.min(groups, 32768), gy = Math.ceil(groups / gx);
   const prm = new ArrayBuffer(64), pf = new Float32Array(prm), pu = new Uint32Array(prm);
-  pf.set([g.x0, g.y0, g.cell, lo, hi, dz, UNIQUE, 0]);
+  pf.set([g.x0, g.y0, g.cell, lo, hi, dz, g.unique ?? UNIQUE, g.minViews ?? 2]);
   pu.set([w, h, nv, nz, HALF, gx * 64, MAXC, 0], 8);
   device.queue.writeBuffer(ub, 0, prm);
   const p = pipeline(device, SEARCH, 'search');

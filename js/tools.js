@@ -64,7 +64,7 @@ export function initTools({ L, map, getProject, fmt, esc, toast, report, beforeO
     if (!r?.surface || !p.ds?.frame || !p.map) return null;
     if (H && H.r === r) return H;
     const f = p.ds.frame, frame = new LocalFrame(f.lat0, f.lon0, f.h0);
-    const S = r.surface, hz = heightFn(S), abs = !!r.gcp?.transform;
+    const S = r.dense?.surface || r.surface, hz = heightFn(S), abs = !!r.gcp?.transform;
     // with ground control, heights in the GCPs' system (the local frame's up, plus the earth's curve)
     const disp = abs ? (E, N, z) => f.h0 + z + (E * E + N * N) / (2 * R_EARTH) : (E, N, z) => z;
     const cov = r.coverage ? heightFn(r.coverage) : null;
@@ -76,7 +76,7 @@ export function initTools({ L, map, getProject, fmt, esc, toast, report, beforeO
       r, p, frame, S, hz, abs, disp, grid,
       hf: (E, N) => disp(E, N, hz(E, N)),
       inside: (E, N) => !cov || cov(E, N) >= 0.5,
-      kind: S.plane ? 'plane' : S.mode === 'terrain' ? 'terrain' : 'surface',
+      kind: S.plane ? 'plane' : S.mode === 'terrain' ? 'terrain' : S.mode === 'dense' ? 'dense' : 'surface',
       cell: S.cell || 1,
     };
     return H;
@@ -90,7 +90,9 @@ export function initTools({ L, map, getProject, fmt, esc, toast, report, beforeO
       ? 'This Draft map treats the ground as flat, so heights, slopes and volumes are not measured: build at Standard or above.'
       : H.kind === 'terrain'
         ? 'Standard builds smooth heights into the ground (trees and buildings are flattened): build at High or Max to measure piles and objects.'
-        : `Heights come from ${pts ? fmt(pts) + ' ' : ''}tie points on a ${fmt(H.cell, H.cell < 1 ? 2 : 1)} m grid: shapes wider than about ${fmt(Math.max(1, 2 * H.cell), 0)} m show; smaller things (kerbs, pipes, posts) do not.`;
+        : H.kind === 'dense'
+          ? `Heights come from the dense point cloud (${fmt(H.r.dense?.n || 0)} points on a ${fmt(100 * H.cell, 1)} cm grid), filled in smoothly where the photos could not measure them (water, deep shadow, some tree crowns).`
+          : `Heights come from ${pts ? fmt(pts) + ' ' : ''}tie points on a ${fmt(H.cell, H.cell < 1 ? 2 : 1)} m grid: shapes wider than about ${fmt(Math.max(1, 2 * H.cell), 0)} m show; smaller things (kerbs, pipes, posts) do not.`;
     return `${what} ${H.abs ? 'Heights are in the GCPs’ height system.' : 'Heights are above the take-off point (no ground control).'}`;
   }
   /** Statistics of the height grid inside the map, slope and shading grids (once per build). */

@@ -108,32 +108,32 @@ export function seenFrame(S, e0, n0, e1, n1) {
 
 /**
  * True ortho: where a photo sees the ground, on the cells of frame F (see seenFrame) of the
- * occluder grid S: 1 seen, 0 hidden behind something nearer (a tree, a building). The photo's
- * depth buffer over S (nearest surface point per bucket of about two cells) decides it, then specks
- * under three cells across are dropped either way, as the surface's own noise makes them.
+ * occluder grid S (with zref, about the ground's height): 1 seen, 0 hidden behind something more
+ * than a metre nearer (a tree, a building). The photo's depth buffer over S (nearest surface point
+ * per bucket of about two cells) decides it, then specks under five cells across are dropped
+ * either way, as the surface's own noise makes them.
  * Returns a Uint8Array of F.w × F.h, or null when the photo sees all of it.
  */
 export function seenGrid(im, S, F) {
   const { x0, y0, cell, w, h, z } = S;
-  // the depth buffer, in photo pixels (of the crop) per bucket
-  let zm = 0;
-  for (let k = 0; k < w * h; k += 7) zm += z[k];
-  zm /= Math.ceil((w * h) / 7);
-  const bs = Math.max(1, (2 * im.s * im.K.f * cell) / Math.max(1, im.C[2] - zm));
-  const bw = Math.max(1, Math.ceil(im.pw / bs)), bh = Math.max(1, Math.ceil(im.ph / bs));
+  // the depth buffer, in buckets of about two cells (full photo pixels, so that every block of the
+  // map buckets a photo the same way), over the photo's crop
+  const zref = S.zref ?? 0;
+  const bs = Math.max(1, (2 * im.K.f * cell) / Math.max(1, im.C[2] - zref));
+  const bu0 = Math.floor(im.ox / bs), bv0 = Math.floor(im.oy / bs);
+  const bw = Math.floor((im.ox + im.pw / im.s) / bs) - bu0 + 1, bh = Math.floor((im.oy + im.ph / im.s) / bs) - bv0 + 1;
   const d = new Float32Array(bw * bh).fill(FAR), pr = new Float64Array(3);
   const bucket = (i, j) => {
     if (!project(im.K, im.R, im.C, x0 + i * cell, y0 + j * cell, z[j * w + i], im.r2, pr)) return -1;
-    const us = (pr[0] - im.ox + 0.5) * im.s - 0.5, vs = (pr[1] - im.oy + 0.5) * im.s - 0.5;
-    if (us < 0 || vs < 0 || us >= im.pw || vs >= im.ph) return -1;
-    return Math.min(bh - 1, Math.floor(vs / bs)) * bw + Math.min(bw - 1, Math.floor(us / bs));
+    const bu = Math.floor(pr[0] / bs) - bu0, bv = Math.floor(pr[1] / bs) - bv0;
+    return bu < 0 || bv < 0 || bu >= bw || bv >= bh ? -1 : bv * bw + bu;
   };
   for (let j = 0; j < h; j++) for (let i = 0; i < w; i++) {
     const q = bucket(i, j);
     if (q >= 0 && pr[2] < d[q]) d[q] = pr[2];
   }
   // seen or not, cell by cell; things under tol tall hide nothing that matters
-  const tol = Math.max(0.8, 0.3 + 3 * cell);
+  const tol = Math.max(1, 0.3 + 3 * cell);
   const n = F.w * F.h, v = new Uint8Array(n).fill(1);
   let hidden = 0;
   for (let j = 0; j < F.h; j++) for (let i = 0; i < F.w; i++) {
@@ -141,20 +141,21 @@ export function seenGrid(im, S, F) {
     if (q >= 0 && pr[2] > d[q] + tol) { v[j * F.w + i] = 0; hidden++; }
   }
   if (!hidden) return null;
-  // drop specks: open then close the hidden part with 3 × 3 cells
+  // drop specks: open then close the hidden part with 5 × 5 cells
   const t = new Uint8Array(n);
   const pass = (src, dst, val) => {
-    // dst = 1 - val where any 3 × 3 neighbour of a cell is 1 - val, else val
+    // dst = 1 - val where any 5 × 5 neighbour of a cell is 1 - val, else val
     for (let j = 0; j < F.h; j++) for (let i = 0; i < F.w; i++) {
       let o = val;
-      for (let b = Math.max(0, j - 1); b <= Math.min(F.h - 1, j + 1) && o === val; b++)
-        for (let a = Math.max(0, i - 1); a <= Math.min(F.w - 1, i + 1); a++) if (src[b * F.w + a] !== val) { o = 1 - val; break; }
+      for (let b = Math.max(0, j - 2); b <= Math.min(F.h - 1, j + 2) && o === val; b++)
+        for (let a = Math.max(0, i - 2); a <= Math.min(F.w - 1, i + 2); a++) if (src[b * F.w + a] !== val) { o = 1 - val; break; }
       dst[j * F.w + i] = o;
     }
   };
   pass(v, t, 0); pass(t, v, 1); // opening of the hidden (0) cells: erode them, then grow them back
   pass(v, t, 1); pass(t, v, 0); // closing: seen specks inside hidden areas go
-  return v;
+  for (let q = 0; q < n; q++) if (!v[q]) return v;
+  return null;
 }
 
 /** How much a photo sees the ground at (E, N): its seenGrid g on frame F, bilinear (0..1). */
