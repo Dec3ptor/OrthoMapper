@@ -8,6 +8,8 @@ import { computeFootprints, enabledImages, pairMap } from './dataset.js';
 import { buildSurface, fitPlane, coverageMask, heightFn } from './surface.js';
 import { solveRadiometry, exposurePrior } from './color.js';
 import { renderSteps, fillInvalid } from './render.js';
+import { renderGPU } from './gpurender.js';
+import { gpuStatus } from './gpu.js';
 import { LocalFrame, pxToLonLat, insideFn } from './geo.js';
 import { project, validR2 } from './camera.js';
 import { seamSamples, solveSeams } from './seams.js';
@@ -16,6 +18,7 @@ import { deflateTile } from './tiff.js';
 import { writeScratch, readScratch, fileScratch } from './scratch.js';
 
 const handlers = {
+  gpuStatus: async () => ({ result: await gpuStatus() }),
   prep, match, shift, recon, reconFinish: finishAlignment, render, preview, pyramid, tiffTile, fillGaps, crop,
   seamSamples: async (a) => {
     const grey = await greyOf({ grey: a.grey, ref: a.ref, file: a.file, w: a.gw, h: a.gh });
@@ -185,10 +188,14 @@ async function loadSource(s) {
  * Render a window of the map (see renderSteps), loading each photo crop only when the renderer
  * asks for it: photos that add nothing are never decoded, and multi-band blending holds one at a time.
  */
-async function renderWindow(job, sources) {
+async function renderWindow(job, sources, gpu = false, note = null) {
   const byId = new Map(sources.map((s) => [s.id, s]));
-  const where = new Map(sources.map((s) => [s.id, { w: s.dw, h: s.dh, ox: s.sx, oy: s.sy, s: s.dw / s.sw }]));
-  const g = renderSteps(job, where);
+  const where = () => new Map(sources.map((s) => [s.id, { w: s.dw, h: s.dh, ox: s.sx, oy: s.sy, s: s.dw / s.sw }]));
+  if (gpu) {
+    // on the GPU; if it can't (too many photos here, out of GPU memory, the GPU lost), on the CPU
+    try { return await renderGPU(job, where(), (id) => loadSource(byId.get(id))); } catch (e) { if (note) note.gpuError = String(e.message || e); }
+  }
+  const g = renderSteps(job, where());
   let r = g.next();
   while (!r.done) r = g.next(await loadSource(byId.get(r.value)));
   return r.value;
@@ -216,8 +223,9 @@ async function preview({ job, sources }) {
  * payload: { job (renderChunk job without pixels), sources: [{ id, file, sx, sy, sw, sh, dw, dh }],
  *            z, tx0, ty0, nx, ny, down (extra levels to produce from this block), format, quality }
  */
-async function render({ job, sources, z, tx0, ty0, nx, ny, down = 2, format, quality, keep = null }) {
-  let rgba = await renderWindow(job, sources);
+async function render({ job, sources, z, tx0, ty0, nx, ny, down = 2, format, quality, keep = null, gpu = false }) {
+  const note = {};
+  let rgba = await renderWindow(job, sources, gpu, note);
   const gapFlags = rgba.gapFlags || null;
   let W = job.w, H = job.h;
   const tiles = [];
@@ -251,7 +259,7 @@ async function render({ job, sources, z, tx0, ty0, nx, ny, down = 2, format, qua
     rgba = d.data; W = d.w; H = d.h;
     lz--; ltx = ltx / 2; lty = lty / 2; lnx = Math.max(1, Math.ceil(lnx / 2)); lny = Math.max(1, Math.ceil(lny / 2));
   }
-  return { result: { tiles } };
+  return { result: { tiles, gpuError: note.gpuError } };
 }
 
 /**

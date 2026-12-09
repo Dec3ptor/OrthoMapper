@@ -90,6 +90,14 @@
           <label class="field">Output resolution
             <select id="zoomSel"></select>
           </label>
+          <label class="field">Processing
+            <select id="optProc">
+              <option value="auto">Auto: the GPU when there is one</option>
+              <option value="gpu">GPU (graphics processor)</option>
+              <option value="cpu">CPU only</option>
+            </select>
+          </label>
+          <p class="muted small" id="procNote"></p>
           <label class="check"><input type="checkbox" id="optSeams" checked> Place seams where the photos agree (around cars, trees and roofs rather than through them)</label>
           <label class="check"><input type="checkbox" id="optRealign"> Re-align even if already aligned</label>
           <p class="muted small">Workers: <span id="workerCount"></span>. Processing runs entirely in this browser; photos never leave your computer.</p>

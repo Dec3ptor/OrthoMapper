@@ -143,6 +143,16 @@ Zooming past the finest level does not stretch tiles: the viewer resamples the s
 tile edges (bicubic, or nearest-neighbour with *Show pixels when zoomed in*), so there are no tile seams
 or blurry borders at any magnification.
 
+**GPU or CPU.** *Advanced → Processing* chooses where the heavy work runs. *Auto* (the default) uses
+the graphics processor through WebGPU when the browser offers one (Chrome and Edge on computers and
+Android, Safari 26 on iPhone, iPad and Mac), and the CPU otherwise; *GPU* and *CPU only* force one.
+The note under it says which GPU was found. The GPU currently draws the map (warping each photo onto
+the surface, the seams, feathering and multi-band blending), which is most of a build's drawing time;
+it gives the same map as the CPU (colours within a level or two, from rounding). If the GPU can't take
+a block (too many photos reach it, out of GPU memory, or the GPU stops), that block and the rest of
+the build go on the CPU and the log says so. Auto stays on the CPU in low-memory mode and when the only
+"GPU" is a software stand-in, which is slower than the CPU code.
+
 **Measure and analyse.** After a build, the ruler button at the top left of the map (or *Measure
 and analyse* in the side panel) opens the tools. Tap the map to place points; drag a point to move it,
 *Undo point* takes the last one off, and *Finish* (or a double-click, or Enter) ends the shape.

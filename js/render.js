@@ -42,6 +42,49 @@ function sampleBicubicRGB(d, w, h, x, y, out) {
 }
 
 /**
+ * What drawing a chunk starts from, the same for the CPU and the GPU (see gpurender.js): the
+ * chunk with its margin (W × H), ENU on a coarse node grid (bilinear in between: the error is
+ * micrometres at this spacing), the height and mask lookups, and the photos that see part of it.
+ */
+export function chunkSetup(job, pixels) {
+  const { z, px0, py0, w, h, opts = {} } = job;
+  const multiband = opts.blend === 'multiband';
+  const margin = multiband ? (opts.margin ?? 64) : 0;
+  const W = w + 2 * margin, H = h + 2 * margin;
+  const frame = new LocalFrame(job.frame.lat0, job.frame.lon0, job.frame.h0);
+  const hf = heightFn(job.surface);
+  const maskF = job.mask ? heightFn(job.mask) : null;
+  const inArea = job.area ? insideFn(job.area) : null;
+  const G = 16, gw = Math.ceil(W / G) + 1, gh = Math.ceil(H / G) + 1;
+  const nE = new Float64Array(gw * gh), nN = new Float64Array(gw * gh);
+  for (let gy = 0; gy < gh; gy++) for (let gx = 0; gx < gw; gx++) {
+    const ll = pxToLonLat(px0 - margin + gx * G + 0.5, py0 - margin + gy * G + 0.5, z);
+    const e = frame.toENU(ll[1], ll[0], frame.h0);
+    nE[gy * gw + gx] = e[0]; nN[gy * gw + gx] = e[1];
+  }
+  // keep only photos that see part of this chunk
+  const imgs = [];
+  for (const im of job.images) {
+    const px = pixels.get(im.id);
+    if (!px) continue;
+    const r2 = validR2(im.K), s = px.s ?? px.w / im.K.w, ox = px.ox || 0, oy = px.oy || 0;
+    const x0 = ox, y0 = oy, x1 = ox + px.w / s, y1 = oy + px.h / s;
+    // node projections; a photo touching the chunk only between nodes is caught by padding the
+    // test with the node spacing measured in photo pixels
+    let hit = false, step = 32, pu = NaN, pv = NaN;
+    for (let k = 0; k < gw * gh && !hit; k++) {
+      const pr = project(im.K, im.R, im.C, nE[k], nN[k], hf(nE[k], nN[k]), r2);
+      if (!pr) { pu = NaN; continue; }
+      if (k % gw && pu === pu) step = Math.max(step, Math.abs(pr[0] - pu) + Math.abs(pr[1] - pv));
+      pu = pr[0]; pv = pr[1];
+      if (pr[0] > x0 - step && pr[1] > y0 - step && pr[0] < x1 + step && pr[1] < y1 + step) hit = true;
+    }
+    if (hit) imgs.push({ ...im, d: px.data, pw: px.w, ph: px.h, s, ox, oy, r2, taper: Math.max(2, im.K.w * (opts.edgeTaper ?? 0.03)) });
+  }
+  return { multiband, margin, W, H, G, gw, gh, nE, nN, hf, maskF, inArea, imgs };
+}
+
+/**
  * job: { z, px0, py0, w, h, frame:{lat0,lon0,h0}, surface, beta, images:[{id,K,R,C,rad,penalty}], opts }
  *   rad: { x, group } from solveRadiometry; beta: its shared view-geometry coefficients.
  * pixels: Map id -> { data: RGBA (Uint8ClampedArray), w, h, ox, oy, s }: a (possibly cropped and
@@ -70,47 +113,14 @@ export function renderChunk(job, pixels) {
  * and the multi-band blend asks for one photo at a time and lets go of it once added.
  */
 export function* renderSteps(job, pixels) {
-  const { z, px0, py0, w, h, opts = {} } = job;
-  const multiband = opts.blend === 'multiband';
-  const margin = multiband ? (opts.margin ?? 64) : 0;
-  const W = w + 2 * margin, H = h + 2 * margin;
-  const frame = new LocalFrame(job.frame.lat0, job.frame.lon0, job.frame.h0);
-  const hf = heightFn(job.surface);
-  const maskF = job.mask ? heightFn(job.mask) : null;
-  const inArea = job.area ? insideFn(job.area) : null;
+  const { w, h, opts = {} } = job;
+  const { multiband, margin, W, H, G, gw, gh, nE, nN, hf, maskF, inArea, imgs } = chunkSetup(job, pixels);
   // seam lines: which photo each part of the map comes from (see seams.js)
   const lab = job.labels || null, soft = opts.seamSoft ?? 0.5;
   const LI = new Int32Array(16), LW = new Float64Array(16);
   const trim = !!opts.trim && !!maskF;
   let gapFlags = null;
   const beta = job.beta || new Float64Array(NPHI * 8);
-  // ENU on a coarse node grid, bilinear in between (error is micrometres at this spacing)
-  const G = 16, gw = Math.ceil(W / G) + 1, gh = Math.ceil(H / G) + 1;
-  const nE = new Float64Array(gw * gh), nN = new Float64Array(gw * gh);
-  for (let gy = 0; gy < gh; gy++) for (let gx = 0; gx < gw; gx++) {
-    const ll = pxToLonLat(px0 - margin + gx * G + 0.5, py0 - margin + gy * G + 0.5, z);
-    const e = frame.toENU(ll[1], ll[0], frame.h0);
-    nE[gy * gw + gx] = e[0]; nN[gy * gw + gx] = e[1];
-  }
-  // keep only photos that see part of this chunk
-  const imgs = [];
-  for (const im of job.images) {
-    const px = pixels.get(im.id);
-    if (!px) continue;
-    const r2 = validR2(im.K), s = px.s ?? px.w / im.K.w, ox = px.ox || 0, oy = px.oy || 0;
-    const x0 = ox, y0 = oy, x1 = ox + px.w / s, y1 = oy + px.h / s;
-    // node projections; a photo touching the chunk only between nodes is caught by padding the
-    // test with the node spacing measured in photo pixels
-    let hit = false, step = 32, pu = NaN, pv = NaN;
-    for (let k = 0; k < gw * gh && !hit; k++) {
-      const pr = project(im.K, im.R, im.C, nE[k], nN[k], hf(nE[k], nN[k]), r2);
-      if (!pr) { pu = NaN; continue; }
-      if (k % gw && pu === pu) step = Math.max(step, Math.abs(pr[0] - pu) + Math.abs(pr[1] - pv));
-      pu = pr[0]; pv = pr[1];
-      if (pr[0] > x0 - step && pr[1] > y0 - step && pr[0] < x1 + step && pr[1] < y1 + step) hit = true;
-    }
-    if (hit) imgs.push({ ...im, d: px.data, pw: px.w, ph: px.h, s, ox, oy, r2, taper: Math.max(2, im.K.w * (opts.edgeTaper ?? 0.03)) });
-  }
   const n = imgs.length;
   let out = new Uint8ClampedArray(w * h * 4);
   if (!n) return out;

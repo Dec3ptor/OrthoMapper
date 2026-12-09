@@ -30,9 +30,9 @@ L.control.scale({ imperial: false, maxWidth: 160 }).addTo(map);
 
 // ---------------- state ----------------
 const logLines = [];
-const CRUMB = 'om.buildRunning', LOWMEM = 'om.lowMem'; // see crumbCheck
+const CRUMB = 'om.buildRunning', LOWMEM = 'om.lowMem', PROC = 'om.processing'; // see crumbCheck
 // shown in each build's log and in the report after a crash, to tell which version of the app ran
-const APP_VERSION = '2026-12-09c';
+const APP_VERSION = '2026-12-09d';
 let project = newProject();
 let preset = localStorage.getItem('om.preset') || 'high';
 if (!PRESETS[preset]) preset = 'high';
@@ -46,6 +46,7 @@ function newProject() {
   const p = new Project({ log: addLog, progress: onProgress, event: onEvent });
   p.logLines = logLines;
   if (localStorage.getItem(LOWMEM) === '1') p.setLowMemory(true);
+  p.processing = localStorage.getItem(PROC) || 'auto';
   $('workerCount').textContent = p.poolSize;
   return p;
 }
@@ -656,6 +657,23 @@ function mapOptsChanged() {
 try { const o = JSON.parse(localStorage.getItem(MAPOPTS) || '{}'); if (o.edges) $('optEdges').value = o.edges; if (o.gaps) $('optGaps').value = o.gaps; if (o.gapColor) $('optGapColor').value = o.gapColor; if (o.seams === false) $('optSeams').checked = false; } catch {}
 for (const id of ['optEdges', 'optGaps', 'optGapColor', 'optSeams']) $(id).addEventListener('input', mapOptsChanged);
 mapOptsChanged();
+
+// ---- processing: GPU or CPU (kept between visits) ----
+$('optProc').value = project.processing;
+async function procNote() {
+  const v = $('optProc').value, st = await project.gpuStatus();
+  $('procNote').textContent = !st.ok
+    ? `No GPU here (${st.why}): the work runs on the CPU.`
+    : v === 'cpu' ? `Everything runs on the CPU. GPU found: ${st.name}.`
+      : st.software && v === 'auto' ? `Only a software GPU (${st.name}), which is slower than the CPU code: Auto uses the CPU.`
+        : `The map is drawn on the GPU (${st.name}), with the CPU taking over if the GPU can't. The result is the same.${v === 'auto' && project.lowMem ? ' In low-memory mode Auto uses the CPU.' : ''}`;
+}
+$('optProc').addEventListener('input', () => {
+  project.processing = $('optProc').value;
+  try { localStorage.setItem(PROC, project.processing); } catch { /* ignore */ }
+  procNote();
+});
+procNote();
 
 async function build() {
   if (busy || !project.ds?.ok) return;

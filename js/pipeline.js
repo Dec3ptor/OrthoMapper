@@ -68,6 +68,7 @@ export class Project {
     // grey photo copies go to the device's storage when there would be too many to hold
     this.scratchOK = !!globalThis.navigator?.storage?.getDirectory;
     this.scratch = null;
+    this.processing = 'auto'; // 'auto' | 'gpu' | 'cpu' (see chooseGPU)
     this.reset();
   }
 
@@ -90,6 +91,7 @@ export class Project {
     this.analysis = null;
     this.recon = null;
     this.spill = false; // whether new grey copies go to scratch files
+    this.gpu = null;
     if (this.scratch) { const old = this.scratch; old.release(); removeScratch(old.name); }
     this.scratch = this.scratchOK ? newScratchSession() : null;
     if (this.scratch) sweepScratch([this.scratch.name]);
@@ -320,6 +322,37 @@ export class Project {
   }
 
   /**
+   * Whether this build uses the GPU (see gpu.js): processing 'auto' (when the browser offers one),
+   * 'gpu' or 'cpu'. Asked of a worker, where the work runs. Sets this.gpu = { name, draw } or null.
+   */
+  async chooseGPU() {
+    this.gpu = null;
+    // low-memory mode (after the browser ended a build) keeps to the CPU, unless the GPU is asked for
+    if (this.processing === 'cpu' || (this.processing === 'auto' && this.lowMem)) return null;
+    const st = await this.gpuStatus();
+    if (!st.ok) {
+      if (this.processing === 'gpu') this.log(`No GPU to use (${st.why}): working on the CPU.`, 'warn');
+      return null;
+    }
+    // a software stand-in for a GPU is slower than the CPU code: only when asked for
+    if (st.software && this.processing === 'auto') return null;
+    this.gpu = { name: st.name, draw: true };
+    return this.gpu;
+  }
+
+  /** The GPU a worker sees: { ok, name, software } or { ok: false, why } (asked once). */
+  gpuStatus() {
+    return (this.gpuStatusP ??= this.pool.run('gpuStatus', {}).catch((e) => ({ ok: false, why: String(e.message || e) })));
+  }
+
+  /** The GPU failed at a step: that piece was done on the CPU, and so is the rest of the build. */
+  gpuFailed(step, why) {
+    if (!this.gpu) return;
+    this.gpu = null;
+    this.log(`The GPU couldn't carry on ${step} (${why}); the rest is done on the CPU. The map is the same.`, 'warn');
+  }
+
+  /**
    * Memory settings. Normal: jobs run side by side within a budget, generously on a computer and
    * carefully on a phone (the tab is ended, not slowed, when it takes too much), and on a phone the
    * workers that decode whole photos are replaced every few photos (see Pool.retire).
@@ -485,6 +518,7 @@ export class Project {
     const frame = new LocalFrame(ds.frame.lat0, ds.frame.lon0, ds.frame.h0);
     const { z, pixel } = this.zoomFor(preset, zOverride);
     this.store.clear();
+    if (await this.chooseGPU()) this.log(`Drawing the map on the GPU (${this.gpu.name}).`);
     const ims = enabledImages(ds).filter((im) => im.footprint);
     // area in tile coordinates
     const toPx = (p) => { const g = frame.toGeodetic(p[0], p[1], 0); return lonLatToPx(g[1], g[0], z); };
@@ -601,7 +635,8 @@ export class Project {
     const wj = this.windowJob(ctx, { corners: b.corners, px0: b.px0, py0: b.py0, w: b.size, h: b.size, z: ctx.z, pixel: ctx.pixel }, b.cand);
     if (!wj) return [];
     // the pool reports progress { started } when a worker takes the job
-    const res = await this.pool.run('render', { ...wj, z: ctx.z, tx0: b.bx * ctx.BT, ty0: b.by * ctx.BT, nx: ctx.BT, ny: ctx.BT, down: 2, format: ctx.P.format, quality: ctx.P.quality, keep: this.tileKeep }, [], onStart && ((m) => { if (m.started) onStart(); }), renderMem(wj));
+    const res = await this.pool.run('render', { ...wj, z: ctx.z, tx0: b.bx * ctx.BT, ty0: b.by * ctx.BT, nx: ctx.BT, ny: ctx.BT, down: 2, format: ctx.P.format, quality: ctx.P.quality, keep: this.tileKeep, gpu: !!this.gpu?.draw }, [], onStart && ((m) => { if (m.started) onStart(); }), renderMem(wj));
+    if (res.gpuError) this.gpuFailed('drawing', res.gpuError);
     const gaps = [];
     for (const t of res.tiles) {
       if (t.blob) this.store.set(t.z, t.x, t.y, t.blob);
