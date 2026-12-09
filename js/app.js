@@ -8,6 +8,7 @@ import { initPlanner } from './mission/ui.js';
 import { gcpCrsChoices, parseGcpFile } from './gcp.js';
 import { conversionNote } from './brief.js';
 import { initTools } from './tools.js';
+import { initPlanDialog } from './plandialog.js';
 
 const L = window.L;
 const $ = (id) => document.getElementById(id);
@@ -285,6 +286,7 @@ function setBusy(b) {
   $('btnCancel').hidden = !b;
   if (!b) { hideProgress(); endLive(); }
   document.querySelectorAll('[data-export]').forEach((el) => { el.disabled = b; });
+  if ($('btnPlan')) $('btnPlan').disabled = b;
   updatePickButtons();
 }
 window.addEventListener('beforeunload', (e) => { if (busy) { e.preventDefault(); e.returnValue = ''; } });
@@ -1232,6 +1234,10 @@ const tools = initTools({
   },
 });
 
+// ---------------- survey plan (PDF) and QGIS package ----------------
+const planDlg = initPlanDialog({ getProject: () => project, tools, toast, report, isBusy: () => busy, setBusy });
+$('btnPlan').addEventListener('click', () => { if (busy) return; if (!project.map) { toast('Build the map first.'); return; } planDlg.open(); });
+
 // ---------------- tabs & layout ----------------
 let planner = null;
 function setTab(tab) {
@@ -1269,4 +1275,5 @@ window.orthomapper = {
   map,
   get gcpView() { return gcpOpen?.view ? { ...gcpOpen.view, sel: gcpOpen.sel, source: gcpOpen.pred.source } : null; },
   tools,
+  plan: planDlg,
 };

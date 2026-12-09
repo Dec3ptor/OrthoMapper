@@ -152,6 +152,51 @@ at High, about 8,600 points on a 3.2 m grid), so mounds, banks, buildings and sl
 things such as kerbs, pipes and posts do not. Standard smooths the ground more, and Draft treats it
 as flat, so only lengths and areas are offered there.
 
+**Survey plans and QGIS.** *Survey plan* (first in the exports) draws the map as an engineering
+sheet. It is in a survey grid, not Web Mercator: the GCPs' projection when the map uses GCPs (British
+National Grid, a state plane zone and so on), otherwise the UTM zone. Grid north is up, distances
+measure true at the stated scale, and the grid labels are real eastings and northings.
+
+- **Sheet**: A4 to A0, landscape or portrait, at a standard scale (1:200, 1:500, 1:1,000, …) or the
+  one that fits the survey.
+- **Background**: the photo map, the photo map coloured by height or slope, height or slope colours
+  alone, or none for a line drawing.
+- **On the map**: contours, labelled every fifth line; measured points, lines and areas;
+  sections and transects with codes (A1, A2, … read on the map and on their drawings); GCPs and check
+  points; the edge of the survey; and photo positions.
+- **Around the map**: a grid of crosses or lines with coordinates, a north arrow with the grid
+  convergence (the angle between grid north and true north there), a scale bar and a key.
+- **Title block**: title, site, client, drawing number, revision, drawn and checked by, date, scale,
+  coordinate system, height datum and notes. The app adds notes on the survey (date, photos, map
+  pixel, accuracy of the GCPs, what the heights are above).
+
+The preview redraws as you change things. With *Add sheets*, the PDF goes on to a table of every
+measurement (coordinates, lengths, areas, volumes, heights) and the section drawings. Each long or
+cross-section is drawn to scale with its chainage, heights, a height scale and any vertical
+exaggeration, set out several to a sheet. Choose 150, 200 or 300 dpi for the photo map in the PDF.
+Title-block details you type (drawn by, checked by, client) are remembered for next time.
+
+*Download QGIS package* gives a zip to unzip and open in QGIS (tested with 3.34):
+
+- `<name>.gpkg`, a GeoPackage with:
+  - the photo map as raster tiles in the survey grid;
+  - the measured points, lines, areas and sections, with their figures as attributes;
+  - the GCPs, contours (with heights), survey edge and photo positions;
+  - a `profile_samples` table of every profile and section, with chainage, coordinates and height.
+- `<name>_dsm.tif`, the elevation model as a GeoTIFF in the same grid.
+- `<name>.qgs`, a styled project. Its layers are grouped (survey, terrain, site, imagery), labelled,
+  and styled to match the PDF. A hillshade and height colours are included, switched off. It has a
+  print layout of the same sheet.
+- `profiles/`, each profile and section as CSV and as an SVG drawing.
+- `README.txt`, explaining what each file is.
+
+Everything is in one coordinate system, so nothing is reprojected, and the paths are relative, so the
+folder can be moved. The title block in the layout reads project variables (*Project → Properties →
+Variables*): `site`, `client`, `drawing_no`, `revision`, `drawn_by`, `checked_by`, `date`, `heights`,
+`notes` and `grid_convergence`, with the title from the project title. To use your own drawing
+template, make a layout from your `.qpt` (*Layout Manager → Create from template*) and put
+`[% @drawing_no %]`-style expressions in its labels. The same details then fill in your sheet.
+
 **Plan a mission**
 
 Draw an area, pick the drone, and start from a preset (quick or detailed 2D map, trees and crops, 3D
@@ -231,7 +276,9 @@ waypoint limit, battery). The *Custom* profile covers other cameras.
 - **Coordinates**: map tiles and the GeoTIFF/PNG use Web Mercator (EPSG:3857). The DSM is a UTM
   GeoTIFF with heights relative to the take-off point, or GPS altitude when the photos lack relative
   altitude. With GCPs, DSM heights are in the GCPs' height system (whatever datum or geoid the survey
-  used).
+  used). The survey plan and the QGIS package are in the GCPs' projection, or UTM without GCPs. The
+  photo map is resampled into that grid, and the package's tiles use the map's own pixel size or a
+  coarser one, so that very large maps fit in a phone's memory.
 - **Accuracy** is that of the drone's GPS: internally consistent to centimetres, but possibly offset
   by 1–3 m overall (more on older drones). RTK photos (M3E with an RTK module; positions from `.MRK`
   files are used when present) or GCPs give centimetre positions. The map is placed only by the
@@ -311,6 +358,15 @@ was reported as within the lens allowance.
 Measuring was checked on Brighton Beach at High: a distance and an area measured on the map agreed
 with the same points in UTM to 0.04% and 0.07%, and the volume above a level base equalled the area
 times the mean height above it.
+
+The survey plan and QGIS package were checked on Brighton Beach at High (UTM 15N), with a distance,
+an area, a profile with cross-sections and an area with transects. The PDF passes `qpdf --check` and
+came to 3 sheets at 1:500 on A3. The QGIS package opened in QGIS 3.34 from another folder, with every
+layer valid, styled, labelled and in EPSG:32615, and its layout exported to PNG and PDF. The photo map
+in the GeoPackage was compared with the app's own GeoTIFF by phase correlation: no shift (under
+0.1 cm) and a correlation of 0.999. The dialog was also used on an emulated iPhone 13 (Sheffield
+Park 3 at Standard, with a check point given in British National Grid). The sheet and package came
+out in EPSG:27700, and the package opened in QGIS in that system.
 
 ## Development
 

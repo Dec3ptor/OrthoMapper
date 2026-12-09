@@ -1,7 +1,8 @@
 // Measuring and analysing the finished map: points, distances, areas and volumes, height profiles
 // with cross-sections and transects, and layers that colour the map by height, slope or plant
 // health, with contours. Heights come from the build's surface model.
-import { LocalFrame, toUTM, utmZone, utmEpsg, pxToLonLat } from './geo.js';
+import { LocalFrame, toUTM, fromUTM, utmZone, utmEpsg, pxToLonLat } from './geo.js';
+import { invert } from './gcp.js';
 import { heightFn } from './surface.js';
 import { projectionFor } from './proj.js';
 import { decodeTile, storeLayer } from './tiles.js';
@@ -68,9 +69,9 @@ export function initTools({ L, map, getProject, fmt, esc, toast, report, beforeO
     const disp = abs ? (E, N, z) => f.h0 + z + (E * E + N * N) / (2 * R_EARTH) : (E, N, z) => z;
     const cov = r.coverage ? heightFn(r.coverage) : null;
     const zone = utmZone(f.lat0, f.lon0), south = f.lat0 < 0;
-    let grid = { epsg: utmEpsg(zone, south), name: `WGS 84 / UTM ${zone}${south ? 'S' : 'N'}`, fwd: (lat, lon) => { const u = toUTM(lat, lon, zone, south); return [u.e, u.n]; } };
+    let grid = { epsg: utmEpsg(zone, south), name: `WGS 84 / UTM ${zone}${south ? 'S' : 'N'}`, fwd: (lat, lon) => { const u = toUTM(lat, lon, zone, south); return [u.e, u.n]; }, inv: (x, y) => fromUTM(x, y, zone, south) };
     const gp = p.gcps?.length && p.gcpCrs ? projectionFor(p.gcpCrs.epsg) : null;
-    if (gp && !gp.geographic) grid = { epsg: p.gcpCrs.epsg, name: gp.name, fwd: gp.fwd };
+    if (gp && !gp.geographic) grid = { epsg: p.gcpCrs.epsg, name: gp.name, fwd: gp.fwd, inv: (x, y) => invert(gp.fwd, x, y, [f.lat0, f.lon0]) };
     H = {
       r, p, frame, S, hz, abs, disp, grid,
       hf: (E, N) => disp(E, N, hz(E, N)),
@@ -663,6 +664,75 @@ export function initTools({ L, map, getProject, fmt, esc, toast, report, beforeO
     return h;
   }
 
+  // ---------------- data for the plan sheet and the QGIS export ----------------
+  /**
+   * The finished map's measurements and surface, in the map's grid (the GCPs' projected system, or
+   * UTM), heights as shown in the app. Section letters: each measure with sections gets a letter (A, B…)
+   * and its lines a number (A1, A2…).
+   */
+  function surveyData() {
+    if (!ctx()) return null;
+    const flat = H.kind === 'plane', g = H.grid, p = H.p, r = H.r;
+    const toG = (E, N) => g.fwd(...toLL(E, N));
+    const fromG = (x, y) => toEN(g.inv(x, y));
+    const hz = (E, N) => (flat ? null : +H.hf(E, N).toFixed(3));
+    const G3 = ([E, N]) => { const [x, y] = toG(E, N); return [x, y, hz(E, N) ?? 0]; };
+    const st = flat ? null : gridStats();
+    let letter = 0;
+    const measures = list().map((m) => {
+      const res = fresh(m);
+      const pts = m.ll.map(toEN);
+      const o = { name: m.name, type: m.type, pts: pts.map(G3), attrs: { name: m.name, kind: m.type === 'line' ? 'distance' : m.type }, sections: [], profile: null };
+      if (m.type === 'point') {
+        const [x, y] = toG(...pts[0]);
+        Object.assign(o.attrs, { easting: +x.toFixed(3), northing: +y.toFixed(3), latitude: +m.ll[0][0].toFixed(8), longitude: +m.ll[0][1].toFixed(8), height_m: hz(...pts[0]) });
+      } else if (m.type === 'area') {
+        const A = res.A;
+        Object.assign(o.attrs, { area_m2: +A.area.toFixed(3), perimeter_m: +A.perimeter.toFixed(3) });
+        if (!flat) Object.assign(o.attrs, { surface_area_m2: +A.surfaceArea.toFixed(3), min_height_m: +A.zmin.toFixed(3), max_height_m: +A.zmax.toFixed(3), mean_height_m: +A.zmean.toFixed(3), volume_base: A.base.kind === 'fit' ? 'plane through the edge' : `level ${A.base.c.toFixed(3)} m`, cut_m3: +A.cut.toFixed(3), fill_m3: +A.fill.toFixed(3), net_m3: +A.net.toFixed(3) });
+      } else {
+        const P = res.P;
+        Object.assign(o.attrs, { length_m: +P.length.toFixed(3) });
+        if (!flat) {
+          Object.assign(o.attrs, { length_3d_m: +P.length3d.toFixed(3), height_change_m: +(P.end - P.start).toFixed(3), climb_m: +P.climb.toFixed(3), descent_m: +P.descent.toFixed(3), min_height_m: +P.zmin.toFixed(3), max_height_m: +P.zmax.toFixed(3), steepest_slope_pct: +(P.maxSlope * 100).toFixed(2) });
+          if (m.type === 'profile') o.profile = { d: Array.from(P.d), z: Array.from(P.z), xy: Array.from({ length: P.n }, (_, i) => toG(P.E[i], P.N[i])) };
+        }
+      }
+      if (res.sections?.length && !flat) {
+        const L = String.fromCharCode(65 + (letter++ % 26));
+        o.letter = L;
+        res.sections.forEach((s, k) => {
+          const S = sectionProfile(m, k);
+          o.sections.push({
+            code: `${L}${k + 1}`, label: s.label, kind: m.type === 'area' ? 'transect' : 'cross-section', of: m.name,
+            a: toG(...s.a), b: toG(...s.b), chainage: s.chainage ?? null, offset: S.off,
+            x: S.x, z: Array.from(S.P.z), length: S.P.length,
+          });
+        });
+      }
+      return o;
+    });
+    // ground control: the surveyed position, and how far the map put the point from it
+    const rows = new Map((r.gcp?.points || []).map((x) => [x.name, x]));
+    const gcps = (p.gcps || []).filter((x) => x.lat != null).map((x) => {
+      const q = rows.get(x.name), [gx, gy] = g.fwd(x.lat, x.lon);
+      return { name: x.name, check: !!x.check, xy: [gx, gy], h: +x.h, marks: x.marks?.size || 0, err: q?.d || null };
+    });
+    // photo positions as aligned
+    const photos = p.ds.images.filter((im) => im.enabled !== false && im.C).map((im) => ({ name: im.name, xy: toG(im.C[0], im.C[1]), z: H.abs ? H.disp(im.C[0], im.C[1], im.C[2]) : im.C[2], aligned: !!im.aligned, time: im.meta?.time ?? null, reproj: im.reproj ?? null, gpsShift: im.gpsShift ?? null }));
+    // the map's edge: where the coverage mask crosses one half
+    let outline = [];
+    if (r.coverage) outline = M.contourLines(r.coverage, [0.5])[0].lines.filter((l) => l.closed && l.pts.length > 3).map((l) => l.pts.map(([E, N]) => toG(E, N)));
+    const step = flat ? 0 : contourStepValue() || M.contourInterval(st.zmin, st.zmax);
+    return {
+      grid: g, flat, kind: H.kind, abs: H.abs, heightName: heightName(), heightNote: heightNote(), stats: st, cell: H.cell,
+      toG, fromG, hf: (E, N) => H.hf(E, N), inside: H.inside, slopeF: H.slopeF, shadeF: H.shadeF,
+      measures, gcps, photos, outline, colourBy, opacity, contourStep: step, contourAuto: !contourStepValue(),
+      contours: (st2 = step) => (flat || !st2 ? [] : contourSets(st2).map((c) => ({ level: c.level, major: isMajor(c.level, st2), lines: c.lines.map((l) => ({ closed: l.closed, pts: l.pts.map(([E, N]) => toG(E, N)) })) }))),
+      gcpResult: r.gcp ? { control: r.gcp.control, check: r.gcp.check } : null,
+    };
+  }
+
   // ---------------- the list in the side panel ----------------
   const $ = (id) => document.getElementById(id);
   function renderList() {
@@ -881,18 +951,23 @@ export function initTools({ L, map, getProject, fmt, esc, toast, report, beforeO
     if ($('btnContDxf')) { $('btnContDxf').disabled = !can; $('btnContGeo').disabled = !can; }
   }
 
-  function contourFiles(fmtOut) {
-    if (!ctx() || H.kind === 'plane') return;
+  /** Contour lines over the whole map at `step` m (in the local frame), each level's lines. */
+  function contourSets(step) {
     const S = H.S, st = gridStats();
-    const step = contourStepValue() || M.contourInterval(st.zmin, st.zmax);
     const D = new Float32Array(S.w * S.h), ok = new Uint8Array(S.w * S.h);
     for (let j = 0; j < S.h; j++) for (let i = 0; i < S.w; i++) {
       const k = j * S.w + i, E = S.x0 + i * S.cell, N = S.y0 + j * S.cell;
       D[k] = H.disp(E, N, S.z[k]); ok[k] = H.inside(E, N) ? 1 : 0;
     }
-    const levels = M.levelsBetween(st.zmin, st.zmax, step);
-    const sets = M.contourLines({ ...S, z: D }, levels, ok);
-    const major = (v) => Math.abs(v / (5 * step) - Math.round(v / (5 * step))) < 1e-6;
+    return M.contourLines({ ...S, z: D }, M.levelsBetween(st.zmin, st.zmax, step), ok);
+  }
+  const isMajor = (v, step) => Math.abs(v / (5 * step) - Math.round(v / (5 * step))) < 1e-6;
+  function contourFiles(fmtOut) {
+    if (!ctx() || H.kind === 'plane') return;
+    const st = gridStats();
+    const step = contourStepValue() || M.contourInterval(st.zmin, st.zmax);
+    const sets = contourSets(step);
+    const major = (v) => isMajor(v, step);
     const name = `${baseName(H.p)}_contours_${String(step).replace('.', '_')}m`;
     let n = 0;
     if (fmtOut === 'dxf') {
@@ -941,7 +1016,7 @@ export function initTools({ L, map, getProject, fmt, esc, toast, report, beforeO
   function setEnabled(on) { enabled = on; if (!on) close(); refresh(); }
 
   return {
-    refresh, close, setEnabled,
+    refresh, close, setEnabled, surveyData,
     get drawing() { return !!draw; },
     addPoint: (ll) => addPoint(ll),
     get open() { return !!mode; },

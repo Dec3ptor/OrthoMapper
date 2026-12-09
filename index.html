@@ -137,6 +137,7 @@
         <div class="row wrap"><button id="btnPick" class="btn">Choose photo for a spot</button><button id="btnPickUndo" class="btn" disabled>Undo last choice</button></div>
         <h3>Download</h3>
         <div class="exports">
+          <button class="btn" id="btnPlan">Survey plan <small>PDF drawing or QGIS project</small></button>
           <button class="btn" data-export="geotiff">GeoTIFF <small>full resolution, for GIS</small></button>
           <button class="btn" data-export="png">PNG + world file</button>
           <button class="btn" data-export="kmz">KMZ <small>Google Earth</small></button>
@@ -330,6 +331,62 @@
   <label class="field ai-paste">The AI's file<textarea id="aiPaste" rows="6" spellcheck="false" placeholder="name,lat,lon,height,type&#10;GCP1,51.50123456,-0.12345678,12.345,control"></textarea></label>
   <div class="row wrap"><button type="button" class="btn primary" id="aiUse" disabled>Use these points</button><span id="aiPasteMsg" class="small"></span></div>
   <p class="muted small">The brief contains the site's location and the photo positions. Nothing leaves this device unless you paste or upload it somewhere.</p>
+</dialog>
+<dialog id="planDialog" class="plan-dialog" aria-labelledby="planTitle">
+  <div class="ai-head"><h2 id="planTitle">Survey plan</h2><button type="button" class="ai-close" aria-label="Close" title="Close">✕</button></div>
+  <div class="plan-body">
+    <form class="plan-form" onsubmit="return false">
+      <fieldset><legend>Sheet</legend>
+        <div class="grid3">
+          <label class="field">Paper<select data-p="paper"><option>A4</option><option selected>A3</option><option>A2</option><option>A1</option><option>A0</option></select></label>
+          <label class="field">Orientation<select data-p="orient"><option value="landscape">Landscape</option><option value="portrait">Portrait</option></select></label>
+          <label class="field">Scale<select data-p="scale"></select></label>
+        </div>
+        <label class="field">Background<select data-p="background">
+          <option value="ortho">Photo map</option><option value="ortho-height">Photo map, coloured by height</option><option value="ortho-slope">Photo map, coloured by slope</option>
+          <option value="height">Height colours</option><option value="slope">Slope colours</option><option value="none">None (lines only)</option></select></label>
+      </fieldset>
+      <fieldset><legend>Show</legend>
+        <div class="checks">
+          <label class="check"><input type="checkbox" data-s="contours" checked> Contours</label>
+          <label class="check"><input type="checkbox" data-s="measures" checked> Measurements</label>
+          <label class="check"><input type="checkbox" data-s="sections" checked> Sections, transects</label>
+          <label class="check"><input type="checkbox" data-s="labels" checked> Labels</label>
+          <label class="check"><input type="checkbox" data-s="gcps" checked> Ground control</label>
+          <label class="check"><input type="checkbox" data-s="outline" checked> Edge of the survey</label>
+          <label class="check"><input type="checkbox" data-s="photos"> Photo positions</label>
+          <label class="check"><input type="checkbox" data-s="gridLines"> Grid lines (not just crosses)</label>
+        </div>
+        <div class="grid2">
+          <label class="field">Contour every (m)<input type="number" min="0.05" step="0.05" data-p="contourStep" placeholder="auto"></label>
+          <label class="field">PDF detail<select data-p="dpi"><option value="150">150 dpi (smaller file)</option><option value="200" selected>200 dpi</option><option value="300">300 dpi (print)</option></select></label>
+        </div>
+        <label class="check"><input type="checkbox" data-p="extraSheets" checked> Add sheets with the measurements table and the section drawings</label>
+      </fieldset>
+      <fieldset><legend>Title block</legend>
+        <label class="field">Title<input data-f="title" placeholder="Drone survey"></label>
+        <div class="grid2">
+          <label class="field">Site<input data-f="site"></label>
+          <label class="field">Client<input data-f="client"></label>
+          <label class="field">Drawing no.<input data-f="drawing_no"></label>
+          <label class="field">Revision<input data-f="revision" placeholder="A"></label>
+          <label class="field">Drawn by<input data-f="drawn_by"></label>
+          <label class="field">Checked by<input data-f="checked_by"></label>
+          <label class="field">Date<input type="date" data-f="date"></label>
+          <label class="field" data-gcp-only>Height datum<input data-f="datum" placeholder="e.g. ODN"></label>
+        </div>
+        <label class="field">Notes<textarea data-p="notes" rows="2" placeholder="Anything to add to the survey notes on the sheet"></textarea></label>
+      </fieldset>
+    </form>
+    <div class="plan-side">
+      <div class="plan-preview"><canvas id="planCanvas" aria-label="Preview of the sheet"></canvas><p class="plan-wait muted small" hidden>Drawing the preview…</p></div>
+      <div class="plan-nav row"><button type="button" class="btn" data-act="prev" aria-label="Previous sheet">‹</button><span id="planSheet" class="small"></span><button type="button" class="btn" data-act="next" aria-label="Next sheet">›</button></div>
+      <p id="planInfo" class="muted small"></p>
+      <div class="row wrap"><button type="button" class="btn primary" id="planPdf">Download PDF</button><button type="button" class="btn" id="planQgis">Download QGIS package</button></div>
+      <p class="muted small">The QGIS package is a zip: the photo map and every layer in a GeoPackage, the elevation model, and a styled QGIS project with this sheet as a print layout. Use your own layout template with it if you have one.</p>
+      <p id="planStatus" class="small" role="status"></p>
+    </div>
+  </div>
 </dialog>
 </body>
 </html>

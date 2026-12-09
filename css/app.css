@@ -254,3 +254,39 @@ details > summary { margin: 6px 0; }
 .ai-dialog .ai-paste { display: block; margin-top: 6px; }
 .ai-dialog #aiPasteMsg.bad { color: var(--bad); } .ai-dialog #aiPasteMsg.ok { color: var(--good); }
 #gcpConv, #gcpCheck { margin: 8px 0; }
+
+/* survey plan dialog */
+.plan-dialog { width: min(1180px, calc(100vw - 24px)); max-height: calc(100vh - 24px); border: none; border-radius: 14px; padding: 14px 16px 12px; box-shadow: 0 12px 40px rgba(0,0,0,.35); color: var(--ink); }
+.plan-dialog::backdrop { background: rgba(8, 24, 28, .45); }
+.plan-dialog h2 { font-size: 17px; margin: 0; }
+.plan-dialog .ai-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.plan-dialog .ai-close { background: none; border: none; font-size: 18px; padding: 4px 8px; cursor: pointer; }
+.plan-dialog[open] { display: flex; flex-direction: column; overflow: hidden; }
+.plan-body { display: grid; grid-template-columns: minmax(300px, 380px) minmax(0, 1fr); gap: 16px; margin-top: 8px; flex: 1; min-height: 0; }
+.plan-form, .plan-side { overflow-y: auto; min-height: 0; max-height: calc(100vh - 90px); }
+.plan-form { padding-right: 4px; min-width: 0; }
+.plan-form .grid2 { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+.plan-form .checks { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+.plan-form .field { min-width: 0; }
+.plan-form .field input, .plan-form .field select { min-width: 0; max-width: 100%; box-sizing: border-box; }
+.plan-form fieldset { border: 1px solid var(--line); border-radius: 10px; padding: 4px 10px 8px; margin: 0 0 10px; }
+.plan-form legend { font-weight: 700; font-size: 13px; padding: 0 4px; }
+.plan-form textarea, .plan-form .field input:not([type=checkbox]) { width: 100%; box-sizing: border-box; }
+.plan-form textarea { border: 1px solid var(--line); border-radius: 8px; padding: 6px 8px; font: inherit; font-weight: 500; resize: vertical; }
+.plan-form .grid3 { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr) minmax(0, 1.2fr); gap: 0 8px; }
+.plan-form .checks { display: grid; gap: 0 8px; }
+.plan-form .check { font-size: 13px; }
+.plan-side { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.plan-preview { position: relative; background: #e9eeee; border-radius: 10px; padding: 8px; display: flex; align-items: center; justify-content: center; min-height: 240px; }
+.plan-preview canvas { max-width: 100%; height: auto; max-height: calc(100vh - 300px); box-shadow: 0 2px 10px rgba(0,0,0,.25); background: #fff; }
+.plan-wait { position: absolute; top: 10px; right: 14px; margin: 0; background: rgba(255,255,255,.85); padding: 2px 8px; border-radius: 6px; }
+.plan-nav { justify-content: center; }
+.plan-nav .btn { min-width: 44px; }
+#planStatus.bad { color: var(--bad); }
+@media (max-width: 820px) {
+  .plan-dialog[open] { display: block; overflow-y: auto; }
+  .plan-body { grid-template-columns: minmax(0, 1fr); }
+  .plan-form, .plan-side { max-height: none; overflow: visible; }
+  .plan-side { order: -1; }
+  .plan-preview canvas { max-height: 46vh; }
+}
