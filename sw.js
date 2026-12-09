@@ -1,5 +1,5 @@
 // Offline app shell: cache-first for the app's own files; map tiles and everything else go to the network.
-const CACHE = 'orthomapper-v14';
+const CACHE = 'orthomapper-v15';
 const SHELL = [
   './', 'index.html', 'css/app.css', 'manifest.webmanifest', 'icons/icon.svg', 'icons/icon-192.png',
   'vendor/leaflet/leaflet.js', 'vendor/leaflet/leaflet.css',
@@ -16,8 +16,10 @@ self.addEventListener('activate', (e) => {
 self.addEventListener('fetch', (e) => {
   const url = new URL(e.request.url);
   if (e.request.method !== 'GET' || url.origin !== location.origin) return;
-  // network first so updates arrive; cache as fallback for offline use
-  e.respondWith(fetch(e.request).then((r) => {
+  // network first so updates arrive, asking the server even when the browser holds a copy (GitHub
+  // Pages lets it keep one for 10 minutes); the cache is the fallback for offline use
+  const req = e.request.mode === 'navigate' ? new Request(e.request.url, { cache: 'no-cache', credentials: 'same-origin' }) : new Request(e.request, { cache: 'no-cache' });
+  e.respondWith(fetch(req).then((r) => {
     if (r.ok) { const copy = r.clone(); caches.open(CACHE).then((c) => c.put(e.request, copy)); }
     return r;
   }).catch(() => caches.match(e.request, { ignoreSearch: true })));

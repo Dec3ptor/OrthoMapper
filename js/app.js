@@ -31,6 +31,8 @@ L.control.scale({ imperial: false, maxWidth: 160 }).addTo(map);
 // ---------------- state ----------------
 const logLines = [];
 const CRUMB = 'om.buildRunning', LOWMEM = 'om.lowMem'; // see crumbCheck
+// shown in each build's log and in the report after a crash, to tell which version of the app ran
+const APP_VERSION = '2026-12-09c';
 let project = newProject();
 let preset = localStorage.getItem('om.preset') || 'high';
 if (!PRESETS[preset]) preset = 'high';
@@ -56,7 +58,7 @@ function newProject() {
 let crumb = null;
 function crumbSave() { try { if (crumb) localStorage.setItem(CRUMB, JSON.stringify(crumb)); } catch { /* full or private */ } }
 function crumbStart(what) {
-  crumb = { what, preset, photos: enabledImages(project.ds).length, lowMem: !!project.lowMem, stage: '', log: [], trace: [], t0: performance.now() };
+  crumb = { what, preset, photos: enabledImages(project.ds).length, lowMem: !!project.lowMem, version: APP_VERSION, stage: '', log: [], trace: [], t0: performance.now() };
   crumbSave();
 }
 function crumbEnd(ok) {
@@ -69,7 +71,7 @@ function crumbCheck() {
   try { c = JSON.parse(localStorage.getItem(CRUMB) || 'null'); localStorage.removeItem(CRUMB); } catch { /* ignore */ }
   if (!c) return;
   const stage = STAGES[c.stage] || c.stage || 'getting ready', last = c.log[c.log.length - 1];
-  addLog(`The last ${c.what} (${PRESETS[c.preset]?.label || c.preset}, ${c.photos} photos${c.lowMem ? ', low-memory mode' : ''}) stopped while ${stage.toLowerCase()}${last ? ` (last step: “${last}”)` : ''}. The browser reloaded the page, which on a phone means it ran out of memory.`, 'warn');
+  addLog(`The last ${c.what} (${PRESETS[c.preset]?.label || c.preset}, ${c.photos} photos${c.lowMem ? ', low-memory mode' : ''}, app version ${c.version || 'before 2026-12-09c'}) stopped while ${stage.toLowerCase()}${last ? ` (last step: “${last}”)` : ''}. The browser reloaded the page, which on a phone means it ran out of memory.`, 'warn');
   if (c.trace?.length) addLog(`Its last steps (time since the start): ${c.trace.join(' · ')}`, 'warn');
   try { localStorage.setItem(LOWMEM, '1'); } catch { /* ignore */ }
   project.setLowMemory(true);
@@ -254,6 +256,7 @@ function onEvent(type, d) {
     pointsLayer = d.points?.n ? makePointLayer(d.points, frame()) : null;
     if (pointsLayer && !$('lyrPoints').checked) { pointsLayer.addTo(procLayers); pointsShownByBuild = true; }
     else if (pointsLayer) pointsLayer.addTo(procLayers);
+    onEvent('trace', { text: `tie points drawn: ${(pointsLayer?.n ?? 0).toLocaleString()}` });
   } else if (type === 'blocks') {
     live.blocks.clearLayers();
     live.blocks.addTo(procLayers);
@@ -326,7 +329,9 @@ function makePointLayer(pts, fr) {
       }
     },
   });
-  return new Layer({ pane: 'overlayPane' });
+  const layer = new Layer({ pane: 'overlayPane' });
+  layer.n = m;
+  return layer;
 }
 function setBusy(b) {
   busy = b;
@@ -658,6 +663,7 @@ async function build() {
   tools.close();
   setBusy(true);
   crumbStart('build');
+  addLog(`${PRESETS[preset].label} build, app version ${APP_VERSION}${project.lowMem ? ', low-memory mode' : ''}.`);
   let ok = false;
   const t0 = performance.now();
   try {
@@ -669,6 +675,9 @@ async function build() {
       await project.align(preset);
       project.alignKey = key;
       drawPhotoLayers();
+      onEvent('trace', { text: 'photo outlines drawn' });
+      // let the screen show the alignment's result before the map is started
+      await new Promise((r) => requestAnimationFrame(() => setTimeout(r, 0)));
     }
     const zOverride = $('zoomSel').value ? +$('zoomSel').value : undefined;
     project.renderOpts = mapOpts();

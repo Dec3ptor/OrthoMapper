@@ -370,7 +370,8 @@ waypoint limit, battery). The *Custom* profile covers other cameras.
     show from two zoom levels further out than they are drawn (at most ~100 on a phone screen) and
     only over the photos. Further out, the drawn blocks fill in green on the map instead.
   - If the browser still ends a build, the app notices when the page opens again: the log says
-    which stage it stopped in and its last steps inside that stage, with sizes, and the next build
+    which stage it stopped in, the app version that ran (each build's log starts with it too) and
+    its last steps inside that stage, with sizes, and the next build
     runs in **low-memory mode**. One job runs at a time, workers are replaced after each heavy job,
     there are longer pauses between stages, and the brightness balance runs on the page rather
     than in a worker (the screen waits a moment). It is slower, the map is the same, and the mode
