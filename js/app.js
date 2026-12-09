@@ -419,6 +419,7 @@ function stat(label, value, cls = '') { return `<div class="stat ${cls}"><b>${va
 function renderQuality() {
   const a = project.analysis;
   if (!a) return;
+  showAreaInfo(); // the photos the area takes are checked again once the flying height is measured
   const s = a.summary;
   const ov = (x, good, ok) => (x == null ? '' : x >= good ? 'good' : x >= ok ? 'warn' : 'bad');
   $('qualityStats').innerHTML =
