@@ -68,7 +68,7 @@ export function validR2(K) {
 }
 
 /** Project world point. Returns [u, v, depth] or null if behind camera. */
-export function project(K, R, C, X, Y, Z, r2max = Infinity) {
+export function project(K, R, C, X, Y, Z, r2max = Infinity, out = null) {
   const dx = X - C[0], dy = Y - C[1], dz = Z - C[2];
   const zc = R[6] * dx + R[7] * dy + R[8] * dz;
   if (zc <= 1e-6) return null;
@@ -78,6 +78,7 @@ export function project(K, R, C, X, Y, Z, r2max = Infinity) {
   const rad = 1 + r2 * (K.k1 + r2 * (K.k2 + r2 * K.k3));
   const xd = x * rad + 2 * K.p1 * x * y + K.p2 * (r2 + 2 * x * x);
   const yd = y * rad + K.p1 * (r2 + 2 * y * y) + 2 * K.p2 * x * y;
+  if (out) { out[0] = K.f * xd + K.cx; out[1] = K.f * yd + K.cy; out[2] = zc; return out; }
   return [K.f * xd + K.cx, K.f * yd + K.cy, zc];
 }
 

@@ -63,11 +63,7 @@ export class Project {
     const hc = navigator.hardwareConcurrency || 4;
     this.poolSize = poolSize || Math.max(2, Math.min(this.mobile ? 3 : 8, hc - 1));
     this.pool = new Pool(new URL('./worker.js', import.meta.url), this.poolSize);
-    // memory for worker jobs running together: what is left after the page itself, generously
-    // on a computer, carefully on a phone (the tab is ended, not slowed, when it takes too much)
-    this.pool.memBudget = this.memMB * (this.mobile ? 0.3 : 0.45);
-    // on a phone, workers that decode whole photos are replaced every few photos (see Pool.retire)
-    if (this.mobile) for (const [t, n] of [['prep', 4], ['render', 3], ['crop', 4]]) this.pool.retire.set(t, n);
+    this.setLowMemory(false);
     // grey photo copies go to the device's storage when there would be too many to hold
     this.scratchOK = !!globalThis.navigator?.storage?.getDirectory;
     this.scratch = null;
@@ -179,6 +175,7 @@ export class Project {
     this.spill = !!this.scratch && (this.mobile || greyMB > this.memMB * 0.15);
     await this.prepList(need(), P);
     this.pool.recycle();
+    await this.settle();
     if (this.ds.frame.groundGuess != null) {
       await this.estimateGround();
       // the measured flying height changes the footprints, so the area may take in other photos
@@ -250,6 +247,7 @@ export class Project {
     }));
     this.checkCancel();
     this.pool.recycle(); // hand back the matching workers' memory before the adjustment
+    await this.settle();
     results.sort((x, y) => x.i - y.i || x.j - y.j);
     const nMatch = results.reduce((s, r) => s + r.matches.length / 8, 0);
     this.log(`Matched ${results.length}/${pairs.length} pairs, ${Math.round(nMatch).toLocaleString()} tie points in ${((performance.now() - t0) / 1000).toFixed(0)} s.`);
@@ -259,17 +257,25 @@ export class Project {
     const P = PRESETS[preset];
     // the matches are handed over, not copied (the page has no further use for them), and the
     // adjustment runs on its own: nothing else starts while it holds the tie points
-    const r = await this.pool.run('recon', {
-      ds: dsPlain, kps, pairs: results, surfaceMode: P.surface,
-      opts: { freeIntrinsics: ['f', 'cx', 'cy', 'k1', 'k2', 'p1', 'p2'], huber: 1.5 / s, gcps: this.gcpInput(), releasePairs: true },
-    }, results.map((x) => x.matches.buffer), (msg) => {
+    const onMsg = (msg) => {
       if (msg.log) this.log(msg.log);
       if (msg.f != null) this.progress({ stage: 'adjust', f: msg.f });
       if (msg.cams) this.event('cams', { cams: msg.cams });
-    }, Infinity);
+    };
+    const a = await this.pool.run('recon', {
+      ds: dsPlain, kps, pairs: results,
+      opts: { freeIntrinsics: ['f', 'cx', 'cy', 'k1', 'k2', 'p1', 'p2'], huber: 1.5 / s, gcps: this.gcpInput(), releasePairs: true },
+    }, results.map((x) => x.matches.buffer), onMsg, Infinity);
     results.length = 0;
+    // end the alignment worker before the rest: Safari gives a worker's memory back only when it ends
     this.pool.recycle();
-    if (!r.ok) throw new Error(r.reason || 'Alignment failed.');
+    if (!a.ok) throw new Error(a.reason || 'Alignment failed.');
+    await this.settle();
+    const T = a.trackData, tf = new Set([a.points.xyz, a.points.err, ...Object.values(T)].filter((x) => ArrayBuffer.isView(x)).map((x) => x.buffer));
+    const fin = await this.pool.run('reconFinish', { ds: a.ds, points: a.points, trackData: T, surfaceMode: P.surface }, [...tf], onMsg, Infinity);
+    this.pool.recycle();
+    await this.settle();
+    const r = { ok: true, rms: a.rms, aligned: a.aligned, unconnected: a.unconnected, tracks: a.tracks, gpsResidualMedian: a.gpsResidualMedian, intrinsics: a.intrinsics, gcp: a.gcp, ...fin };
     // apply results
     for (const u of r.images) {
       const im = ds.images[u.id];
@@ -294,6 +300,31 @@ export class Project {
   seamGrey(id) {
     const g = this.greyArg(id);
     return { grey: g.grey, ref: g.ref, file: g.file, gw: g.w, gh: g.h };
+  }
+
+  /**
+   * Memory settings. Normal: jobs run side by side within a budget, generously on a computer and
+   * carefully on a phone (the tab is ended, not slowed, when it takes too much), and on a phone the
+   * workers that decode whole photos are replaced every few photos (see Pool.retire).
+   * Low-memory mode (after the browser ended a build): one job at a time in a small budget, workers
+   * replaced after each heavy job, and pauses between stages for the browser to take memory back.
+   * Slower; the result is the same.
+   */
+  setLowMemory(on) {
+    this.lowMem = !!on;
+    const P = this.pool;
+    P.size = on ? 1 : this.poolSize;
+    P.memBudget = this.memMB * (on ? 0.2 : this.mobile ? 0.3 : 0.45);
+    P.retire.clear();
+    const retire = on ? [['prep', 1], ['render', 1], ['crop', 1], ['preview', 2], ['match', 8], ['shift', 8], ['seamSamples', 8], ['fillGaps', 16], ['pyramid', 32]]
+      : this.mobile ? [['prep', 4], ['render', 3], ['crop', 4]] : [];
+    for (const [t, n] of retire) P.retire.set(t, n);
+  }
+
+  /** After a stage's workers are ended: a moment for the browser to take their memory back (phones). */
+  settle() {
+    const ms = this.lowMem ? 1500 : this.mobile ? 300 : 0;
+    return ms ? new Promise((r) => setTimeout(r, ms)) : Promise.resolve();
   }
 
   /** Scratch session for finished tiles: on a phone (or a very big job) they go to storage too. */
@@ -475,6 +506,8 @@ export class Project {
       for (const e of this.seamEdits) if ((await this.applySeamEdit(e, { render: false, record: false, undo: true })).changed) n++;
       if (n) this.log(`Kept ${n} photo choice(s) made by hand.`);
     }
+    this.pool.recycle(); // the seam workers held grey photo copies
+    await this.settle();
     const blocks = ctx.blocks;
     for (let by = by0; by <= by1; by++) for (let bx = bx0; bx <= bx1; bx++) {
       const px0 = bx * BT * 256, py0 = by * BT * 256, size = BT * 256;
@@ -506,6 +539,7 @@ export class Project {
     this.checkCancel();
     this.log(`Rendered ${this.store.count.toLocaleString()} tiles in ${((performance.now() - t0) / 1000).toFixed(0)} s.`);
     this.pool.recycle();
+    await this.settle();
     await this.buildPyramid(z - 2, P);
     if (gapTiles.size) {
       if (RO.gaps === 'fill') await this.fillGaps(gapTiles, P);

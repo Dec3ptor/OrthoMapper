@@ -1,7 +1,7 @@
 // Reconstruction driver: tracks -> staged bundle adjustment -> refined poses, intrinsics and
 // a filtered sparse point cloud. Pure (no DOM), runs in a worker or Node.
 import { buildTracks, trackStats } from './tracks.js';
-import { bundleAdjust, problemFromTracks, pruneOutliers, cameraResiduals } from './ba.js';
+import { bundleAdjust, problemFromTracks, pruneOutliers, cameraResiduals, releaseScratch } from './ba.js';
 import { project, triangulate } from './camera.js';
 import { median, quantile, mat3Mul, mat3T } from './linalg.js';
 import { fitSimilarity3D, applySim, simAngle } from './gcp.js';
@@ -143,6 +143,7 @@ export function reconstruct(ds, kps, pairs, opts = {}) {
     if (gcp.check.n) log(`Check points: error ${cm(gcp.check.xy)} horizontal, ${cm(gcp.check.z)} vertical (RMS of ${gcp.check.n}).`);
   }
 
+  releaseScratch(); // the adjustments are done
   // final triangulation of every track with refined poses (the full set, for the surface)
   const points = triangulateAll(tracks, ds, camOf, cams, intr, opts.maxPointErr || 2.5 * huber);
   log(`Sparse cloud: ${points.n.toLocaleString()} points (median error ${points.medianErr.toFixed(2)} px).`);

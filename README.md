@@ -358,7 +358,14 @@ waypoint limit, battery). The *Custom* profile covers other cameras.
   - Drawing loads only the photos that reach each block of the map. Multi-band blending (Max) takes
     them one at a time and lets each go once it is added.
   - On a phone, the workers that decode whole photos are replaced every few photos, so the memory
-    they used is given back.
+    they used is given back, with a short pause between stages for the browser to take it back.
+    The alignment's own worker is ended before the brightness balance and surface model start in a
+    fresh one: Safari's JavaScript engine (JavaScriptCore, measured with Bun) holds about twice
+    what the alignment uses until it ends, and reuses its working arrays between passes.
+  - If the browser still ends a build, the app notices when the page opens again: the log says
+    which stage it stopped in, and the next build runs in **low-memory mode**. One job runs at a
+    time, workers are replaced after each heavy job, and there are longer pauses between stages.
+    It is slower, the map is the same, and the mode turns off once a build finishes.
 
   None of this changes the result. The tests check the leaner code against the earlier versions.
   Brighton Beach at Max gives the same tiles, GeoTIFF and DSM, byte for byte, as before these

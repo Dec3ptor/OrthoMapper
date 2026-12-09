@@ -30,6 +30,7 @@ L.control.scale({ imperial: false, maxWidth: 160 }).addTo(map);
 
 // ---------------- state ----------------
 const logLines = [];
+const CRUMB = 'om.buildRunning', LOWMEM = 'om.lowMem'; // see crumbCheck
 let project = newProject();
 let preset = localStorage.getItem('om.preset') || 'high';
 if (!PRESETS[preset]) preset = 'high';
@@ -42,13 +43,43 @@ layers.cams.addTo(procLayers);
 function newProject() {
   const p = new Project({ log: addLog, progress: onProgress, event: onEvent });
   p.logLines = logLines;
+  if (localStorage.getItem(LOWMEM) === '1') p.setLowMemory(true);
   $('workerCount').textContent = p.poolSize;
   return p;
+}
+
+// ---------------- when the browser ends the page during a build ----------------
+// A phone's browser reloads a page that takes more memory than it allows, and the page hears
+// nothing. So while a build runs, what it is doing is noted in localStorage; leaving the page
+// normally clears the note. A note found when the page opens means the browser ended it: the app
+// says where, and the next build runs in low-memory mode (see Project.setLowMemory).
+let crumb = null;
+function crumbSave() { try { if (crumb) localStorage.setItem(CRUMB, JSON.stringify(crumb)); } catch { /* full or private */ } }
+function crumbStart(what) {
+  crumb = { what, preset, photos: enabledImages(project.ds).length, lowMem: !!project.lowMem, stage: '', log: [] };
+  crumbSave();
+}
+function crumbEnd(ok) {
+  crumb = null;
+  try { localStorage.removeItem(CRUMB); if (ok) localStorage.removeItem(LOWMEM); } catch { /* ignore */ }
+}
+window.addEventListener('pagehide', () => crumbEnd(false));
+function crumbCheck() {
+  let c = null;
+  try { c = JSON.parse(localStorage.getItem(CRUMB) || 'null'); localStorage.removeItem(CRUMB); } catch { /* ignore */ }
+  if (!c) return;
+  const stage = STAGES[c.stage] || c.stage || 'getting ready', last = c.log[c.log.length - 1];
+  addLog(`The last ${c.what} (${PRESETS[c.preset]?.label || c.preset}, ${c.photos} photos${c.lowMem ? ', low-memory mode' : ''}) stopped while ${stage.toLowerCase()}${last ? ` (last step: “${last}”)` : ''}. The browser reloaded the page, which on a phone means it ran out of memory.`, 'warn');
+  try { localStorage.setItem(LOWMEM, '1'); } catch { /* ignore */ }
+  project.setLowMemory(true);
+  addLog('Low-memory mode is on until a build finishes: one step at a time, slower, the same map. Load the photos again to start.', 'warn');
+  toast('The last build ran out of memory. Low-memory mode is on: load the photos again.', 10000);
 }
 
 // ---------------- log / progress / toast ----------------
 function addLog(msg, level = 'info') {
   logLines.push(msg);
+  if (crumb) { crumb.log.push(String(msg).slice(0, 200)); if (crumb.log.length > 5) crumb.log.shift(); crumbSave(); }
   const li = document.createElement('li');
   li.textContent = msg;
   li.className = level;
@@ -75,6 +106,7 @@ window.L.DomEvent.disableClickPropagation(hud);
 hud.querySelector('.hud-cancel').addEventListener('click', () => { if (wait) endWait('dismissed'); else $('btnCancel').click(); });
 let prog = null, progFrame = 0, stageName = null, stageT0 = 0;
 function onProgress(p) {
+  if (crumb && p.stage && p.stage !== crumb.stage) { crumb.stage = p.stage; crumbSave(); }
   if (p.stage !== stageName) { stageName = p.stage; stageT0 = performance.now(); prog = { ...p }; }
   else prog = { ...prog, ...p };
   if (!progFrame) progFrame = requestAnimationFrame(paintProgress);
@@ -410,8 +442,9 @@ $('btnClear').addEventListener('click', () => {
 $('btnAnalyse').addEventListener('click', async () => {
   if (busy) return;
   setBusy(true);
+  crumbStart('photo check');
   try { await project.preparePhotos(preset); renderQuality(); drawPhotoLayers(); }
-  catch (e) { report(e); } finally { setBusy(false); }
+  catch (e) { report(e); } finally { crumbEnd(false); setBusy(false); }
 });
 
 function stat(label, value, cls = '') { return `<div class="stat ${cls}"><b>${value}</b><span>${label}</span></div>`; }
@@ -612,6 +645,8 @@ async function build() {
   setPicking(false);
   tools.close();
   setBusy(true);
+  crumbStart('build');
+  let ok = false;
   const t0 = performance.now();
   try {
     const P = PRESETS[preset];
@@ -632,7 +667,8 @@ async function build() {
     showGcpCard();
     addLog(`Done in ${fmt((performance.now() - t0) / 1000)} s.`, 'ok');
     toast('Map ready. Zoom in to check the detail.');
-  } catch (e) { report(e); } finally { setBusy(false); }
+    ok = true;
+  } catch (e) { report(e); } finally { crumbEnd(ok); setBusy(false); }
 }
 
 function showOrtho(z, during) {
@@ -1339,3 +1375,6 @@ window.orthomapper = {
   tools,
   plan: planDlg,
 };
+
+// a build the browser ended last time (see crumbCheck)
+crumbCheck();

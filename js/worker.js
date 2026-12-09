@@ -2,6 +2,7 @@
 import { rgbaToGray, buildPyramid, detectCorners, sharpnessScore, exposureStats } from './imgproc.js';
 import { matchPair, imageShift } from './match.js';
 import { reconstruct } from './recon.js';
+import { releaseScratch } from './ba.js';
 import { computeFootprints, enabledImages, pairMap } from './dataset.js';
 import { buildSurface, fitPlane, coverageMask, heightFn } from './surface.js';
 import { solveRadiometry, exposurePrior } from './color.js';
@@ -14,7 +15,7 @@ import { deflateTile } from './tiff.js';
 import { writeScratch, readScratch, fileScratch } from './scratch.js';
 
 const handlers = {
-  prep, match, shift, recon, render, preview, pyramid, tiffTile, fillGaps, crop,
+  prep, match, shift, recon, reconFinish, render, preview, pyramid, tiffTile, fillGaps, crop,
   seamSamples: async (a) => {
     const grey = await greyOf({ grey: a.grey, ref: a.ref, file: a.file, w: a.gw, h: a.gh });
     const r = seamSamples({ ...a, grey });
@@ -143,11 +144,30 @@ async function match({ I, J, cam, opts }) {
 }
 
 /** Bundle adjustment, then surface and radiometry. ds arrives as plain data. */
-function recon({ ds, kps, pairs, opts, surfaceMode = 'surface', surfaceCell }, progress) {
+/**
+ * Align the photos (tracks, bundle adjustment, sparse cloud). Returns the dataset as aligned, the
+ * cloud and the tracks (handed over, not copied); reconFinish does the rest in a fresh worker, so
+ * that what the adjustment used is gone first (Safari is slow to give a worker's freed memory back).
+ */
+function recon({ ds, kps, pairs, opts }, progress) {
   const kmap = new Map(kps);
-  const r = reconstruct(ds, kmap, pairs, { ...opts, log: (m) => progress({ log: m }), progress: (f) => progress({ f }), cams: (a) => progress({ cams: a }) });
+  let r;
+  try { r = reconstruct(ds, kmap, pairs, { ...opts, log: (m) => progress({ log: m }), progress: (f) => progress({ f }), cams: (a) => progress({ cams: a }) }); }
+  finally { releaseScratch(); }
   if (!r.ok) return { result: { ok: false, reason: r.reason } };
-  const P = r.points;
+  const P = r.points, T = r.trackData;
+  const transfer = new Set([P.xyz, P.err, ...Object.values(T)].filter((a) => ArrayBuffer.isView(a)).map((a) => a.buffer));
+  return {
+    result: {
+      ok: true, rms: r.rms, aligned: r.aligned, unconnected: r.unconnected, tracks: r.tracks, gpsResidualMedian: r.gpsResidualMedian,
+      intrinsics: r.intrinsics, gcp: r.gcp, ds, points: { n: P.n, xyz: P.xyz, err: P.err || null }, trackData: T,
+    },
+    transfer: [...transfer],
+  };
+}
+
+/** After recon: footprints, surface, coverage mask and brightness balance; the result the page keeps. */
+function reconFinish({ ds, points: P, trackData, surfaceMode = 'surface', surfaceCell }, progress) {
   // ground height for footprints: low percentile of the cloud
   const zs = Array.from({ length: P.n }, (_, i) => P.xyz[3 * i + 2]).sort((a, b) => a - b);
   const groundZ = zs.length ? zs[Math.floor(zs.length * 0.1)] : ds.groundZ;
@@ -167,7 +187,7 @@ function recon({ ds, kps, pairs, opts, surfaceMode = 'surface', surfaceCell }, p
   }
   const coverage = P.n >= 30 ? coverageMask(P.xyz, P.n, bounds, { sees: seenBy(ims.filter((im) => im.aligned), ds.cameras, surface) }) : null;
   progress({ log: 'Balancing brightness between photos…' });
-  const radio = solveRadiometry(r.trackData, ims.filter((im) => im.aligned).map((im) => ({ id: im.id, K: ds.cameras[im.cam].K, R: im.R, prior: exposurePrior(im.meta), group: im.flight || 0 })));
+  const radio = solveRadiometry(trackData, ims.filter((im) => im.aligned).map((im) => ({ id: im.id, K: ds.cameras[im.cam].K, R: im.R, prior: exposurePrior(im.meta), group: im.flight || 0 })));
   const images = ds.images.map((im) => ({
     id: im.id, R: im.R, C: im.C, aligned: !!im.aligned, reproj: im.reproj, tieObs: im.tieObs, gpsShift: im.gpsShift, gpsShiftZ: im.gpsShiftZ,
     footprint: im.footprint, gsd: im.gsd, rad: radio.byId.get(im.id) || null,
@@ -176,10 +196,7 @@ function recon({ ds, kps, pairs, opts, surfaceMode = 'surface', surfaceCell }, p
   // a light copy of the cloud for display/export
   const pts = { n: P.n, xyz: Float32Array.from(P.xyz), err: P.err ? Float32Array.from(P.err) : null };
   return {
-    result: {
-      ok: true, rms: r.rms, aligned: r.aligned, unconnected: r.unconnected, tracks: r.tracks, gpsResidualMedian: r.gpsResidualMedian,
-      intrinsics: r.intrinsics, images, cameras, groundZ, bounds, surface, coverage, beta: radio.beta, radioStats: radio.stats, points: pts, gcp: r.gcp,
-    },
+    result: { images, cameras, groundZ, bounds, surface, coverage, beta: radio.beta, radioStats: radio.stats, points: pts },
     transfer: [pts.xyz.buffer],
   };
 }

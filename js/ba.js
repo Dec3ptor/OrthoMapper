@@ -6,6 +6,20 @@ import { expSO3, logSO3, mat3Mul, mat3T, choleskySolve, spdInverse, orthonormali
 
 const KIDX = Object.fromEntries(KPARAMS.map((k, i) => [k, i]));
 
+// The per-observation working arrays (residuals, Jacobians, weights: 35 numbers per observation,
+// hundreds of MB for a big flight) are kept between the adjustments of one alignment instead of
+// being made new each time: Safari's JavaScript engine is slow to hand freed arrays back, and three
+// adjustments' worth at once is more than a phone allows. releaseScratch() lets them go.
+const scratch = new Map();
+function work(name, n) {
+  let a = scratch.get(name);
+  if (!a || a.length < n) { scratch.delete(name); a = new Float64Array(n); scratch.set(name, a); }
+  else a.fill(0, 0, n);
+  return a.subarray(0, n);
+}
+/** Let go of the working arrays kept between adjustments (at the end of an alignment). */
+export function releaseScratch() { scratch.clear(); }
+
 function inv3(m, out) {
   const a = m[0], b = m[1], c = m[2], d = m[3], e = m[4], f = m[5], g = m[6], h = m[7], i = m[8];
   const A = e * i - f * h, B = -(d * i - f * g), C = d * h - e * g;
@@ -41,7 +55,7 @@ export function bundleAdjust(P, opts = {}) {
   const dim = gOff[NG];
   const KMAX = Math.max(1, ...G);
   const jo = newJacOut();
-  const R2 = new Float64Array(O * 2), JC = new Float64Array(O * 12), JK = new Float64Array(O * 2 * KMAX), JP = new Float64Array(O * 6), WT = new Float64Array(O);
+  const R2 = work('R2', O * 2), JC = work('JC', O * 12), JK = work('JK', O * 2 * KMAX), JP = work('JP', O * 6), WT = work('WT', O);
   const huber2 = huber * huber;
   const rho = (s) => (s <= huber2 ? s : 2 * huber * Math.sqrt(s) - huber2);
   const camK = Int32Array.from(P.cams, (c) => c.k);
@@ -97,7 +111,9 @@ export function bundleAdjust(P, opts = {}) {
     for (const p of priorPts) for (let a = 0; a < 3; a++) c += pW[3 * p + a] * (P.X[3 * p + a] - pPrior[3 * p + a]) ** 2;
     return c;
   }
-  const Xt = [0, 0, 0];
+  const Xt = [0, 0, 0], PR = new Float64Array(3);
+  // per-iteration copies, made once (a new copy every iteration is garbage Safari is slow to clear)
+  const saveX = new Float64Array(P.X.length), dense = dim <= 1800 ? [new Float64Array(dim * dim), new Float64Array(dim * dim)] : null;
   function evalCost(fill) {
     let cost = 0, sse = 0, n = 0;
     for (let p = 0; p < M; p++) {
@@ -118,7 +134,7 @@ export function bundleAdjust(P, opts = {}) {
           for (let q = 0; q < kf.length; q++) { JK[o * 2 * KMAX + q] = jo.JK[kf[q]]; JK[o * 2 * KMAX + KMAX + q] = jo.JK[8 + kf[q]]; }
           cost += rho(s); sse += s; n++;
         } else {
-          const pr = project(it.K, cam.R, cam.C, Xt[0], Xt[1], Xt[2]);
+          const pr = project(it.K, cam.R, cam.C, Xt[0], Xt[1], Xt[2], Infinity, PR);
           if (!pr) continue;
           const s = (pr[0] - P.obsU[o]) ** 2 + (pr[1] - P.obsV[o]) ** 2;
           cost += rho(s); sse += s; n++;
@@ -237,11 +253,11 @@ export function bundleAdjust(P, opts = {}) {
         }
       }
     }
-    const dx = solveBlocks(blocks, blockList, diagSlot, b, NG, gOff, gSz, dim);
+    const dx = solveBlocks(blocks, blockList, diagSlot, b, NG, gOff, gSz, dim, dense);
     if (!dx) { lambda *= 10; continue; }
     const saveCams = P.cams.map((c) => ({ R: c.R.slice(), C: c.C.slice() }));
     const saveK = P.intr.map((itr) => ({ ...itr.K }));
-    const saveX = Float64Array.from(P.X);
+    saveX.set(P.X);
     for (let p = 0; p < M; p++) {
       const ng = pointW(p), g0 = pgStart[p];
       let r0 = gp[3 * p], r1 = gp[3 * p + 1], r2 = gp[3 * p + 2];
@@ -279,9 +295,9 @@ export function bundleAdjust(P, opts = {}) {
 }
 
 /** Solve the reduced camera system: dense Cholesky when small, otherwise block-Jacobi PCG. */
-function solveBlocks(data, list, diagSlot, b, NG, gOff, gSz, dim) {
+function solveBlocks(data, list, diagSlot, b, NG, gOff, gSz, dim, dense = null) {
   if (dim <= 1800) {
-    const A = new Float64Array(dim * dim);
+    const A = dense ? dense[0].fill(0) : new Float64Array(dim * dim);
     for (const [g1, g2, off] of list) {
       const s1 = gSz[g1], s2 = gSz[g2], o1 = gOff[g1], o2 = gOff[g2];
       for (let a = 0; a < s1; a++) for (let d = 0; d < s2; d++) {
@@ -290,7 +306,7 @@ function solveBlocks(data, list, diagSlot, b, NG, gOff, gSz, dim) {
         A[(o2 + d) * dim + o1 + a] = v;
       }
     }
-    const x = choleskySolve(A, b, dim);
+    const x = choleskySolve(A, b, dim, dense && dense[1]);
     if (x) return x;
   }
   const pre = new Array(NG);
