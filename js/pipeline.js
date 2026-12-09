@@ -28,7 +28,9 @@ const memPrep = (W, H, mw, mh) => (W * H * 8 + mw * mh * 14) / MB + 24;
 const memPair = (a, b) => ((a.w * a.h + b.w * b.h) * 6) / MB + 24;
 
 /** Dense surface densities: cell size in photo pixels. */
-export const DENSITY = {
+export /** True ortho: the finest cell (m) of the surface photos are checked against for what hides what. */
+const OCCL_CELL = 0.15;
+const DENSITY = {
   low: { px: 8, label: 'Low' },
   medium: { px: 4, label: 'Medium' },
   high: { px: 2, label: 'High' },
@@ -456,7 +458,7 @@ export class Project {
     }
     // a software stand-in for a GPU is slower than the CPU code: only when asked for
     if (st.software && this.processing === 'auto') return null;
-    this.gpu = { name: st.name, draw: true, match: true, dense: false };
+    this.gpu = { name: st.name, draw: true, match: true, dense: true };
     return this.gpu;
   }
 
@@ -743,11 +745,38 @@ export class Project {
       z, px0, py0, w, h, frame: { lat0: frame.lat0, lon0: frame.lon0, h0: frame.h0 },
       surface: subSurface(r.surface, sb[0], sb[1], sb[2], sb[3]), beta: r.beta, images,
       mask: r.coverage ? subSurface(r.coverage, sb[0], sb[1], sb[2], sb[3]) : null,
+      occl: this.occluders(sb),
       area: ctx.area || null,
       labels: only == null ? subSeams(this.seams, sb[0], sb[1], sb[2], sb[3]) : null,
       opts: { blend: P.blend, sharp: P.sharp, interp: P.interp, margin: ctx.margin, levels: 5, trim: RO.edges !== 'all', gapColor: RO.gaps === 'color' ? hexRGB(RO.gapColor) : null, seamSoft: P.seamSoft, ...opts },
     };
     return { job, sources };
+  }
+
+  /**
+   * True ortho: the dense surface around a block (bounds sb), out as far as anything standing on it
+   * could hide the block from a photo, at no finer than OCCL_CELL. null without a dense surface or
+   * when the map options turn it off.
+   */
+  occluders(sb) {
+    const r = this.recon, S = r.dense?.surface;
+    if (!S || S !== r.surface || this.renderOpts?.trueOrtho === false) return null;
+    // how far a tall thing's shadow (in a photo's view) reaches: its height × the widest view angle
+    const reach = Math.min(30, (S.zmax - S.zmin) * 0.9 + 2);
+    const ix0 = Math.max(0, Math.floor((sb[0] - reach - S.x0) / S.cell)), iy0 = Math.max(0, Math.floor((sb[1] - reach - S.y0) / S.cell));
+    const ix1 = Math.min(S.w, Math.ceil((sb[2] + reach - S.x0) / S.cell) + 1), iy1 = Math.min(S.h, Math.ceil((sb[3] + reach - S.y0) / S.cell) + 1);
+    if (ix1 - ix0 < 2 || iy1 - iy0 < 2) return null;
+    // coarser cells keep the highest point in each: the tops are what hide things
+    const f = Math.max(1, Math.round(OCCL_CELL / S.cell));
+    const w = Math.ceil((ix1 - ix0) / f), h = Math.ceil((iy1 - iy0) / f), z = new Float32Array(w * h).fill(-Infinity);
+    for (let y = iy0; y < iy1; y++) {
+      const row = Math.floor((y - iy0) / f) * w;
+      for (let x = ix0; x < ix1; x++) {
+        const k = row + Math.floor((x - ix0) / f), v = S.z[y * S.w + x];
+        if (v > z[k]) z[k] = v;
+      }
+    }
+    return { x0: S.x0 + (ix0 + (f - 1) / 2) * S.cell, y0: S.y0 + (iy0 + (f - 1) / 2) * S.cell, cell: f * S.cell, w, h, z };
   }
 
   /** Render one block into tiles at the map zoom and two levels below; returns tiles with gaps ("x,y"). */

@@ -13,6 +13,7 @@ import { rgbaToGray, downsample2 } from './imgproc.js';
 
 export const MAXV = 16; // photos per tile (the nearest to it that see it)
 export const MAXC = 6; // photos per cell (the nearest to it that see it)
+export const MAXZ = 256; // trial heights per cell and level
 export const UNIQUE = 0.05; // how far the best height's score must beat the others' (2+ steps away)
 export let SOFT = 4; // m: smoothing of the surface where the heights are unreliable
 export const HALF = 3; // patch: (2·HALF + 1)² cells
@@ -222,7 +223,7 @@ export function* denseSteps(job, views) {
       zc = upsample(prev.z, prev.w, prev.h, L.w, L.h);
       lo = -2 * prev.cell; hi = 2 * prev.cell;
     }
-    const dz = L.cell;
+    const dz = Math.max(L.cell, (hi - lo) / (MAXZ - 1));
     res = yield { g, zc, lo, hi, dz, l: L.l, views: vs.map((v) => viewAt(v, L.l)) };
     clean = cleanLevel(res.z, res.score, L.w, L.h, minScore, 2 * dz, zc);
     prev = { z: clean.z, w: L.w, h: L.h, cell: L.cell };

@@ -1,5 +1,5 @@
 // Downloads: GeoTIFF (EPSG:3857, tiled, overviews), PNG + world file, KMZ ground overlay,
-// elevation model (UTM GeoTIFF), map tiles (ZIP), camera positions (CSV), quality report (HTML).
+// elevation model (UTM GeoTIFF), point cloud (LAS), map tiles (ZIP), camera positions (CSV), quality report (HTML).
 import { writeTiff, deflateFloatTile } from './tiff.js';
 import { writeZip } from './zip.js';
 import { pxToMerc, pxToLonLat, equirectRows, MERC_MAX, worldPx, LocalFrame, toUTM, fromUTM, utmZone, utmEpsg, convexHull, pointInPolygonXY, clipConvex, insideFn, polygonAreaXY } from './geo.js';
@@ -7,6 +7,7 @@ import { heightFn } from './surface.js';
 import { enabledImages, timeOrder } from './dataset.js';
 import { yprFromRotation } from './camera.js';
 import { decodeTile } from './tiles.js';
+import { writeLAS } from './las.js';
 
 export const WKT_3857 = 'PROJCS["WGS 84 / Pseudo-Mercator",GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],PROJECTION["Mercator_1SP"],PARAMETER["central_meridian",0],PARAMETER["scale_factor",1],PARAMETER["false_easting",0],PARAMETER["false_northing",0],UNIT["metre",1],AXIS["Easting",EAST],AXIS["Northing",NORTH],EXTENSION["PROJ4","+proj=merc +a=6378137 +b=6378137 +lat_ts=0 +lon_0=0 +x_0=0 +y_0=0 +k=1 +units=m +nadgrids=@null +wktext +no_defs"]]';
 
@@ -139,7 +140,7 @@ export async function exportKMZ(project) {
  */
 export async function exportDSM(project) {
   const r = project.recon, ds = project.ds;
-  const S = r.surface;
+  const S = r.dense ? denseDSM(r.dense) : r.surface;
   const frame = new LocalFrame(ds.frame.lat0, ds.frame.lon0, ds.frame.h0);
   const zone = utmZone(frame.lat0, frame.lon0), south = frame.lat0 < 0;
   const hf = heightFn(S);
@@ -149,7 +150,9 @@ export async function exportDSM(project) {
   // cut to the area to map, when one is drawn
   const area = project.areaENU?.() || null, inArea = area ? insideFn(area) : () => true;
   const box = area ? clipConvex(area, hull) : hull;
-  const res = Math.max(0.25, S.cell || 1);
+  // the dense surface at its own cell size (within ~60 million pixels), else 25 cm at the finest
+  const boxArea = polygonAreaXY(box.length >= 3 ? box : hull);
+  const res = S.dense ? Math.max(S.cell, Math.sqrt(boxArea / 60e6)) : Math.max(0.25, S.cell || 1);
   const corners = (box.length >= 3 ? box : hull).map((p) => { const g = frame.toGeodetic(p[0], p[1], 0); const u = toUTM(g[0], g[1], zone, south); return [u.e, u.n]; });
   const E0 = Math.floor(Math.min(...corners.map((c) => c[0])) / res) * res, N1 = Math.ceil(Math.max(...corners.map((c) => c[1])) / res) * res;
   const E1 = Math.max(...corners.map((c) => c[0])), N0 = Math.min(...corners.map((c) => c[1]));
@@ -177,6 +180,88 @@ export async function exportDSM(project) {
   });
   download(blob, `${baseName(project)}_dsm_utm${zone}${south ? 'S' : 'N'}_${abs ? 'gcp_heights' : 'rel_takeoff'}.tif`);
   return { size: blob.size, res, zone, abs };
+}
+
+/** The dense surface as an elevation model: the measured heights, the drawing surface between them. */
+function denseDSM(D) {
+  if (D.dsm) return D.dsm;
+  const S = D.surface, z = new Float32Array(S.w * S.h);
+  for (let k = 0; k < z.length; k++) z[k] = D.score[k] ? D.z[k] : S.z[k];
+  return (D.dsm = { ...S, z, dense: true });
+}
+
+/**
+ * ENU (the map's local frame) to UTM metres and heights, fitted over a box: x, y affine and the
+ * height of the frame's level plane quadratic (the earth's curve), from a grid of exact points.
+ * Over a few km the fit is exact to well under a millimetre. Returns (E, N, z, out) => out = [x, y, h].
+ */
+function enuToUTM(frame, zone, south, abs, [e0, n0, e1, n1]) {
+  const rows = [];
+  for (let i = 0; i <= 4; i++) for (let j = 0; j <= 4; j++) {
+    const E = e0 + ((e1 - e0) * i) / 4, N = n0 + ((n1 - n0) * j) / 4, g = frame.toGeodetic(E, N, 0), u = toUTM(g[0], g[1], zone, south);
+    rows.push([E, N, u.e, u.n, g[2]]);
+  }
+  const cE = (e0 + e1) / 2, cN = (n0 + n1) / 2;
+  const solve = (basis, col) => {
+    const m = basis(0, 0).length, A = Array.from({ length: m }, () => new Float64Array(m + 1));
+    for (const r of rows) { const b = basis(r[0] - cE, r[1] - cN); for (let a = 0; a < m; a++) { for (let c = 0; c < m; c++) A[a][c] += b[a] * b[c]; A[a][m] += b[a] * r[col]; } }
+    for (let c = 0; c < m; c++) {
+      let p = c; for (let q = c + 1; q < m; q++) if (Math.abs(A[q][c]) > Math.abs(A[p][c])) p = q;
+      [A[c], A[p]] = [A[p], A[c]];
+      for (let q = 0; q < m; q++) if (q !== c) { const f = A[q][c] / A[c][c]; for (let k = c; k <= m; k++) A[q][k] -= f * A[c][k]; }
+    }
+    return A.map((row, c) => row[m] / row[c]);
+  };
+  const lin = (x, y) => [1, x, y], quad = (x, y) => [1, x, y, x * x, x * y, y * y];
+  const X = solve(lin, 2), Y = solve(lin, 3), Hq = solve(quad, 4);
+  return (E, N, z, out) => {
+    const x = E - cE, y = N - cN;
+    out[0] = X[0] + X[1] * x + X[2] * y; out[1] = Y[0] + Y[1] * x + Y[2] * y;
+    out[2] = abs ? z + Hq[0] + Hq[1] * x + Hq[2] * y + Hq[3] * x * x + Hq[4] * x * y + Hq[5] * y * y : z;
+    return out;
+  };
+}
+
+/**
+ * Point cloud (LAS 1.2, UTM metres): the dense points, coloured, with how well the photos agreed
+ * (0–255) as user data, when the map has a dense surface; else the tie points. Heights as in the
+ * elevation model. Cut to the area to map, when one is drawn.
+ */
+export async function exportLAS(project) {
+  const r = project.recon, ds = project.ds;
+  const frame = new LocalFrame(ds.frame.lat0, ds.frame.lon0, ds.frame.h0);
+  const zone = utmZone(frame.lat0, frame.lon0), south = frame.lat0 < 0, abs = !!r.gcp?.transform;
+  const area = project.areaENU?.() || null, inArea = area ? insideFn(area) : () => true;
+  const D = r.dense;
+  let n = 0, E, N, Z, rgb = null, user = null;
+  if (D) {
+    const S = D.surface, { w, h, cell, x0, y0 } = S;
+    for (let k = 0; k < w * h; k++) if (D.score[k] && inArea(x0 + (k % w) * cell, y0 + Math.floor(k / w) * cell)) n++;
+    E = new Float64Array(n); N = new Float64Array(n); Z = new Float32Array(n); rgb = new Uint8Array(3 * n); user = new Uint8Array(n);
+    let m = 0;
+    for (let k = 0; k < w * h; k++) {
+      if (!D.score[k]) continue;
+      const e = x0 + (k % w) * cell, nn = y0 + Math.floor(k / w) * cell;
+      if (!inArea(e, nn)) continue;
+      E[m] = e; N[m] = nn; Z[m] = D.z[k]; user[m] = D.score[k];
+      rgb[3 * m] = D.rgb[3 * k]; rgb[3 * m + 1] = D.rgb[3 * k + 1]; rgb[3 * m + 2] = D.rgb[3 * k + 2];
+      m++;
+    }
+  } else {
+    const P = r.points;
+    for (let i = 0; i < P.n; i++) if (inArea(P.xyz[3 * i], P.xyz[3 * i + 1])) n++;
+    E = new Float64Array(n); N = new Float64Array(n); Z = new Float32Array(n);
+    let m = 0;
+    for (let i = 0; i < P.n; i++) if (inArea(P.xyz[3 * i], P.xyz[3 * i + 1])) { E[m] = P.xyz[3 * i]; N[m] = P.xyz[3 * i + 1]; Z[m] = P.xyz[3 * i + 2]; m++; }
+  }
+  let e0 = Infinity, n0 = Infinity, e1 = -Infinity, n1 = -Infinity;
+  for (let i = 0; i < n; i++) { if (E[i] < e0) e0 = E[i]; if (E[i] > e1) e1 = E[i]; if (N[i] < n0) n0 = N[i]; if (N[i] > n1) n1 = N[i]; }
+  const f = n ? enuToUTM(frame, zone, south, abs, [e0, n0, e1, n1]) : null, o = new Float64Array(3);
+  const x = new Float64Array(n), y = new Float64Array(n), z = new Float64Array(n);
+  for (let i = 0; i < n; i++) { f(E[i], N[i], Z[i], o); x[i] = o[0]; y[i] = o[1]; z[i] = o[2]; }
+  const blob = writeLAS({ n, x, y, z, rgb, user }, utmEpsg(zone, south));
+  download(blob, `${baseName(project)}_${D ? 'dense_cloud' : 'tie_points'}_utm${zone}${south ? 'S' : 'N'}_${abs ? 'gcp_heights' : 'rel_takeoff'}.las`);
+  return { size: blob.size, n, dense: !!D, zone, south, abs };
 }
 
 export async function exportTiles(project) {

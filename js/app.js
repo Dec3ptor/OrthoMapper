@@ -645,7 +645,7 @@ $('btnCancel').addEventListener('click', () => { project.cancel(); addLog('Cance
 
 // ---- map edge and gap options (kept between visits) ----
 const MAPOPTS = 'om.mapopts';
-function mapOpts() { return { edges: $('optEdges').value, gaps: $('optGaps').value, gapColor: $('optGapColor').value, seams: $('optSeams').checked, dense: $('optDense').value }; }
+function mapOpts() { return { edges: $('optEdges').value, gaps: $('optGaps').value, gapColor: $('optGapColor').value, seams: $('optSeams').checked, dense: $('optDense').value, trueOrtho: $('optTrueOrtho').checked }; }
 function mapOptsChanged() {
   const o = mapOpts();
   $('gapColorRow').hidden = o.gaps !== 'color';
@@ -656,10 +656,11 @@ function mapOptsChanged() {
   $('denseNote').textContent = !o.dense
     ? 'The map is drawn on a smooth surface from the tie points, so things that stand up (walls, kerbs, fences, roof edges) can lean, double or break at seams.'
     : `Measures a height for ${px > 1 ? `every ${px} × ${px} photo pixels` : 'every photo pixel'} where the overlapping photos agree, and draws the map on that surface, so straight edges stay straight across seams. Adds a dense point cloud (LAS) and a finer elevation model to the exports.${px <= 2 ? ' Slow without a GPU.' : ''}`;
+  $('trueOrthoRow').hidden = !o.dense;
   localStorage.setItem(MAPOPTS, JSON.stringify(o));
 }
-try { const o = JSON.parse(localStorage.getItem(MAPOPTS) || '{}'); if (o.edges) $('optEdges').value = o.edges; if (o.gaps) $('optGaps').value = o.gaps; if (o.gapColor) $('optGapColor').value = o.gapColor; if (o.seams === false) $('optSeams').checked = false; if (o.dense != null) $('optDense').value = o.dense; } catch {}
-for (const id of ['optEdges', 'optGaps', 'optGapColor', 'optSeams', 'optDense']) $(id).addEventListener('input', mapOptsChanged);
+try { const o = JSON.parse(localStorage.getItem(MAPOPTS) || '{}'); if (o.edges) $('optEdges').value = o.edges; if (o.gaps) $('optGaps').value = o.gaps; if (o.gapColor) $('optGapColor').value = o.gapColor; if (o.seams === false) $('optSeams').checked = false; if (o.dense != null) $('optDense').value = o.dense; if (o.trueOrtho === false) $('optTrueOrtho').checked = false; } catch {}
+for (const id of ['optEdges', 'optGaps', 'optGapColor', 'optSeams', 'optDense', 'optTrueOrtho']) $(id).addEventListener('input', mapOptsChanged);
 mapOptsChanged();
 
 // ---- processing: GPU or CPU (kept between visits) ----
@@ -1335,6 +1336,7 @@ document.querySelectorAll('[data-export]').forEach((btn) => btn.addEventListener
     if (kind === 'png') { const r = await X.exportPNG(project); msg = `PNG ${r.w}×${r.h} px (zoom ${r.z}) with world file.`; }
     if (kind === 'kmz') { const r = await X.exportKMZ(project); msg = `KMZ ${fmt(r.size / 1048576, 1)} MB (zoom ${r.z}).`; }
     if (kind === 'dsm') { const r = await X.exportDSM(project); msg = `Elevation model ${fmt(r.res, 2)} m grid, UTM zone ${r.zone}; ${r.abs ? 'heights in the height system of your control points' : 'heights relative to take-off'}.`; }
+    if (kind === 'las') { const r = await X.exportLAS(project); msg = `${r.dense ? 'Dense point cloud' : 'Tie points (build with a dense point cloud for more)'}: ${fmt(r.n)} points, ${fmt(r.size / 1048576, 1)} MB, UTM zone ${r.zone}${r.south ? 'S' : 'N'} (EPSG:${(r.south ? 32700 : 32600) + r.zone}); ${r.abs ? 'heights in the height system of your control points' : 'heights relative to take-off'}.`; }
     if (kind === 'tiles') { const r = await X.exportTiles(project); msg = `${fmt(r.count)} tiles, ${fmt(r.size / 1048576, 1)} MB.`; }
     if (kind === 'cameras') X.exportCameras(project);
     if (kind === 'report') await X.exportReport(project);

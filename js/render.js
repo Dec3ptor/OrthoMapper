@@ -81,7 +81,87 @@ export function chunkSetup(job, pixels) {
     }
     if (hit) imgs.push({ ...im, d: px.data, pw: px.w, ph: px.h, s, ox, oy, r2, taper: Math.max(2, im.K.w * (opts.edgeTaper ?? 0.03)) });
   }
-  return { multiband, margin, W, H, G, gw, gh, nE, nN, hf, maskF, inArea, imgs };
+  // true ortho: where each photo sees the ground (see seenGrid)
+  let vis = null;
+  if (job.occl) {
+    let e0 = Infinity, n0 = Infinity, e1 = -Infinity, n1 = -Infinity;
+    for (let k = 0; k < gw * gh; k++) { e0 = Math.min(e0, nE[k]); e1 = Math.max(e1, nE[k]); n0 = Math.min(n0, nN[k]); n1 = Math.max(n1, nN[k]); }
+    vis = seenFrame(job.occl, e0, n0, e1, n1);
+    if (vis) for (const im of imgs) im.seen = seenGrid(im, job.occl, vis);
+  }
+  return { multiband, margin, W, H, G, gw, gh, nE, nN, hf, maskF, inArea, imgs, vis };
+}
+
+/** Depth that stands for "nothing in front" (finite: the GPU has no infinities). */
+export const FAR = 3.0e38;
+
+/**
+ * The part of the occluder grid S over a chunk (ENU bounds, plus a cell): { i0, j0, w, h, x0, y0,
+ * cell } for the visibility grids of seenGrid, or null when S doesn't reach it.
+ */
+export function seenFrame(S, e0, n0, e1, n1) {
+  const i0 = Math.max(0, Math.floor((e0 - S.x0) / S.cell) - 1), j0 = Math.max(0, Math.floor((n0 - S.y0) / S.cell) - 1);
+  const i1 = Math.min(S.w - 1, Math.ceil((e1 - S.x0) / S.cell) + 1), j1 = Math.min(S.h - 1, Math.ceil((n1 - S.y0) / S.cell) + 1);
+  if (i1 - i0 < 1 || j1 - j0 < 1) return null;
+  return { i0, j0, w: i1 - i0 + 1, h: j1 - j0 + 1, x0: S.x0 + i0 * S.cell, y0: S.y0 + j0 * S.cell, cell: S.cell };
+}
+
+/**
+ * True ortho: where a photo sees the ground, on the cells of frame F (see seenFrame) of the
+ * occluder grid S: 1 seen, 0 hidden behind something nearer (a tree, a building). The photo's
+ * depth buffer over S (nearest surface point per bucket of about two cells) decides it, then specks
+ * under three cells across are dropped either way, as the surface's own noise makes them.
+ * Returns a Uint8Array of F.w × F.h, or null when the photo sees all of it.
+ */
+export function seenGrid(im, S, F) {
+  const { x0, y0, cell, w, h, z } = S;
+  // the depth buffer, in photo pixels (of the crop) per bucket
+  let zm = 0;
+  for (let k = 0; k < w * h; k += 7) zm += z[k];
+  zm /= Math.ceil((w * h) / 7);
+  const bs = Math.max(1, (2 * im.s * im.K.f * cell) / Math.max(1, im.C[2] - zm));
+  const bw = Math.max(1, Math.ceil(im.pw / bs)), bh = Math.max(1, Math.ceil(im.ph / bs));
+  const d = new Float32Array(bw * bh).fill(FAR), pr = new Float64Array(3);
+  const bucket = (i, j) => {
+    if (!project(im.K, im.R, im.C, x0 + i * cell, y0 + j * cell, z[j * w + i], im.r2, pr)) return -1;
+    const us = (pr[0] - im.ox + 0.5) * im.s - 0.5, vs = (pr[1] - im.oy + 0.5) * im.s - 0.5;
+    if (us < 0 || vs < 0 || us >= im.pw || vs >= im.ph) return -1;
+    return Math.min(bh - 1, Math.floor(vs / bs)) * bw + Math.min(bw - 1, Math.floor(us / bs));
+  };
+  for (let j = 0; j < h; j++) for (let i = 0; i < w; i++) {
+    const q = bucket(i, j);
+    if (q >= 0 && pr[2] < d[q]) d[q] = pr[2];
+  }
+  // seen or not, cell by cell; things under tol tall hide nothing that matters
+  const tol = Math.max(0.8, 0.3 + 3 * cell);
+  const n = F.w * F.h, v = new Uint8Array(n).fill(1);
+  let hidden = 0;
+  for (let j = 0; j < F.h; j++) for (let i = 0; i < F.w; i++) {
+    const q = bucket(F.i0 + i, F.j0 + j);
+    if (q >= 0 && pr[2] > d[q] + tol) { v[j * F.w + i] = 0; hidden++; }
+  }
+  if (!hidden) return null;
+  // drop specks: open then close the hidden part with 3 × 3 cells
+  const t = new Uint8Array(n);
+  const pass = (src, dst, val) => {
+    // dst = 1 - val where any 3 × 3 neighbour of a cell is 1 - val, else val
+    for (let j = 0; j < F.h; j++) for (let i = 0; i < F.w; i++) {
+      let o = val;
+      for (let b = Math.max(0, j - 1); b <= Math.min(F.h - 1, j + 1) && o === val; b++)
+        for (let a = Math.max(0, i - 1); a <= Math.min(F.w - 1, i + 1); a++) if (src[b * F.w + a] !== val) { o = 1 - val; break; }
+      dst[j * F.w + i] = o;
+    }
+  };
+  pass(v, t, 0); pass(t, v, 1); // opening of the hidden (0) cells: erode them, then grow them back
+  pass(v, t, 1); pass(t, v, 0); // closing: seen specks inside hidden areas go
+  return v;
+}
+
+/** How much a photo sees the ground at (E, N): its seenGrid g on frame F, bilinear (0..1). */
+export function seenAt(g, F, E, N) {
+  const fx = Math.min(F.w - 1.001, Math.max(0, (E - F.x0) / F.cell)), fy = Math.min(F.h - 1.001, Math.max(0, (N - F.y0) / F.cell));
+  const i = Math.floor(fx), j = Math.floor(fy), tx = fx - i, ty = fy - j, k = j * F.w + i;
+  return (g[k] * (1 - tx) + g[k + 1] * tx) * (1 - ty) + (g[k + F.w] * (1 - tx) + g[k + F.w + 1] * tx) * ty;
 }
 
 /**
@@ -114,7 +194,7 @@ export function renderChunk(job, pixels) {
  */
 export function* renderSteps(job, pixels) {
   const { w, h, opts = {} } = job;
-  const { multiband, margin, W, H, G, gw, gh, nE, nN, hf, maskF, inArea, imgs } = chunkSetup(job, pixels);
+  const { multiband, margin, W, H, G, gw, gh, nE, nN, hf, maskF, inArea, imgs, vis: VF } = chunkSetup(job, pixels);
   // seam lines: which photo each part of the map comes from (see seams.js)
   const lab = job.labels || null, soft = opts.seamSoft ?? 0.5;
   const LI = new Int32Array(16), LW = new Float64Array(16);
@@ -151,19 +231,24 @@ export function* renderSteps(job, pixels) {
       if (trim && !inside) continue;
       const Z = hf(E, N);
       let cmin = Infinity, cnt = 0, best = -1;
-      for (let i = 0; i < n; i++) {
-        const im = imgs[i];
-        Tp[i] = 0;
-        const pr = project(im.K, im.R, im.C, E, N, Z, im.r2);
-        if (!pr) continue;
-        const us = (pr[0] - im.ox + 0.5) * im.s - 0.5, vs = (pr[1] - im.oy + 0.5) * im.s - 0.5;
-        if (us < 0 || vs < 0 || us > im.pw - 1 || vs > im.ph - 1) continue;
-        const edge = Math.min(pr[0], im.K.w - pr[0], pr[1], im.K.h - pr[1]) / im.taper;
-        if (edge <= 0) continue;
-        const t = edge >= 1 ? 1 : edge * edge * (3 - 2 * edge);
-        const c = Math.hypot(E - im.C[0], N - im.C[1]) / Math.max(1, im.C[2] - Z) + (im.penalty || 0) + (1 - t) * 0.5;
-        U[i] = us; V[i] = vs; FU[i] = pr[0]; FV[i] = pr[1]; Cst[i] = c; Tp[i] = Math.max(t, 1e-4); cnt++;
-        if (c < cmin) { cmin = c; best = i; }
+      // true ortho: photos that see this spot of ground (when none do, all that look this way)
+      for (let vis = !!VF; ; vis = false) {
+        for (let i = 0; i < n; i++) {
+          const im = imgs[i];
+          Tp[i] = 0;
+          const pr = project(im.K, im.R, im.C, E, N, Z, im.r2);
+          if (!pr) continue;
+          const us = (pr[0] - im.ox + 0.5) * im.s - 0.5, vs = (pr[1] - im.oy + 0.5) * im.s - 0.5;
+          if (us < 0 || vs < 0 || us > im.pw - 1 || vs > im.ph - 1) continue;
+          if (vis && im.seen && seenAt(im.seen, VF, E, N) < 0.5) continue;
+          const edge = Math.min(pr[0], im.K.w - pr[0], pr[1], im.K.h - pr[1]) / im.taper;
+          if (edge <= 0) continue;
+          const t = edge >= 1 ? 1 : edge * edge * (3 - 2 * edge);
+          const c = Math.hypot(E - im.C[0], N - im.C[1]) / Math.max(1, im.C[2] - Z) + (im.penalty || 0) + (1 - t) * 0.5;
+          U[i] = us; V[i] = vs; FU[i] = pr[0]; FV[i] = pr[1]; Cst[i] = c; Tp[i] = Math.max(t, 1e-4); cnt++;
+          if (c < cmin) { cmin = c; best = i; }
+        }
+        if (cnt || !vis) break;
       }
       if (!cnt) {
         // inside the mapped area but no photo sees it: a gap

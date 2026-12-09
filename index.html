@@ -93,6 +93,7 @@
           </select>
         </label>
         <p class="muted small" id="denseNote"></p>
+        <label class="check" id="trueOrthoRow"><input type="checkbox" id="optTrueOrtho" checked> True ortho: in each spot, use only photos that see the ground there, not the side of a tree or building in front of it</label>
         <label class="field" id="gapColorRow" hidden>Gap colour<input type="color" id="optGapColor" value="#ffffff"></label>
         <p class="muted small" id="edgeNote"></p>
         <details>
@@ -169,6 +170,7 @@
           <button class="btn" data-export="png">PNG + world file</button>
           <button class="btn" data-export="kmz">KMZ <small>Google Earth</small></button>
           <button class="btn" data-export="dsm">Elevation model <small>GeoTIFF</small></button>
+          <button class="btn" data-export="las">Point cloud <small>LAS, dense or tie points</small></button>
           <button class="btn" data-export="tiles">Map tiles <small>ZIP of z/x/y</small></button>
           <button class="btn" data-export="cameras">Camera positions <small>CSV</small></button>
           <button class="btn" data-export="report">Quality report <small>HTML</small></button>

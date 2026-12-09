@@ -45,7 +45,7 @@ fn gridZ(o: u32, x: f32, y: f32) -> f32 {
   let tx = fx - f32(ix); let ty = fy - f32(iy); let k = o + 6u + iy * w + ix;
   return (fl(k) * (1.0 - tx) + fl(k + 1u) * tx) * (1.0 - ty) + (fl(k + w) * (1.0 - tx) + fl(k + w + 1u) * tx) * ty;
 }
-struct Pr { u: f32, v: f32, ok: bool };
+struct Pr { u: f32, v: f32, d: f32, ok: bool };
 // camera.project: pinhole with Brown-Conrady distortion; b = the photo's record
 fn proj(b: u32, X: f32, Y: f32, Z: f32) -> Pr {
   var r: Pr; r.ok = false;
@@ -60,7 +60,7 @@ fn proj(b: u32, X: f32, Y: f32, Z: f32) -> Pr {
   let rad = 1.0 + r2 * (k1 + r2 * (k2 + r2 * k3));
   let xd = x * rad + 2.0 * p1 * x * y + p2 * (r2 + 2.0 * x * x);
   let yd = y * rad + p1 * (r2 + 2.0 * y * y) + 2.0 * p2 * x * y;
-  r.u = fl(b) * xd + fl(b + 1u); r.v = fl(b) * yd + fl(b + 2u); r.ok = true;
+  r.u = fl(b) * xd + fl(b + 1u); r.v = fl(b) * yd + fl(b + 2u); r.d = zc; r.ok = true;
   return r;
 }
 // color.correction × the photo's gain
@@ -167,13 +167,23 @@ fn packRGB(c: vec3<f32>) -> u32 {
   return q.x | (q.y << 8u) | (q.z << 16u) | (255u << 24u);
 }
 struct Seen { us: f32, vs: f32, fu: f32, fv: f32, c: f32, t: f32, ok: bool };
-fn seenAt(b: u32, E: f32, N: f32, Z: f32) -> Seen {
+// a photo's seen grid (bytes from word a) on the chunk's frame (header at prm.p1): bilinear
+fn seenByte(a: u32, k: u32) -> f32 { return f32((D[a + (k >> 2u)] >> ((k & 3u) * 8u)) & 255u); }
+fn seenHere(a: u32, E: f32, N: f32) -> f32 {
+  let h = prm.p1; let fw = D[h + 3u]; let fh = D[h + 4u];
+  let fx = clamp((E - fl(h)) / fl(h + 2u), 0.0, f32(fw) - 1.001); let fy = clamp((N - fl(h + 1u)) / fl(h + 2u), 0.0, f32(fh) - 1.001);
+  let i = u32(floor(fx)); let j = u32(floor(fy)); let tx = fx - f32(i); let ty = fy - f32(j); let k = j * fw + i;
+  return (seenByte(a, k) * (1.0 - tx) + seenByte(a, k + 1u) * tx) * (1.0 - ty) + (seenByte(a, k + fw) * (1.0 - tx) + seenByte(a, k + fw + 1u) * tx) * ty;
+}
+fn seenAt(b: u32, E: f32, N: f32, Z: f32, vis: bool) -> Seen {
   var r: Seen; r.ok = false;
   let pr = proj(b, E, N, Z);
   if (!pr.ok) { return r; }
   let s = fl(b + 25u);
   let us = (pr.u - fl(b + 23u) + 0.5) * s - 0.5; let vs = (pr.v - fl(b + 24u) + 0.5) * s - 0.5;
   if (us < 0.0 || vs < 0.0 || us > fl(b + 26u) - 1.0 || vs > fl(b + 27u) - 1.0) { return r; }
+  // true ortho: not where something nearer hides the ground from this photo (seenGrid in render.js)
+  if (vis && D[b + 36u] != 0u && seenHere(D[b + 36u], E, N) < 0.5) { return r; }
   let edge = min(min(pr.u, fl(b + 8u) - pr.u), min(pr.v, fl(b + 9u) - pr.v)) / fl(b + 28u);
   if (edge <= 0.0) { return r; }
   var t = 1.0;
@@ -211,11 +221,17 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let Z = gridZ(prm.oSurf, E, N);
   var cmin = 3.0e38; var cnt = 0u; var best = -1;
   var valid = vec2<u32>(0u, 0u);
-  for (var i = 0u; i < prm.n; i++) {
-    let v = seenAt(prm.oImg + i * IMG, E, N, Z);
-    if (!v.ok) { continue; }
-    valid[i >> 5u] |= 1u << (i & 31u); cnt++;
-    if (v.c < cmin) { cmin = v.c; best = i32(i); }
+  // true ortho: photos that see this spot of ground (when none do, all that look this way)
+  var vis = prm.p1 != 0u;
+  loop {
+    for (var i = 0u; i < prm.n; i++) {
+      let v = seenAt(prm.oImg + i * IMG, E, N, Z, vis);
+      if (!v.ok) { continue; }
+      valid[i >> 5u] |= 1u << (i & 31u); cnt++;
+      if (v.c < cmin) { cmin = v.c; best = i32(i); }
+    }
+    if (cnt > 0u || !vis) { break; }
+    vis = false;
   }
   if (cnt == 0u) {
     if (hasMask && inside && inner) { gflags[o] = 1u; atomicAdd(&stats[8], 1u); }
@@ -243,7 +259,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   for (var i = 0u; i < prm.n; i++) {
     if ((valid[i >> 5u] & (1u << (i & 31u))) == 0u) { continue; }
     let b = prm.oImg + i * IMG;
-    let v = seenAt(b, E, N, Z);
+    let v = seenAt(b, E, N, Z, vis);
     let dc = v.c - cmin;
     var sh = 0.0;
     if (useLab) { sh = shareOf(D[b + 31u]); if (!(sh > 0.0)) { continue; } }
@@ -458,6 +474,9 @@ function packData(job, set) {
   const oImg = add(IMG * imgs.length);
   const beta = job.beta || new Float64Array(NPHI * 8);
   const oBeta = add(beta.length);
+  // true ortho: the frame of the seen grids, then each photo's grid, bytes packed four to a word
+  const VF = set.vis, oVF = VF ? add(5) : 0;
+  const oSeen = imgs.map((im) => (VF && im.seen ? add(Math.ceil(im.seen.length / 4)) : 0));
   const buf = new ArrayBuffer(at * 4), F = new Float32Array(buf), U = new Uint32Array(buf);
   for (let k = 0; k < gw * gh; k++) { F[oNodes + 2 * k] = nE[k]; F[oNodes + 2 * k + 1] = nN[k]; }
   const putGrid = (o, S) => {
@@ -484,9 +503,11 @@ function packData(job, set) {
     U[b + 31] = im.id;
     if (im.rad) { F[b + 32] = im.rad.x; U[b + 33] = im.rad.group || 0; U[b + 34] = 1; }
     U[b + 35] = im.pixAt || 0;
+    if (oSeen[i]) { U[b + 36] = oSeen[i]; new Uint8Array(buf, oSeen[i] * 4, im.seen.length).set(im.seen); }
   });
   F.set(beta, oBeta);
-  return { buf, oNodes, oSurf, oMask, oLab, oArea, oImg, oBeta };
+  if (VF) { F[oVF] = VF.x0; F[oVF + 1] = VF.y0; F[oVF + 2] = VF.cell; U[oVF + 3] = VF.w; U[oVF + 4] = VF.h; }
+  return { buf, oNodes, oSurf, oMask, oLab, oArea, oImg, oBeta, oVF };
 }
 
 /** Level sizes, from W × H halving (rounding up) down to 1 × 1. */
@@ -550,6 +571,7 @@ async function drawChunk(device, job, where, load) {
   const prmBuf = new ArrayBuffer(96), PU = new Uint32Array(prmBuf), PF = new Float32Array(prmBuf);
   PU.set([W, H, w, h, margin, n, gw, gh, (multiband ? 1 : 0) | (opts.trim ? 2 : 0) | (opts.interp === 'bicubic' ? 4 : 0), pk.oNodes, pk.oSurf, pk.oMask, pk.oLab, pk.oArea, pk.oImg, pk.oBeta]);
   PF[16] = G; PF[17] = opts.sharp ?? 0.03; PF[18] = 2 * (opts.agree ?? 24) ** 2; PF[19] = opts.seamSoft ?? 0.5;
+  PU[21] = pk.oVF; // p1: the seen grids' frame (0: no true-ortho check)
   const prm = cache.get('prm', 96, UNI());
   device.queue.writeBuffer(prm, 0, prmBuf);
 
