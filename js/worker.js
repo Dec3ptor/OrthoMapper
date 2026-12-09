@@ -19,6 +19,7 @@ import { seamSamples, solveSeams } from './seams.js';
 import { downsampleRGBA, encodeTile, decodeTile, freeCanvas } from './tiles.js';
 import { deflateTile } from './tiff.js';
 import { writeScratch, readScratch, fileScratch } from './scratch.js';
+import { surfaceMesh } from './mesh.js';
 
 const handlers = {
   gpuStatus: async () => ({ result: await gpuStatus() }),
@@ -29,6 +30,14 @@ const handlers = {
     return { result: r, transfer: [r.idx.buffer, r.cost.buffer, r.samp.buffer] };
   },
   seams: ({ grid, photos, opts }) => { const ids = solveSeams(grid, photos, opts); return { result: ids, transfer: [ids.buffer] }; },
+  // the 3D model's mesh, trimmed to the mapped ground (coverage ≥ 0.5) and the area to map
+  mesh: ({ S, cov, area, bounds, maxCells, maxTris }, progress) => {
+    const cf = cov ? heightFn(cov) : null, inA = area ? insideFn(area) : null;
+    const inside = cf || inA ? (x, y) => (!cf || cf(x, y) >= 0.5) && (!inA || inA(x, y)) : null;
+    let last = 0;
+    const M = surfaceMesh(S, { bounds, inside, maxCells, maxTris, onProgress: (p) => { if (p - last >= 0.02 || p === 1) { last = p; progress(p); } } });
+    return { result: M, transfer: [M.pos.buffer, M.idx.buffer] };
+  },
 };
 
 self.onmessage = async (e) => {

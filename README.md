@@ -18,9 +18,10 @@ computer: there is no server, and the page works offline once it has loaded.
    with GPS and gimbal data as priors), a surface model is built from the tie points (or, optionally,
    a dense surface measured from the photos), brightness is balanced between photos, and the map is
    rendered into tiles you can explore right away.
-4. Export: GeoTIFF (tiled, Deflate, with overviews; BigTIFF when large), PNG with world file, KMZ for
-   Google Earth, DSM (float32 GeoTIFF, UTM), point cloud (LAS, UTM), XYZ tile ZIP, camera CSV and an
-   HTML report.
+4. Look at it in 3D (*View in 3D*), and export: GeoTIFF (tiled, Deflate, with overviews; BigTIFF when
+   large), PNG with world file, KMZ for Google Earth, DSM (float32 GeoTIFF, UTM), 3D model (glTF, OBJ,
+   PLY or STL, with the map as its texture), point cloud (LAS, PLY or XYZ, UTM), XYZ tile ZIP, camera
+   CSV and an HTML report.
 
 | Quality  | Map pixel                      | Model             | Seams                          | Tiles       |
 |----------|--------------------------------|-------------------|--------------------------------|-------------|
@@ -188,6 +189,48 @@ the CPU (the same tie points and heights, and colours within a level or two, fro
 GPU can't take a piece of work (too many photos reach a block, out of GPU memory, or the GPU stops),
 that piece and the rest of that step go on the CPU and the log says so. Auto stays on the CPU in
 low-memory mode and when the only "GPU" is a software stand-in, which is slower than the CPU code.
+
+**3D view and 3D models.** After a build, *View in 3D* (under the layers) opens the map as a 3D
+surface with the map as its texture, drawn on the graphics processor (WebGPU; the same browsers as
+above). Drag with one finger or the left mouse button to turn it, use two fingers or the right
+button (or shift-drag) to move, pinch or scroll to zoom, and double-tap a spot to centre on it.
+*Points* shows the dense point cloud (or the tie points, coloured by height, without one); *Colour*
+switches between the photo, plain grey and height colours (plain and height are shaded, to show the
+shape); *Height* exaggerates the relief up to five times; *Top* looks straight down and *Reset* goes
+back to the start. The N button turns north back up.
+
+The surface is the dense surface when the map has one, else the tie-point surface. It is made into a
+mesh of right-angled triangles that are only split where the surface bends, so flat ground takes few
+triangles and walls and roof edges many, trimmed to the mapped ground (and the area to map) with no
+cracks. *3D model detail* sets how many triangles: *Low* 250,000, *Medium* 1 million, *High* 3
+million; the status line says how closely that follows the surface. The same mesh is what *3D model*
+downloads, in the format chosen under the exports:
+
+| Format | For | Holds |
+|--------|-----|-------|
+| glTF (.glb) | Blender, Windows 3D Viewer, web viewers, phones | mesh, map texture (JPEG), unlit material |
+| OBJ (.zip) | most 3D, CAD and GIS apps (CloudCompare, MeshLab, QGIS 3D, SketchUp…) | model.obj, model.mtl, model.jpg, offset.xyz, readme.txt |
+| PLY | MeshLab, CloudCompare | mesh with colour at each corner |
+| STL | 3D printing, CAD | a closed solid: the mesh, walls down from its outline and a flat base |
+
+All of them are in metres in the map's UTM zone, less a whole-metre offset near the middle of the
+model (so apps that keep coordinates in single precision still hold millimetres); the offset and
+the EPSG code are written in the file (glTF `asset.extras`, OBJ and PLY comments, STL header, and
+`offset.xyz` as Pix4D does it) and in the message after the download. OBJ, PLY and STL are Z up;
+glTF is Y up as the format requires (x east, y up, z south). Heights are as for the DSM. In Blender,
+the .glb opens the right way up; for the OBJ choose Z as the up axis when importing. The texture is
+the map itself, up to 8192 px on a computer and 4096 px on a phone (and in the 3D view). On the
+Brighton Beach test set (*Medium* dense cloud, 7 cm cells) *Medium* detail gives 1 million
+triangles that follow the surface to within 5 mm, and the 3D view opens in about 3 s; the files
+are 25 MB (glTF, with a 4572 × 3589 px texture: the map's full detail), 16 MB (OBJ zip), 20 MB (PLY)
+and 96 MB (STL, a solid, so twice the triangles plus the walls). The model is kept until the map or the area changes, so the view opens straight
+away the next time and downloads in other formats only write the file.
+
+Where the browser has only a software GPU (Chrome with graphics acceleration turned off, for
+example), the 3D view still works, drawing off the page and copying each picture in, more slowly.
+
+The point cloud can also be downloaded as PLY (binary, with colour; for MeshLab, Blender or
+CloudCompare) or XYZ text (`x y z r g b`, full UTM coordinates) instead of LAS: *Point cloud format*.
 
 **Measure and analyse.** After a build, the ruler button at the top left of the map (or *Measure
 and analyse* in the side panel) opens the tools. Tap the map to place points; drag a point to move it,

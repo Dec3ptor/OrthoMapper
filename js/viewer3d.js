@@ -1,0 +1,509 @@
+// The 3D view: the map's surface as a mesh with the map as its texture, or the point cloud,
+// drawn with WebGPU. One finger or the left mouse button turns it, two fingers or the right button
+// (or shift) move it, pinching or the wheel zooms, and a double tap centres on that spot. It draws
+// only when the view changes, to spare the battery. If the browser loses the GPU while showing the
+// picture (some set-ups can draw with WebGPU but not show it on the page), the view starts again
+// drawing off-screen and copying each picture to an ordinary canvas: slower, but it works. A
+// software GPU (Chrome with graphics acceleration off, or a headless browser) starts that way.
+import { hasWebGPU } from './gpu.js';
+import { modelMesh, modelTexture, modelPoints, modelSurface, texSize, DETAIL } from './model3d.js';
+import { heightFn, quantile } from './surface.js';
+import { RAMPS } from './measure.js';
+
+const FOV = (45 * Math.PI) / 180, SAMPLES = 4;
+const SUN = (() => { const v = [-0.5, 0.5, 0.707], l = Math.hypot(...v); return v.map((x) => x / l); })(); // from the north-west, 45° up
+
+const rampWGSL = () => {
+  const c = RAMPS.height.map((s) => [1, 3, 5].map((k) => (parseInt(s.slice(k, k + 2), 16) / 255).toFixed(4)));
+  return `fn ramp(t: f32) -> vec3f {
+  var R = array<vec3f, ${c.length}>(${c.map((v) => `vec3f(${v.join(', ')})`).join(', ')});
+  let x = clamp(t, 0.0, 1.0) * f32(${c.length - 1});
+  let k = min(u32(x), ${c.length - 2}u);
+  return mix(R[k], R[k + 1u], x - f32(k));
+}`;
+};
+
+const SHADER = () => `
+struct U {
+  vp: mat4x4f,
+  eye: vec4f,   // xyz: camera, w: height exaggeration
+  light: vec4f, // xyz: towards the sun, w: how much shading
+  tex: vec4f,   // texture's top left (x, y), 1 / its width and height (metres)
+  hz: vec4f,    // base height (exaggeration), colour ramp low, 1 / ramp span, colour (0 photo, 1 plain, 2 height)
+  pt: vec4f,    // point size (metres × focal pixels), smallest point (px), viewport w, h
+};
+@group(0) @binding(0) var<uniform> u: U;
+@group(0) @binding(1) var tx: texture_2d<f32>;
+@group(0) @binding(2) var sm: sampler;
+${rampWGSL()}
+
+fn lift(p: vec3f) -> vec3f { return vec3f(p.xy, u.hz.x + (p.z - u.hz.x) * u.eye.w); }
+
+struct VO { @builtin(position) p: vec4f, @location(0) w: vec3f, @location(1) z: f32 };
+@vertex fn vsMesh(@location(0) pos: vec3f) -> VO {
+  var o: VO;
+  o.w = lift(pos);
+  o.p = u.vp * vec4f(o.w, 1.0);
+  o.z = pos.z;
+  return o;
+}
+@fragment fn fsMesh(i: VO) -> @location(0) vec4f {
+  var n = normalize(cross(dpdx(i.w), dpdy(i.w)));
+  if (n.z < 0.0) { n = -n; }
+  let photo = textureSample(tx, sm, vec2f((i.w.x - u.tex.x) * u.tex.z, (u.tex.y - i.w.y) * u.tex.w)).rgb;
+  var c = photo;
+  if (u.hz.w > 1.5) { c = ramp((i.z - u.hz.y) * u.hz.z); } else if (u.hz.w > 0.5) { c = vec3f(0.80, 0.79, 0.75); }
+  let lam = max(dot(n, u.light.xyz), 0.0);
+  let shade = mix(1.0, 0.30 + 0.85 * lam, u.light.w);
+  return vec4f(c * shade, 1.0);
+}
+
+// points: six corners each (two triangles), read from storage (plain draws are faster than
+// instanced ones on software GPUs, and the same on real ones)
+@group(1) @binding(0) var<storage, read> ppos: array<f32>;
+@group(1) @binding(1) var<storage, read> pcol: array<u32>;
+struct PO { @builtin(position) p: vec4f, @location(0) c: vec3f, @location(1) q: vec2f };
+@vertex fn vsPoint(@builtin(vertex_index) vi: u32) -> PO {
+  var corner = array<vec2f, 6>(vec2f(-1.0, -1.0), vec2f(1.0, -1.0), vec2f(1.0, 1.0), vec2f(-1.0, -1.0), vec2f(1.0, 1.0), vec2f(-1.0, 1.0));
+  let i = vi / 6u;
+  let q = corner[vi % 6u];
+  let pos = vec3f(ppos[3u * i], ppos[3u * i + 1u], ppos[3u * i + 2u]);
+  let col = unpack4x8unorm(pcol[i]);
+  var c = u.vp * vec4f(lift(pos), 1.0);
+  let px = max(u.pt.y, u.pt.x / max(c.w, 1e-3));
+  c = vec4f(c.xy + q * px / u.pt.zw * c.w, c.zw);
+  var o: PO;
+  o.p = c; o.q = q;
+  o.c = col.rgb;
+  if (u.hz.w > 1.5) { o.c = ramp((pos.z - u.hz.y) * u.hz.z); } else if (u.hz.w > 0.5) { o.c = vec3f(0.80, 0.79, 0.75); }
+  return o;
+}
+@fragment fn fsPoint(i: PO) -> @location(0) vec4f {
+  if (dot(i.q, i.q) > 1.0) { discard; }
+  return vec4f(i.c, 1.0);
+}
+`;
+
+// ---------------- matrices (column-major, as WGSL wants) ----------------
+function perspective(fov, aspect, near, far) {
+  const f = 1 / Math.tan(fov / 2), m = new Float32Array(16);
+  m[0] = f / aspect; m[5] = f; m[10] = far / (near - far); m[11] = -1; m[14] = (near * far) / (near - far);
+  return m;
+}
+const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+const norm = (a) => { const l = Math.hypot(...a) || 1; return [a[0] / l, a[1] / l, a[2] / l]; };
+function lookAt(eye, target, up) {
+  const z = norm(sub(eye, target)), x = norm(cross(up, z)), y = cross(z, x);
+  return new Float32Array([x[0], y[0], z[0], 0, x[1], y[1], z[1], 0, x[2], y[2], z[2], 0, -dot(x, eye), -dot(y, eye), -dot(z, eye), 1]);
+}
+function mul(a, b) {
+  const o = new Float32Array(16);
+  for (let c = 0; c < 4; c++) for (let r = 0; r < 4; r++) { let s = 0; for (let k = 0; k < 4; k++) s += a[k * 4 + r] * b[c * 4 + k]; o[c * 4 + r] = s; }
+  return o;
+}
+
+/**
+ * The 3D view's window. els: the page's elements (see index.html, #view3d). getProject() → the
+ * project; detail: { get(), set(v) } the shared mesh detail setting; onDownload(): the 3D model
+ * download (the panel's format and detail).
+ */
+export function initViewer3d({ els, getProject, detail, onDownload, report, fmt }) {
+  const $ = (id) => els.root.querySelector('#' + id);
+  const canvas = $('v3Canvas'), status = $('v3Status'), msg = $('v3Msg');
+  // the copy-mode canvas, under the WebGPU one (which still takes the touches)
+  const flat = document.createElement('canvas');
+  flat.className = 'v3-flat'; flat.hidden = true;
+  canvas.before(flat);
+  let dev = null, ctx = null, format = null, pipes = null, ubuf = null, sampler = null;
+  let msaa = null, depth = null, size = [0, 0];
+  let copyMode = false, out = null, rb = null, bpr = 0, copying = false, again = false, drawn = 0;
+  let G = null; // what is on the GPU: { mesh: { vb, ib, count }, tex, bind, points: { pb, cb, n } }
+  let model = null; // { mesh, tex, points, hf, zBase, zLo, zHi, span, origin }
+  const view = { target: [0, 0, 0], dist: 100, yaw: 0, pitch: 0.9, exag: 1, show: 'mesh', colour: 'photo' };
+  let open = false, pending = false, loading = 0;
+
+  const setStatus = (t) => { status.textContent = t; };
+  const showMsg = (t) => { msg.hidden = !t; msg.textContent = t || ''; };
+
+  async function setupGPU() {
+    if (dev) return true;
+    if (!hasWebGPU()) { showMsg('The 3D view needs WebGPU, which this browser does not have (it is in Chrome and Edge, and Safari 26 on iPhone, iPad and Mac). You can still download the 3D model and open it in another app.'); return false; }
+    try {
+      let adapter = null;
+      // (after a lost device the browser can take a moment to offer the GPU again)
+      for (let k = 0; k < 4 && !adapter; k++) {
+        if (k) await new Promise((res) => setTimeout(res, 500 * k));
+        adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
+      }
+      if (!adapter) throw new Error('the browser offers no GPU');
+      const i = adapter.info || {};
+      if (i.isFallbackAdapter || /swiftshader|llvmpipe|lavapipe|software|basic render/i.test([i.vendor, i.architecture, i.device, i.description].join(' '))) copyMode = true;
+      const A = adapter.limits;
+      dev = await adapter.requestDevice({ requiredLimits: { maxBufferSize: Math.min(A.maxBufferSize, 1 << 30), maxStorageBufferBindingSize: Math.min(A.maxStorageBufferBindingSize, 1 << 30) } });
+    } catch (e) { dev = null; showMsg(`The 3D view could not use the graphics processor (${e.message || e}). You can still download the 3D model and open it in another app.`); return false; }
+    const me = dev;
+    dev.lost.then((info) => {
+      if (dev !== me) return;
+      console.warn('3D view: the GPU device was lost:', info?.reason, info?.message);
+      dev = null; G = null; pipes = null; msaa = depth = out = rb = null; size = [0, 0]; copying = false;
+      if (!open) return;
+      if (!copyMode) { copyMode = true; setStatus('Starting the 3D view again…'); setupGPU().then((ok) => ok && load()); }
+      else showMsg('The graphics processor stopped. Close the 3D view and open it again.');
+    });
+    if (copyMode) {
+      format = 'rgba8unorm';
+      flat.hidden = false; canvas.style.opacity = '0';
+    } else {
+      ctx = canvas.getContext('webgpu');
+      format = navigator.gpu.getPreferredCanvasFormat();
+      ctx.configure({ device: dev, format, alphaMode: 'opaque' });
+    }
+    const module = dev.createShaderModule({ code: SHADER() });
+    module.getCompilationInfo?.().then((info) => { for (const m of info.messages) if (m.type === 'error') console.error(`WGSL 3D:${m.lineNum}:${m.linePos} ${m.message}`); });
+    const layout = dev.createBindGroupLayout({ entries: [
+      { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
+      { binding: 1, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+      { binding: 2, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
+    ] });
+    const pLayout = dev.createBindGroupLayout({ entries: [
+      { binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
+      { binding: 1, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
+    ] });
+    const pl = dev.createPipelineLayout({ bindGroupLayouts: [layout] });
+    const common = { depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less' }, multisample: { count: SAMPLES } };
+    pipes = {
+      layout, pLayout,
+      mesh: dev.createRenderPipeline({
+        ...common, layout: pl,
+        vertex: { module, entryPoint: 'vsMesh', buffers: [{ arrayStride: 12, attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }] }] },
+        fragment: { module, entryPoint: 'fsMesh', targets: [{ format }] },
+        primitive: { topology: 'triangle-list', cullMode: 'none' },
+      }),
+      points: dev.createRenderPipeline({
+        ...common, layout: dev.createPipelineLayout({ bindGroupLayouts: [layout, pLayout] }),
+        vertex: { module, entryPoint: 'vsPoint' },
+        fragment: { module, entryPoint: 'fsPoint', targets: [{ format }] },
+        primitive: { topology: 'triangle-list', cullMode: 'none' },
+      }),
+    };
+    ubuf = dev.createBuffer({ size: 144, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    sampler = dev.createSampler({ magFilter: 'linear', minFilter: 'linear', mipmapFilter: 'linear', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge', maxAnisotropy: 8 });
+    return true;
+  }
+
+  // (the arrays here are all whole 4-byte words, as writeBuffer wants)
+  const buffer = (data, usage) => {
+    const b = dev.createBuffer({ size: Math.max(16, data.byteLength), usage: usage | GPUBufferUsage.COPY_DST });
+    if (data.byteLength) dev.queue.writeBuffer(b, 0, data);
+    return b;
+  };
+
+  /** The texture with its smaller copies (made by the browser's own image scaling). */
+  function uploadTexture(src) {
+    const max = dev.limits.maxTextureDimension2D;
+    let w = src.width, h = src.height;
+    if (w > max || h > max) { const s = max / Math.max(w, h); w = Math.max(1, Math.floor(w * s)); h = Math.max(1, Math.floor(h * s)); }
+    const levels = Math.floor(Math.log2(Math.max(w, h))) + 1;
+    const t = dev.createTexture({ size: [w, h], format: 'rgba8unorm', mipLevelCount: levels, usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT });
+    let cur = src;
+    for (let l = 0; l < levels; l++) {
+      const lw = Math.max(1, w >> l), lh = Math.max(1, h >> l);
+      if (cur.width !== lw || cur.height !== lh) {
+        const c = typeof OffscreenCanvas !== 'undefined' ? new OffscreenCanvas(lw, lh) : Object.assign(document.createElement('canvas'), { width: lw, height: lh });
+        const g = c.getContext('2d');
+        g.imageSmoothingEnabled = true; g.imageSmoothingQuality = 'high';
+        g.drawImage(cur, 0, 0, lw, lh);
+        if (cur !== src) cur.width = cur.height = 0;
+        cur = c;
+      }
+      dev.queue.copyExternalImageToTexture({ source: cur }, { texture: t, mipLevel: l }, [lw, lh]);
+    }
+    if (cur !== src) cur.width = cur.height = 0;
+    return t;
+  }
+
+  function freeGPU() {
+    if (!G) return;
+    G.mesh?.vb.destroy(); G.mesh?.ib.destroy(); G.tex?.destroy(); G.points?.pb.destroy(); G.points?.cb.destroy();
+    G = null;
+  }
+
+  /** Make (or take from the project) the model, and put it on the GPU. */
+  async function load() {
+    const project = getProject(), r = project.recon, my = ++loading;
+    const tick = (what) => (p) => { if (my === loading) setStatus(`${what}… ${Math.round(p * 100)}%`); };
+    try {
+      setStatus('Making the 3D model…');
+      const mesh = await modelMesh(project, detail.get(), tick('Making the 3D model'));
+      if (my !== loading || !open) return;
+      const tex = await modelTexture(project, mesh.bounds, texSize(project, false), tick('Drawing the map onto it'));
+      if (my !== loading || !open) return;
+      if (G && model?.mesh === mesh && model?.tex === tex) { describe(); draw(); return; }
+      freeGPU();
+      // heights: the ground (2%) for exaggeration, and the colour ramp's span
+      const zs = new Float32Array(Math.min(mesh.nv, 20000));
+      for (let i = 0; i < zs.length; i++) zs[i] = mesh.pos[3 * Math.floor((i * mesh.nv) / zs.length) + 2];
+      const zLo = quantile(zs, 0.02), zHi = Math.max(zLo + 0.5, quantile(zs, 0.98));
+      const [bx0, by0, bx1, by1] = mesh.bounds, span = Math.max(bx1 - bx0, by1 - by0);
+      const S = modelSurface(r), hf = heightFn(S);
+      const first = !model || model.span !== span;
+      model = { mesh, tex, points: model?.mesh === mesh ? model.points : null, hf, zBase: zLo, zLo, zHi, span, origin: mesh.origin, cell: S.cell || mesh.step };
+      G = {
+        mesh: { vb: buffer(mesh.pos, GPUBufferUsage.VERTEX), ib: buffer(mesh.idx, GPUBufferUsage.INDEX), count: mesh.idx.length },
+        tex: uploadTexture(tex.canvas),
+      };
+      G.bind = dev.createBindGroup({ layout: pipes.layout, entries: [{ binding: 0, resource: { buffer: ubuf } }, { binding: 1, resource: G.tex.createView() }, { binding: 2, resource: sampler }] });
+      if (view.show === 'points') loadPoints();
+      if (first) reset();
+      describe();
+      draw();
+    } catch (e) { if (my === loading) { setStatus(''); report(e); } }
+  }
+
+  function loadPoints() {
+    if (!model || G?.points) return;
+    const project = getProject();
+    model.points ||= modelPoints(project, model.origin, project.mobile || project.lowMem ? 2e6 : 6e6);
+    const P = model.points;
+    const pb = buffer(P.pos, GPUBufferUsage.STORAGE), cb = buffer(P.col, GPUBufferUsage.STORAGE);
+    G.points = { pb, cb, n: P.n, bind: dev.createBindGroup({ layout: pipes.pLayout, entries: [{ binding: 0, resource: { buffer: pb } }, { binding: 1, resource: { buffer: cb } }] }) };
+  }
+
+  function describe() {
+    if (!model) return;
+    const m = model.mesh, P = model.points;
+    const what = view.show === 'points' && P
+      ? `${fmt(P.n)} ${P.dense ? 'dense points' : 'tie points (build with a dense point cloud for more)'}`
+      : `${fmt(m.nt)} triangles, ${fmt(m.step * 100)} cm grid, within ${fmt(Math.max(m.tolerance, 0.005) * 100, m.tolerance < 0.1 ? 1 : 0)} cm`;
+    const touch = window.matchMedia?.('(pointer: coarse)').matches;
+    setStatus(`${what}. ${touch ? 'Drag to turn · two fingers to move · pinch to zoom · double-tap to centre.' : 'Drag to turn · right-drag or shift-drag to move · scroll to zoom · double-click to centre.'}`);
+  }
+
+  function reset() {
+    if (!model) return;
+    view.target = [0, 0, (model.zLo + model.zHi) / 2];
+    // the whole model in view, by the narrower side of the screen (a phone held upright)
+    const aspect = canvas.clientWidth / Math.max(1, canvas.clientHeight) || 1;
+    view.dist = (model.span * 0.6) / (Math.tan(FOV / 2) * Math.min(1, aspect));
+    view.yaw = 0; view.pitch = (50 * Math.PI) / 180;
+    draw();
+  }
+
+  // ---------------- drawing ----------------
+  function resize() {
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const w = Math.max(1, Math.round(canvas.clientWidth * dpr)), h = Math.max(1, Math.round(canvas.clientHeight * dpr));
+    if (w === size[0] && h === size[1] && msaa) return;
+    if (!copyMode) { canvas.width = w; canvas.height = h; }
+    size = [w, h];
+    msaa?.destroy(); depth?.destroy(); out?.destroy(); rb?.destroy();
+    msaa = dev.createTexture({ size: [w, h], format, sampleCount: SAMPLES, usage: GPUTextureUsage.RENDER_ATTACHMENT });
+    depth = dev.createTexture({ size: [w, h], format: 'depth24plus', sampleCount: SAMPLES, usage: GPUTextureUsage.RENDER_ATTACHMENT });
+    if (copyMode) {
+      flat.width = w; flat.height = h; bpr = Math.ceil((w * 4) / 256) * 256;
+      out = dev.createTexture({ size: [w, h], format, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC });
+      rb = dev.createBuffer({ size: bpr * h, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+    }
+  }
+
+  function eye() {
+    const { target: t, dist: d, yaw, pitch } = view, c = Math.cos(pitch);
+    return [t[0] - d * Math.sin(yaw) * c, t[1] - d * Math.cos(yaw) * c, t[2] + d * Math.sin(pitch)];
+  }
+
+  function draw() {
+    if (!open) return;
+    els.root.dataset.drawing = 1; // until the picture is on screen (for tests)
+    if (pending) return;
+    pending = true;
+    requestAnimationFrame(frame);
+  }
+
+  function frame() {
+    pending = false;
+    if (!dev || !G || !open) return;
+    if (copying) { again = true; return; } // the last picture is still being copied
+    resize();
+    const [w, h] = size, e = eye(), span = model.span;
+    const near = Math.max(0.05, view.dist * 0.02), far = view.dist * 4 + span * 3 * view.exag;
+    const vp = mul(perspective(FOV, w / h, near, far), lookAt(e, view.target, [0, 0, 1]));
+    const T = model.tex, [ox, oy] = model.origin;
+    const focal = h / 2 / Math.tan(FOV / 2), dpr = Math.min(2, window.devicePixelRatio || 1);
+    const colour = view.colour === 'photo' ? 0 : view.colour === 'plain' ? 1 : 2;
+    const u = new Float32Array(36);
+    u.set(vp, 0);
+    u.set([e[0], e[1], e[2], view.exag], 16);
+    u.set([SUN[0], SUN[1], SUN[2], colour === 0 ? 0.35 : 1], 20);
+    u.set([T.x0 - ox, T.y1 - oy, 1 / (T.w * T.res), 1 / (T.h * T.res)], 24);
+    u.set([model.zBase, model.zLo, 1 / (model.zHi - model.zLo), colour], 28);
+    // points: as wide as their spacing (and at least a pixel or two) for the dense cloud; tie points 3 px
+    const P = model.points, dense = P?.dense;
+    u.set([dense ? P.cell * 1.4 * focal : 0, (dense ? 1.5 : 3) * dpr, w, h], 32);
+    dev.queue.writeBuffer(ubuf, 0, u);
+    const enc = dev.createCommandEncoder();
+    const pass = enc.beginRenderPass({
+      colorAttachments: [{ view: msaa.createView(), resolveTarget: copyMode ? out.createView() : ctx.getCurrentTexture().createView(), clearValue: { r: 0.09, g: 0.11, b: 0.12, a: 1 }, loadOp: 'clear', storeOp: 'discard' }],
+      depthStencilAttachment: { view: depth.createView(), depthClearValue: 1, depthLoadOp: 'clear', depthStoreOp: 'discard' },
+    });
+    pass.setBindGroup(0, G.bind);
+    if (view.show === 'points' && G.points) {
+      pass.setPipeline(pipes.points);
+      pass.setBindGroup(1, G.points.bind);
+      pass.draw(6 * G.points.n);
+    } else {
+      pass.setPipeline(pipes.mesh);
+      pass.setVertexBuffer(0, G.mesh.vb); pass.setIndexBuffer(G.mesh.ib, 'uint32');
+      pass.drawIndexed(G.mesh.count);
+    }
+    pass.end();
+    if (copyMode) enc.copyTextureToBuffer({ texture: out }, { buffer: rb, bytesPerRow: bpr }, [w, h]);
+    dev.queue.submit([enc.finish()]);
+    $('v3Compass').style.transform = `rotate(${-view.yaw}rad)`;
+    if (copyMode) {
+      copying = true;
+      const buf = rb, d = dev;
+      buf.mapAsync(GPUMapMode.READ).then(() => {
+        if (d !== dev || buf !== rb) return;
+        const src = new Uint8Array(buf.getMappedRange()), img = new ImageData(w, h);
+        for (let y = 0; y < h; y++) img.data.set(src.subarray(y * bpr, y * bpr + w * 4), y * w * 4);
+        buf.unmap();
+        flat.getContext('2d').putImageData(img, 0, 0);
+        els.root.dataset.drawn = ++drawn; // pictures shown (for tests)
+      }).catch(() => {}).finally(() => { if (buf === rb) copying = false; if (again) { again = false; draw(); } else if (!pending) delete els.root.dataset.drawing; });
+    } else dev.queue.onSubmittedWorkDone().then(() => { els.root.dataset.drawn = ++drawn; if (!pending) delete els.root.dataset.drawing; });
+  }
+
+  // ---------------- moving around ----------------
+  const ptrs = new Map();
+  let lastTap = 0;
+  const clampView = () => {
+    const s = model?.span || 100;
+    view.pitch = Math.min((89.5 * Math.PI) / 180, Math.max((3 * Math.PI) / 180, view.pitch));
+    view.dist = Math.min(s * 6, Math.max(Math.max(0.5, s * 0.002), view.dist));
+    const lim = s;
+    view.target[0] = Math.min(lim, Math.max(-lim, view.target[0])); view.target[1] = Math.min(lim, Math.max(-lim, view.target[1]));
+  };
+  function pan(dx, dy) {
+    const s = (view.dist * 2 * Math.tan(FOV / 2)) / Math.max(1, canvas.clientHeight), sy = s / Math.max(0.3, Math.sin(view.pitch));
+    const c = Math.cos(view.yaw), si = Math.sin(view.yaw);
+    view.target[0] += -c * dx * s + si * dy * sy;
+    view.target[1] += si * dx * s + c * dy * sy;
+  }
+  function orbit(dx, dy) { view.yaw += dx * 0.006; view.pitch += dy * 0.005; }
+  function zoom(f) { view.dist *= f; }
+
+  /** The surface point under a canvas position (css px), by stepping along the ray. */
+  function pick(px, py) {
+    if (!model) return null;
+    const w = canvas.clientWidth, h = canvas.clientHeight, e = eye();
+    const f = norm(sub(view.target, e)), r = norm(cross(f, [0, 0, 1])), up = cross(r, f), t = Math.tan(FOV / 2);
+    const nx = ((2 * px) / w - 1) * t * (w / h), ny = (1 - (2 * py) / h) * t;
+    const d = norm([f[0] + r[0] * nx + up[0] * ny, f[1] + r[1] * nx + up[1] * ny, f[2] + r[2] * nx + up[2] * ny]);
+    const [ox, oy] = model.origin, ground = (x, y) => model.zBase + (model.hf(x + ox, y + oy) - model.zBase) * view.exag;
+    const step = Math.max(model.cell, view.dist / 300), maxL = view.dist * 4 + model.span * 2;
+    let prev = 0;
+    for (let L = step; L < maxL; L += step) {
+      const p = [e[0] + d[0] * L, e[1] + d[1] * L, e[2] + d[2] * L];
+      if (Math.abs(p[0]) > model.span || Math.abs(p[1]) > model.span) { prev = L; continue; }
+      if (p[2] <= ground(p[0], p[1])) {
+        let a = prev, b = L;
+        for (let k = 0; k < 20; k++) { const m = (a + b) / 2, q = [e[0] + d[0] * m, e[1] + d[1] * m, e[2] + d[2] * m]; if (q[2] <= ground(q[0], q[1])) b = m; else a = m; }
+        return [e[0] + d[0] * b, e[1] + d[1] * b, e[2] + d[2] * b];
+      }
+      prev = L;
+    }
+    return null;
+  }
+  function centreOn(px, py) {
+    const p = pick(px, py);
+    if (!p) return;
+    const e = eye();
+    view.target = p;
+    view.dist = Math.max(model.span * 0.01, Math.hypot(...sub(e, p)) * 0.6);
+    clampView(); draw();
+  }
+
+  canvas.addEventListener('pointerdown', (ev) => {
+    canvas.setPointerCapture(ev.pointerId);
+    ptrs.set(ev.pointerId, { x: ev.offsetX, y: ev.offsetY });
+    if (ev.pointerType !== 'mouse' && ptrs.size === 1) {
+      const now = performance.now();
+      if (now - lastTap < 320) { centreOn(ev.offsetX, ev.offsetY); lastTap = 0; } else lastTap = now;
+    }
+  });
+  canvas.addEventListener('pointermove', (ev) => {
+    const p = ptrs.get(ev.pointerId);
+    if (!p) return;
+    const dx = ev.offsetX - p.x, dy = ev.offsetY - p.y;
+    if (ptrs.size === 1) {
+      const panning = ev.pointerType === 'mouse' && (ev.buttons & 6 || ev.shiftKey || ev.ctrlKey);
+      if (panning) pan(dx, dy); else orbit(dx, dy);
+      p.x = ev.offsetX; p.y = ev.offsetY;
+    } else if (ptrs.size === 2) {
+      const [a, b] = [...ptrs.values()];
+      const before = { mx: (a.x + b.x) / 2, my: (a.y + b.y) / 2, d: Math.hypot(a.x - b.x, a.y - b.y), ang: Math.atan2(b.y - a.y, b.x - a.x) };
+      p.x = ev.offsetX; p.y = ev.offsetY;
+      const after = { mx: (a.x + b.x) / 2, my: (a.y + b.y) / 2, d: Math.hypot(a.x - b.x, a.y - b.y), ang: Math.atan2(b.y - a.y, b.x - a.x) };
+      pan(after.mx - before.mx, after.my - before.my);
+      if (before.d > 10 && after.d > 10) zoom(before.d / after.d);
+      let da = after.ang - before.ang;
+      if (da > Math.PI) da -= 2 * Math.PI; if (da < -Math.PI) da += 2 * Math.PI;
+      view.yaw -= da;
+    } else return;
+    clampView(); draw();
+  });
+  const up = (ev) => { ptrs.delete(ev.pointerId); };
+  canvas.addEventListener('pointerup', up);
+  canvas.addEventListener('pointercancel', up);
+  canvas.addEventListener('contextmenu', (ev) => ev.preventDefault());
+  canvas.addEventListener('dblclick', (ev) => { centreOn(ev.offsetX, ev.offsetY); });
+  canvas.addEventListener('wheel', (ev) => { ev.preventDefault(); zoom(Math.exp(ev.deltaY * (ev.deltaMode === 1 ? 0.05 : 0.0015))); clampView(); draw(); }, { passive: false });
+  window.addEventListener('keydown', (ev) => { if (open && ev.key === 'Escape') close(); });
+  new ResizeObserver(() => draw()).observe(canvas);
+
+  // ---------------- the controls ----------------
+  const showBtns = els.root.querySelectorAll('[data-v3show]');
+  showBtns.forEach((b) => b.addEventListener('click', () => {
+    view.show = b.dataset.v3show;
+    showBtns.forEach((x) => x.classList.toggle('on', x === b));
+    if (view.show === 'points' && model && G) loadPoints();
+    describe(); draw();
+  }));
+  $('v3Colour').addEventListener('change', (e) => { view.colour = e.target.value; draw(); });
+  $('v3Exag').addEventListener('input', (e) => { view.exag = +e.target.value; $('v3ExagVal').textContent = `×${view.exag}`; draw(); });
+  $('v3Detail').addEventListener('change', (e) => { detail.set(e.target.value); if (open && dev) load(); });
+  $('v3Top').addEventListener('click', () => { view.pitch = Math.PI / 2; clampView(); draw(); });
+  $('v3Reset').addEventListener('click', reset);
+  $('v3Compass').addEventListener('click', () => { view.yaw = 0; draw(); });
+  $('v3Download').addEventListener('click', () => onDownload((t) => setStatus(t)));
+  $('v3Close').addEventListener('click', () => close());
+
+  async function openView() {
+    const project = getProject();
+    if (!project?.map || !project.recon) return;
+    open = true;
+    els.root.hidden = false;
+    document.body.classList.add('v3-open');
+    $('v3Close').focus({ preventScroll: true });
+    showMsg('');
+    $('v3Detail').value = detail.get();
+    const hasDense = !!project.recon.dense;
+    showBtns.forEach((b) => { if (b.dataset.v3show === 'points') b.textContent = hasDense ? 'Points' : 'Tie points'; });
+    if (!(await setupGPU())) return;
+    load();
+  }
+  function close() {
+    if (!open) return;
+    open = false; loading++;
+    els.root.hidden = true;
+    document.body.classList.remove('v3-open');
+  }
+  /** Free the GPU copies (a new map). */
+  function forget() { freeGPU(); model = null; }
+
+  return { open: openView, close, forget, get isOpen() { return open; } };
+}
+
+export { DETAIL };

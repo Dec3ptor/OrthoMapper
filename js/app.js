@@ -12,6 +12,8 @@ import { initPlanDialog } from './plandialog.js';
 import { initAreaDraw } from './areadraw.js';
 import { geojsonArea } from './aoi.js';
 import { readAreaFile } from './mission/wpml.js';
+import { initViewer3d } from './viewer3d.js';
+import { dropModel } from './model3d.js';
 
 const L = window.L;
 const $ = (id) => document.getElementById(id);
@@ -32,8 +34,9 @@ L.control.scale({ imperial: false, maxWidth: 160 }).addTo(map);
 const logLines = [];
 const CRUMB = 'om.buildRunning', LOWMEM = 'om.lowMem', PROC = 'om.processing'; // see crumbCheck
 // shown in each build's log and in the report after a crash, to tell which version of the app ran
-const APP_VERSION = '2026-12-09e';
+const APP_VERSION = '2026-12-09f';
 let project = newProject();
+let viewer3d = null; // the 3D view (set up further down)
 let preset = localStorage.getItem('om.preset') || 'high';
 if (!PRESETS[preset]) preset = 'high';
 let busy = false;
@@ -341,6 +344,7 @@ function setBusy(b) {
   if (!b) { hideProgress(); endLive(); }
   document.querySelectorAll('[data-export]').forEach((el) => { el.disabled = b; });
   if ($('btnPlan')) $('btnPlan').disabled = b;
+  if ($('btn3d')) $('btn3d').disabled = b;
   for (const id of ['btnArea', 'btnAreaClear', 'pickArea']) $(id).disabled = b;
   $('pickArea').closest('label').classList.toggle('disabled', b);
   if (b) areaDraw?.close();
@@ -422,6 +426,7 @@ function resetResults() {
   setPicking(false);
   closeGcp();
   if (pointsLayer) { procLayers.removeLayer(pointsLayer); pointsLayer = null; }
+  viewer3d?.close(); viewer3d?.forget(); dropModel(project);
   project.analysis = null; project.recon = null; project.map = null; project.store.clear();
   project.seams = null; project.seamEdits = []; project.seamUndo = [];
   project.stage = 'files';
@@ -685,6 +690,7 @@ async function build() {
   if (busy || !project.ds?.ok) return;
   setPicking(false);
   tools.close();
+  viewer3d?.forget(); dropModel(project);
   setBusy(true);
   crumbStart('build');
   addLog(`${PRESETS[preset].label} build, app version ${APP_VERSION}${project.lowMem ? ', low-memory mode' : ''}.`);
@@ -1323,6 +1329,26 @@ function report(e) {
 }
 
 // ---------------- exports ----------------
+const FORMAT3D = { glb: 'glTF', obj: 'OBJ', ply: 'PLY', stl: 'STL' };
+async function runExport(kind, say) {
+  let msg = '';
+  if (kind === 'geotiff') { const size = await X.exportGeoTIFF(project, (f) => { say(`Writing GeoTIFF… ${Math.round(f * 100)}%`); }); msg = `GeoTIFF ${fmt(size / 1048576, 1)} MB (EPSG:3857 with overviews).`; }
+  if (kind === 'png') { const r = await X.exportPNG(project); msg = `PNG ${r.w}×${r.h} px (zoom ${r.z}) with world file.`; }
+  if (kind === 'kmz') { const r = await X.exportKMZ(project); msg = `KMZ ${fmt(r.size / 1048576, 1)} MB (zoom ${r.z}).`; }
+  if (kind === 'dsm') { const r = await X.exportDSM(project); msg = `Elevation model ${fmt(r.res, 2)} m grid, UTM zone ${r.zone}; ${r.abs ? 'heights in the height system of your control points' : 'heights relative to take-off'}.`; }
+  if (kind === 'las') {
+    const r = await X.exportLAS(project, $('cloudFormat').value);
+    msg = `${r.dense ? 'Dense point cloud' : 'Tie points (build with a dense point cloud for more)'}: ${fmt(r.n)} points, ${r.format.toUpperCase()}, ${fmt(r.size / 1048576, 1)} MB, UTM zone ${r.zone}${r.south ? 'S' : 'N'} (EPSG:${(r.south ? 32700 : 32600) + r.zone})${r.offset ? ` less ${r.offset[0]} E, ${r.offset[1]} N (noted in the file)` : ''}; ${r.abs ? 'heights in the height system of your control points' : 'heights relative to take-off'}.`;
+  }
+  if (kind === 'mesh') {
+    const r = await X.exportMesh(project, { format: $('meshFormat').value, detail: $('meshDetail').value }, (what, f) => say(`${what}… ${Math.round(f * 100)}%`));
+    msg = `3D model (${FORMAT3D[r.format]}${r.format === 'obj' ? ', zip' : ''}): ${fmt(r.nt)} triangles on a ${fmt(r.step * 100)} cm grid, ${fmt(r.size / 1048576, 1)} MB${r.tex ? `, texture ${fmt(r.tex[0])} × ${fmt(r.tex[1])} px` : ''}${r.base != null ? `, a closed solid on a base at ${fmt(r.base, 1)} m` : ''}. Coordinates: UTM zone ${r.zone}${r.south ? 'S' : 'N'} (EPSG:${r.epsg}) less ${r.offset[0]} E, ${r.offset[1]} N, noted in the file; ${r.abs ? 'heights in the height system of your control points' : 'heights relative to take-off'}.`;
+  }
+  if (kind === 'tiles') { const r = await X.exportTiles(project); msg = `${fmt(r.count)} tiles, ${fmt(r.size / 1048576, 1)} MB.`; }
+  if (kind === 'cameras') X.exportCameras(project);
+  if (kind === 'report') await X.exportReport(project);
+  return msg || 'Downloaded.';
+}
 document.querySelectorAll('[data-export]').forEach((btn) => btn.addEventListener('click', async () => {
   if (busy) return;
   const kind = btn.dataset.export;
@@ -1331,19 +1357,26 @@ document.querySelectorAll('[data-export]').forEach((btn) => btn.addEventListener
   const st = $('exportStatus');
   setBusy(true);
   st.textContent = 'Preparing download…';
-  try {
-    let msg = '';
-    if (kind === 'geotiff') { const size = await X.exportGeoTIFF(project, (f) => { st.textContent = `Writing GeoTIFF… ${Math.round(f * 100)}%`; }); msg = `GeoTIFF ${fmt(size / 1048576, 1)} MB (EPSG:3857 with overviews).`; }
-    if (kind === 'png') { const r = await X.exportPNG(project); msg = `PNG ${r.w}×${r.h} px (zoom ${r.z}) with world file.`; }
-    if (kind === 'kmz') { const r = await X.exportKMZ(project); msg = `KMZ ${fmt(r.size / 1048576, 1)} MB (zoom ${r.z}).`; }
-    if (kind === 'dsm') { const r = await X.exportDSM(project); msg = `Elevation model ${fmt(r.res, 2)} m grid, UTM zone ${r.zone}; ${r.abs ? 'heights in the height system of your control points' : 'heights relative to take-off'}.`; }
-    if (kind === 'las') { const r = await X.exportLAS(project); msg = `${r.dense ? 'Dense point cloud' : 'Tie points (build with a dense point cloud for more)'}: ${fmt(r.n)} points, ${fmt(r.size / 1048576, 1)} MB, UTM zone ${r.zone}${r.south ? 'S' : 'N'} (EPSG:${(r.south ? 32700 : 32600) + r.zone}); ${r.abs ? 'heights in the height system of your control points' : 'heights relative to take-off'}.`; }
-    if (kind === 'tiles') { const r = await X.exportTiles(project); msg = `${fmt(r.count)} tiles, ${fmt(r.size / 1048576, 1)} MB.`; }
-    if (kind === 'cameras') X.exportCameras(project);
-    if (kind === 'report') await X.exportReport(project);
-    st.textContent = msg || 'Downloaded.';
-  } catch (e) { report(e); st.textContent = ''; } finally { setBusy(false); }
+  try { st.textContent = await runExport(kind, (t) => { st.textContent = t; }); } catch (e) { report(e); st.textContent = ''; } finally { setBusy(false); }
 }));
+
+// the 3D model and point cloud choices, kept between visits
+const EXPORT3D = 'om.export3d';
+try { const o = JSON.parse(localStorage.getItem(EXPORT3D) || '{}'); for (const id of ['meshFormat', 'meshDetail', 'cloudFormat']) if (o[id] && [...$(id).options].some((op) => op.value === o[id])) $(id).value = o[id]; } catch {}
+const save3d = () => { try { localStorage.setItem(EXPORT3D, JSON.stringify({ meshFormat: $('meshFormat').value, meshDetail: $('meshDetail').value, cloudFormat: $('cloudFormat').value })); } catch {} };
+for (const id of ['meshFormat', 'meshDetail', 'cloudFormat']) $(id).addEventListener('change', save3d);
+
+// ---------------- 3D view ----------------
+viewer3d = initViewer3d({
+  els: { root: $('view3d') }, getProject: () => project, fmt, report,
+  detail: { get: () => $('meshDetail').value, set: (v) => { $('meshDetail').value = v; save3d(); } },
+  onDownload: async (say) => {
+    if (busy) return;
+    setBusy(true);
+    try { say(await runExport('mesh', say)); } catch (e) { report(e); say(''); } finally { setBusy(false); }
+  },
+});
+$('btn3d').addEventListener('click', () => { if (busy) return; if (!project.map) { toast('Build the map first.'); return; } viewer3d.open(); });
 
 // ---------------- measuring and analysing ----------------
 let camsHeldByTools = false;
