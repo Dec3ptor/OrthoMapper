@@ -125,7 +125,7 @@ const fx = (v, d = 2) => (v == null || !Number.isFinite(v) ? '–' : (Math.abs(v
 export const gridLabel = (g) => (String(g.name).includes(`EPSG:${g.epsg}`) ? g.name : `${g.name} (EPSG:${g.epsg})`);
 
 export function surveyNotes(project, sd) {
-  const ds = project.ds, ims = ds.images.filter((im) => im.enabled !== false);
+  const ds = project.ds, ims = ds.images.filter((im) => im.enabled !== false && !im.outside);
   const times = ims.map((im) => im.meta.time).filter(Number.isFinite);
   const cams = [...new Set(Object.values(ds.cameras).map((c) => c.info?.name || c.model).filter(Boolean))].join(', ');
   const out = [];

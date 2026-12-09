@@ -1,12 +1,12 @@
 // Offline app shell: cache-first for the app's own files; map tiles and everything else go to the network.
-const CACHE = 'orthomapper-v9';
+const CACHE = 'orthomapper-v10';
 const SHELL = [
   './', 'index.html', 'css/app.css', 'manifest.webmanifest', 'icons/icon.svg', 'icons/icon-192.png',
   'vendor/leaflet/leaflet.js', 'vendor/leaflet/leaflet.css',
   'js/app.js', 'js/pipeline.js', 'js/worker.js', 'js/pool.js', 'js/tiles.js', 'js/tiff.js', 'js/zip.js', 'js/exports.js', 'js/analysis.js',
   'js/exif.js', 'js/cameras.js', 'js/logs.js', 'js/dataset.js', 'js/geo.js', 'js/linalg.js', 'js/camera.js', 'js/fft.js', 'js/imgproc.js',
   'js/match.js', 'js/tracks.js', 'js/ba.js', 'js/recon.js', 'js/surface.js', 'js/color.js', 'js/render.js', 'js/seams.js', 'js/maxflow.js', 'js/geotiff.js', 'js/proj.js', 'js/gcp.js', 'js/brief.js', 'js/measure.js', 'js/tools.js',
-  'js/sqlite.js', 'js/gpkg.js', 'js/gridmap.js', 'js/qgis.js', 'js/qgispack.js', 'js/sheet.js', 'js/pdf.js', 'js/plan.js', 'js/plandialog.js',
+  'js/sqlite.js', 'js/gpkg.js', 'js/gridmap.js', 'js/qgis.js', 'js/qgispack.js', 'js/sheet.js', 'js/pdf.js', 'js/plan.js', 'js/plandialog.js', 'js/aoi.js', 'js/areadraw.js',
   'js/mission/ui.js', 'js/mission/planner.js', 'js/mission/drones.js', 'js/mission/wpml.js', 'js/mission/terrain.js',
 ];
 self.addEventListener('install', (e) => { e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting())); });

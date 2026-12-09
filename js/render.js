@@ -2,7 +2,7 @@
 // Each output pixel -> lat/lon -> local ENU -> surface height -> projected into every candidate
 // photo (with lens distortion). The most vertical view wins (least relief lean); seams are blended
 // either by a narrow soft-min feather or by multi-band (Laplacian pyramid) blending.
-import { pxToLonLat, LocalFrame } from './geo.js';
+import { pxToLonLat, LocalFrame, insideFn } from './geo.js';
 import { project, validR2 } from './camera.js';
 import { heightFn } from './surface.js';
 import { seamShare } from './seams.js';
@@ -46,6 +46,7 @@ function sampleBicubicRGB(d, w, h, x, y, out) {
  *   rad: { x, group } from solveRadiometry; beta: its shared view-geometry coefficients.
  * pixels: Map id -> { data: RGBA (Uint8ClampedArray), w, h, ox, oy, s }: a (possibly cropped and
  *   scaled) copy of the photo: stored pixel = (full-res pixel - (ox, oy) + 0.5) * s - 0.5.
+ * job.area: the area to map ([[E, N], ...]): pixels outside it stay empty.
  * job.mask: coverage grid (see coverageMask); opts.trim keeps only the inside, and pixels inside
  *   that no photo sees are gaps: filled with opts.gapColor [r,g,b] when given, else left transparent.
  * Returns Uint8ClampedArray RGBA of w×h (alpha 0 where no photo covers the ground), with
@@ -59,6 +60,7 @@ export function renderChunk(job, pixels) {
   const frame = new LocalFrame(job.frame.lat0, job.frame.lon0, job.frame.h0);
   const hf = heightFn(job.surface);
   const maskF = job.mask ? heightFn(job.mask) : null;
+  const inArea = job.area ? insideFn(job.area) : null;
   // seam lines: which photo each part of the map comes from (see seams.js)
   const lab = job.labels || null, soft = opts.seamSoft ?? 0.5;
   const LI = new Int32Array(16), LW = new Float64Array(16);
@@ -115,6 +117,7 @@ export function renderChunk(job, pixels) {
       const k = gy0 * gw + gx0;
       const E = (nE[k] * (1 - tx) + nE[k + 1] * tx) * (1 - ty) + (nE[k + gw] * (1 - tx) + nE[k + gw + 1] * tx) * ty;
       const N = (nN[k] * (1 - tx) + nN[k + 1] * tx) * (1 - ty) + (nN[k + gw] * (1 - tx) + nN[k + gw + 1] * tx) * ty;
+      if (inArea && !inArea(E, N)) continue;
       const inside = maskF ? maskF(E, N) >= 0.5 : true;
       if (trim && !inside) continue;
       const Z = hf(E, N);

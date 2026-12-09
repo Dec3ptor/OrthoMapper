@@ -2,13 +2,16 @@
 import { Project, PRESETS } from './pipeline.js';
 import { storeLayer } from './tiles.js';
 import { LocalFrame, mercPixelSize } from './geo.js';
-import { timeOrder, enabledImages } from './dataset.js';
+import { timeOrder, enabledImages, inUse } from './dataset.js';
 import * as X from './exports.js';
 import { initPlanner } from './mission/ui.js';
 import { gcpCrsChoices, parseGcpFile } from './gcp.js';
 import { conversionNote } from './brief.js';
 import { initTools } from './tools.js';
 import { initPlanDialog } from './plandialog.js';
+import { initAreaDraw } from './areadraw.js';
+import { geojsonArea } from './aoi.js';
+import { readAreaFile } from './mission/wpml.js';
 
 const L = window.L;
 const $ = (id) => document.getElementById(id);
@@ -179,6 +182,7 @@ document.addEventListener('visibilitychange', () => { if (!document.hidden && wa
 const liveRenderer = L.canvas({ padding: 0.3 });
 const live = { dots: L.layerGroup(), links: L.layerGroup(), blocks: L.layerGroup() };
 let liveBounds = null, blockRects = [], pointsLayer = null, pointsShownByBuild = false;
+let areaDraw = null, areaPreview = null; // the area to map (see the end of this file)
 function onEvent(type, d) {
   if (type === 'photoRead') {
     const ll = L.latLng(d.lat, d.lon);
@@ -287,6 +291,9 @@ function setBusy(b) {
   if (!b) { hideProgress(); endLive(); }
   document.querySelectorAll('[data-export]').forEach((el) => { el.disabled = b; });
   if ($('btnPlan')) $('btnPlan').disabled = b;
+  for (const id of ['btnArea', 'btnAreaClear', 'pickArea']) $(id).disabled = b;
+  $('pickArea').closest('label').classList.toggle('disabled', b);
+  if (b) areaDraw?.close();
   updatePickButtons();
 }
 window.addEventListener('beforeunload', (e) => { if (busy) { e.preventDefault(); e.returnValue = ''; } });
@@ -350,6 +357,9 @@ async function addFiles(files) {
     fitToPhotos();
     $('inputActions').hidden = false;
     $('cardBuild').hidden = !project.ds.ok;
+    $('areaBox').hidden = !project.ds.ok;
+    showAreaInfo();
+    areaDraw.redraw();
     fillZoomOptions();
     showGcpCard();
     if (project.gcps.length) $('cardGcp').open = true;
@@ -389,7 +399,8 @@ $('btnClear').addEventListener('click', () => {
   project = newProject();
   for (const g of Object.values(layers)) g.clearLayers();
   if (orthoLayer) { procLayers.removeLayer(orthoLayer); orthoLayer = null; }
-  $('inputSummary').textContent = ''; $('inputActions').hidden = true; $('cardBuild').hidden = true; $('log').innerHTML = '';
+  areaDraw.close(); areaDraw.redraw(); areaPreview = null;
+  $('inputSummary').textContent = ''; $('inputActions').hidden = true; $('cardBuild').hidden = true; $('areaBox').hidden = true; $('log').innerHTML = '';
   showGcpCard();
   tools.refresh();
   logLines.length = 0;
@@ -429,12 +440,12 @@ function renderPhotoGrid() {
   const a = project.analysis, ds = project.ds;
   const grid = $('photoGrid');
   grid.innerHTML = '';
-  $('photoCount').textContent = `(${ds.images.filter((im) => im.enabled).length}/${ds.images.length} used)`;
-  for (const im of timeOrder(ds).concat(ds.images.filter((x) => !x.C0))) {
+  $('photoCount').textContent = photoCountText();
+  for (const im of timeOrder(ds).concat(ds.images.filter((x) => !inUse(x)).sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true })))) {
     const p = a?.photos.get(im.id), pr = project.prep.get(im.id);
     const worst = p?.flags.some((f) => f.level === 'bad') ? 'bad' : p?.flags.some((f) => f.level === 'warn') ? 'warn' : '';
     const el = document.createElement('div');
-    el.className = `ph ${worst} ${im.enabled ? '' : 'off'}`;
+    el.className = `ph ${worst} ${im.enabled ? '' : 'off'} ${im.outside ? 'out' : ''}`;
     el.title = [im.name, ...(p?.flags || []).map((f) => f.text)].join('\n');
     el.innerHTML = `${pr?.thumbURL ? `<img src="${pr.thumbURL}" alt="" loading="lazy">` : '<img alt="">'}<input type="checkbox" ${im.enabled ? 'checked' : ''} ${im.C0 ? '' : 'disabled'} aria-label="Use ${esc(im.name)}">` +
       `<div class="nm">${esc(im.name)}</div>${p?.flags.length ? `<span class="fl">${p.flags.length}</span>` : ''}`;
@@ -447,8 +458,13 @@ function renderPhotoGrid() {
 function setEnabled(im, on) {
   im.enabled = on && !!im.C0;
   if (project.stage === 'aligned' || project.stage === 'rendered') project.stage = 'analysed';
-  $('photoCount').textContent = `(${project.ds.images.filter((x) => x.enabled).length}/${project.ds.images.length} used)`;
+  $('photoCount').textContent = photoCountText();
   drawPhotoLayers();
+  showAreaInfo();
+}
+function photoCountText() {
+  const ims = project.ds.images, out = ims.filter((x) => x.outside).length;
+  return `(${ims.filter(inUse).length}/${ims.length} used${out ? `, ${out} outside the area` : ''})`;
 }
 $('selBad').addEventListener('click', () => {
   for (const [id, p] of project.analysis?.photos || []) if (p.flags.some((f) => f.level === 'bad')) setEnabled(project.ds.images[id], false);
@@ -474,12 +490,14 @@ function drawPhotoLayers() {
     if (im.meta.lat == null) continue;
     const p = a?.photos.get(im.id);
     const bad = p?.flags.some((f) => f.level === 'bad');
-    const color = !im.enabled ? '#888' : bad ? '#c62828' : im.aligned === false ? '#e08a00' : im.aligned ? '#1a8f3c' : '#0b7a75';
-    const m = L.circleMarker(camLatLng(im, fr), { radius: 5, color: '#fff', weight: 1.5, fillColor: color, fillOpacity: 1 });
+    // while the area is drawn, the photos it takes are bright and the others faint
+    const out = areaPreview ? !areaPreview.ids.has(im.id) : im.outside;
+    const color = !im.enabled ? '#888' : out ? '#9fb3b5' : bad ? '#c62828' : im.aligned === false ? '#e08a00' : im.aligned ? '#1a8f3c' : '#0b7a75';
+    const m = L.circleMarker(camLatLng(im, fr), { radius: out ? 4 : 5, color: '#fff', weight: out ? 1 : 1.5, opacity: out ? 0.6 : 1, fillColor: color, fillOpacity: out ? 0.45 : 1, interactive: !areaPreview });
     m.bindPopup(() => photoPopup(im));
     m.addTo(layers.cams);
     camMarkers.set(im.id, m);
-    if (im.footprint && im.enabled) {
+    if (im.footprint && inUse(im) && !areaPreview) {
       L.polygon(im.footprint.map((q) => { const g = fr.toGeodetic(q[0], q[1], 0); return [g[0], g[1]]; }), { color: color, weight: 1, fillOpacity: 0.04, interactive: false }).addTo(layers.foot);
     }
   }
@@ -550,7 +568,8 @@ function estimateText() {
   try {
     const { z, pixel } = project.zoomFor(preset);
     if (!Number.isFinite(z)) return '';
-    const a = project.analysis?.summary.area || 0;
+    const aoi = project.area ? project.areaSelection()?.areaM2 || 0 : 0;
+    const a = aoi ? Math.min(aoi, project.analysis?.summary.area || Infinity) : project.analysis?.summary.area || 0;
     const mp = a / (pixel * pixel) / 1e6;
     const heavy = project.mobile && mp > 120
       ? ` That is a lot for a phone browser, which may run out of memory and reload the page: High, or a coarser output resolution under Advanced, is safer here.` : '';
@@ -677,6 +696,7 @@ function setPicking(on) {
   $('map').classList.toggle('picking', on);
   if (on) {
     tools.close();
+    areaDraw?.close();
     // camera dots would catch the taps
     camsHidden = procLayers.hasLayer(layers.cams);
     if (camsHidden) procLayers.removeLayer(layers.cams);
@@ -1001,6 +1021,7 @@ function openGcp(g) {
   if (!g || busy) { if (busy) toast('Wait for the current job to finish.'); return; }
   setPicking(false);
   tools.close();
+  areaDraw?.close();
   const main = document.querySelector('main');
   // on phones the panel goes away while marking and comes back after, as it was
   const sheet = gcpOpen ? gcpOpen.sheet : !main.classList.contains('sheet-hidden');
@@ -1226,12 +1247,51 @@ document.querySelectorAll('[data-export]').forEach((btn) => btn.addEventListener
 let camsHeldByTools = false;
 const tools = initTools({
   L, map, getProject: () => project, fmt, esc, toast, report,
-  beforeOpen: () => { setPicking(false); closeGcp(); },
+  beforeOpen: () => { setPicking(false); closeGcp(); areaDraw?.close(); },
   // camera dots would catch the taps while drawing
   onDrawing: (on) => {
     if (on) { camsHeldByTools = procLayers.hasLayer(layers.cams); if (camsHeldByTools) procLayers.removeLayer(layers.cams); }
     else { if (camsHeldByTools && $('lyrCams').checked && !picking) layers.cams.addTo(procLayers); camsHeldByTools = false; }
   },
+});
+
+// ---------------- the area to map ----------------
+// Draw (or load) the part of the flight to map: only the photos that see it are processed.
+areaDraw = initAreaDraw({
+  L, map, parent: procLayers, getProject: () => project, fmt,
+  beforeOpen: () => { setPicking(false); closeGcp(); tools.close(); },
+  onPreview: (sel) => { areaPreview = sel; drawPhotoLayers(); },
+  onChange: (sel) => areaChanged(sel),
+});
+function showAreaInfo() {
+  if (!project.ds?.ok) return;
+  const sel = project.area ? project.areaSelection() : null;
+  $('areaInfo').textContent = sel ? areaDraw.summary(sel) : 'All of it';
+  $('btnArea').textContent = project.area ? 'Edit area' : 'Draw area';
+  $('btnAreaClear').hidden = !project.area;
+}
+function areaChanged(sel) {
+  showAreaInfo();
+  addLog(project.area ? `Area to map: ${areaDraw.summary(sel)} will be processed.` : 'Mapping all of the flight: every photo will be processed.');
+  if (project.analysis) { project.reanalyse(); renderQuality(); }
+  else if (!$('cardQuality').hidden) renderPhotoGrid();
+  drawPhotoLayers();
+  fillZoomOptions();
+  areaDraw.redraw();
+  if (project.map) toast('Build the map again to map the new area.');
+}
+$('btnArea').addEventListener('click', () => { if (!busy) areaDraw.open(); });
+$('btnAreaClear').addEventListener('click', () => { if (!busy) areaDraw.set(null); });
+$('pickArea').addEventListener('change', async (e) => {
+  const f = e.target.files[0];
+  e.target.value = '';
+  if (!f || busy || !project.ds?.ok) return;
+  try {
+    const ll = /\.(geo)?json$/i.test(f.name) ? geojsonArea(JSON.parse(await f.text())) : await readAreaFile(f);
+    const sel = project.areaSelection(ll);
+    if (!sel || sel.used < 2) { toast(`No photos see the area in ${f.name}: is it the right file?`); return; }
+    areaDraw.set(ll);
+  } catch (err) { toast(`${f.name}: ${err.message || err}`); }
 });
 
 // ---------------- survey plan (PDF) and QGIS package ----------------
@@ -1245,6 +1305,7 @@ function setTab(tab) {
   $('process').hidden = tab !== 'process';
   $('plan').hidden = tab !== 'plan';
   if (tab === 'plan') {
+    areaDraw?.close();
     map.removeLayer(procLayers);
     if (!planner) planner = initPlanner(map, L, { toast });
     planner.show();

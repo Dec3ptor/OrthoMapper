@@ -41,6 +41,7 @@ details > summary { margin: 6px 0; }
 .btn.danger { background: #fff; color: var(--bad); border-color: var(--bad); }
 .btn.small { min-height: 30px; font-size: 13px; padding: 0 8px; }
 .btn:disabled { opacity: .5; cursor: default; }
+label.btn.disabled { opacity: .5; pointer-events: none; }
 .btn small { font-weight: 400; color: var(--ink2); }
 .btn.primary small { color: #e0f2f1; }
 
@@ -56,12 +57,12 @@ details > summary { margin: 6px 0; }
 .seg button + button { border-left: 1px solid var(--line); }
 .seg button.on { background: var(--brand); color: #fff; }
 
-.field { display: flex; flex-direction: column; gap: 3px; font-size: 13px; font-weight: 600; color: var(--ink2); margin: 6px 0; }
-.field input, .field select { min-height: 36px; border: 1px solid var(--line); border-radius: 8px; padding: 0 8px; background: #fff; color: var(--ink); font-weight: 500; }
+.field { display: flex; flex-direction: column; min-width: 0; gap: 3px; font-size: 13px; font-weight: 600; color: var(--ink2); margin: 6px 0; }
+.field input, .field select { min-width: 0; max-width: 100%; box-sizing: border-box; min-height: 36px; border: 1px solid var(--line); border-radius: 8px; padding: 0 8px; background: #fff; color: var(--ink); font-weight: 500; }
 .field input[type=range] { padding: 0; }
 .check { display: flex; align-items: center; gap: 8px; margin: 4px 0; font-size: 14px; }
 .check input { width: 18px; height: 18px; margin: 0; }
-.grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 0 10px; }
+.grid2 { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 0 10px; }
 
 .stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; margin-bottom: 8px; }
 .stat { background: var(--panel); border-radius: 8px; padding: 6px 8px; min-width: 0; }
@@ -85,6 +86,8 @@ details > summary { margin: 6px 0; }
 .ph input { position: absolute; top: 4px; left: 4px; width: 18px; height: 18px; }
 .ph.bad { border-color: var(--bad); } .ph.warn { border-color: var(--warn); }
 .ph.off img { opacity: .35; filter: grayscale(1); }
+.ph.out img { opacity: .3; filter: grayscale(1); }
+.ph.out .nm { color: var(--ink2); font-style: italic; }
 .ph .fl { position: absolute; top: 4px; right: 4px; background: rgba(0,0,0,.65); color: #fff; border-radius: 6px; padding: 0 4px; }
 
 #prog { margin-top: 10px; }
@@ -213,6 +216,10 @@ details > summary { margin: 6px 0; }
 .meas-vtx { cursor: grab; }
 .meas-vtx::after { content: ''; position: absolute; left: 50%; top: 50%; width: 12px; height: 12px; margin: -8px 0 0 -8px; border-radius: 50%; background: #fff; border: 2px solid #191919; }
 .meas-vtx.first::after { background: #ffd600; }
+.meas-vtx.area-mid::after { width: 8px; height: 8px; margin: -6px 0 0 -6px; background: #00e5ff; border-color: #0a2a2e; opacity: .85; }
+.area-box { margin: 10px 0 2px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 10px; }
+.area-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.area-box p { margin: 4px 0 6px; }
 .leaflet-tooltip.meas-label { background: rgba(16, 38, 43, .86); color: #fff; border: 0; border-radius: 6px; padding: 2px 7px; font-size: 12px; font-weight: 600; box-shadow: none; white-space: nowrap; }
 .leaflet-tooltip.meas-label::before { display: none; }
 #map.measuring, #map.measuring .leaflet-interactive:not(.meas-vtx) { cursor: crosshair; }

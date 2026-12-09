@@ -36,6 +36,15 @@
           </div>
         </div>
         <div id="inputSummary" class="muted"></div>
+        <div id="areaBox" class="area-box" hidden>
+          <div class="area-head"><b>Area to map</b><span id="areaInfo" class="muted small">All of it</span></div>
+          <p class="muted small" id="areaNote">Only need part of the flight? Draw the area on the map: only the photos that see it are processed, which is much quicker for a big flight.</p>
+          <div class="row wrap">
+            <button id="btnArea" class="btn">Draw area</button>
+            <label class="btn" title="A KML or KMZ (a mission planned here or in DJI apps works) or a GeoJSON polygon">Load area file<input type="file" id="pickArea" accept=".kml,.kmz,.geojson,.json" hidden></label>
+            <button id="btnAreaClear" class="btn" hidden>Map all of it</button>
+          </div>
+        </div>
         <div class="row wrap" id="inputActions" hidden>
           <button id="btnAnalyse" class="btn primary">Check photos</button>
           <button id="btnClear" class="btn">Start over</button>

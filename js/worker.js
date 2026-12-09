@@ -6,7 +6,7 @@ import { computeFootprints, enabledImages, pairMap } from './dataset.js';
 import { buildSurface, fitPlane, coverageMask, heightFn } from './surface.js';
 import { solveRadiometry, exposurePrior } from './color.js';
 import { renderChunk, fillInvalid } from './render.js';
-import { LocalFrame, pxToLonLat } from './geo.js';
+import { LocalFrame, pxToLonLat, insideFn } from './geo.js';
 import { project, validR2 } from './camera.js';
 import { seamSamples, solveSeams } from './seams.js';
 import { downsampleRGBA, encodeTile, decodeTile } from './tiles.js';
@@ -234,9 +234,9 @@ async function render({ job, sources, z, tx0, ty0, nx, ny, down = 2, format, qua
  * (bilinear, already filled) or, at the top level, by push-pull within the tile. Returns the new
  * tile, or null when nothing changed.
  */
-async function fillGaps({ blob, parent, z, x, y, frame, mask, format, quality }) {
+async function fillGaps({ blob, parent, z, x, y, frame, mask, area = null, format, quality }) {
   const cur = blob ? await decodeTile(blob) : new Uint8ClampedArray(256 * 256 * 4);
-  const F = new LocalFrame(frame.lat0, frame.lon0, frame.h0), mf = heightFn(mask);
+  const F = new LocalFrame(frame.lat0, frame.lon0, frame.h0), mf = heightFn(mask), inArea = area ? insideFn(area) : null;
   const G = 16, n = 17, nE = new Float64Array(n * n), nN = new Float64Array(n * n);
   for (let j = 0; j < n; j++) for (let i = 0; i < n; i++) {
     const g = pxToLonLat(x * 256 + i * G, y * 256 + j * G, z), e = F.toENU(g[1], g[0], frame.h0);
@@ -251,7 +251,7 @@ async function fillGaps({ blob, parent, z, x, y, frame, mask, format, quality })
       const fx = (px + 0.5) / G, i0 = Math.min(n - 2, fx | 0), tx = fx - i0, k = j0 * n + i0;
       const E = (nE[k] * (1 - tx) + nE[k + 1] * tx) * (1 - ty) + (nE[k + n] * (1 - tx) + nE[k + n + 1] * tx) * ty;
       const N = (nN[k] * (1 - tx) + nN[k + 1] * tx) * (1 - ty) + (nN[k + n] * (1 - tx) + nN[k + n + 1] * tx) * ty;
-      if (mf(E, N) >= 0.5) { inside[py * 256 + px] = 1; todo++; }
+      if (mf(E, N) >= 0.5 && (!inArea || inArea(E, N))) { inside[py * 256 + px] = 1; todo++; }
     }
   }
   if (!todo) return { result: null };

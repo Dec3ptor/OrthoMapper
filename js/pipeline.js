@@ -2,7 +2,8 @@
 // bundle adjustment -> map rendering -> tile pyramid. Heavy work runs in the worker pool.
 import { parseJpegMeta, normalizeMeta } from './exif.js';
 import { parseLog } from './logs.js';
-import { buildDataset, computeFootprints, findPairs, enabledImages, pairMap, aglOf } from './dataset.js';
+import { buildDataset, computeFootprints, findPairs, enabledImages, inUse, pairMap, aglOf } from './dataset.js';
+import { photoFootprints, photosForArea, clipGrid, areaGrid } from './aoi.js';
 import { Pool, mapLimit } from './pool.js';
 import { TileStore } from './tiles.js';
 import { LocalFrame, zoomForGsd, lonLatToPx, pxToLonLat, mercPixelSize, clipConvex, polygonAreaXY, haversine, utmZone } from './geo.js';
@@ -72,6 +73,7 @@ export class Project {
     this.gcpOverride = null;
     this.gcpAccuracy = 0.02; // m, horizontal (vertical 1.5×)
     this.seamUndo = [];
+    this.area = null; // the area to map, [[lat, lon], ...], or null for everything
     this.analysis = null;
     this.recon = null;
     this.store = new TileStore();
@@ -133,6 +135,7 @@ export class Project {
       this.gcps.forEach((g, k) => { g.marks = new Map(markNames[k].map(([n, uv]) => [byName.get(n), uv]).filter(([id]) => id != null)); });
     }
     for (const w of this.ds.warnings) this.log(w.text, w.level);
+    if (this.area) this.applyArea();
     this.logs = logs;
     for (const f of this.gcpFiles.splice(0)) {
       try { await this.loadGcps(f); } catch (e) { this.log(`${f.name}: ${e.message || e}`, 'warn'); }
@@ -146,9 +149,27 @@ export class Project {
     this.cancelled = false;
     const P = PRESETS[preset];
     const ims = enabledImages(this.ds);
-    const todo = ims.filter((im) => { const p = this.prep.get(im.id); return !p || p.matchSize !== P.matchSize; });
+    const need = () => enabledImages(this.ds).filter((im) => { const p = this.prep.get(im.id); return !p || p.matchSize !== P.matchSize; });
     const mp = Math.max(1, median(ims.map((im) => im.meta.width * im.meta.height)) / 1e6);
     this.pool.limit('prep', Math.max(1, Math.min(this.poolSize, Math.floor((this.memMB * 0.3) / (mp * 10)))));
+    await this.prepList(need(), P);
+    this.pool.recycle();
+    if (this.ds.frame.groundGuess != null) {
+      await this.estimateGround();
+      // the measured flying height changes the footprints, so the area may take in other photos
+      if (this.area) {
+        const before = enabledImages(this.ds).length, sel = this.applyArea();
+        if (sel.used !== before) this.log(`With the measured flying height, the area to map takes ${sel.used} of ${sel.ticked} photos.`);
+        const more = need();
+        if (more.length) { await this.prepList(more, P); this.pool.recycle(); }
+      }
+    }
+    this.analysis = analyse(this.ds, this.prep);
+    this.stage = 'analysed';
+    return this.analysis;
+  }
+
+  async prepList(todo, P) {
     this.event('prepStart', { ids: todo.map((im) => im.id) });
     let done = 0;
     await Promise.all(todo.map(async (im) => {
@@ -164,11 +185,7 @@ export class Project {
       this.progress({ stage: 'prep', f: done / todo.length, done, total: todo.length, id: im.id });
       this.event('prepDone', { id: im.id });
     }));
-    this.pool.recycle();
-    if (this.ds.frame.groundGuess != null) await this.estimateGround();
-    this.analysis = analyse(this.ds, this.prep);
-    this.stage = 'analysed';
-    return this.analysis;
+    this.checkCancel();
   }
 
   /** Match overlapping photos and run the bundle adjustment. */
@@ -276,7 +293,7 @@ export class Project {
     })).filter((v) => v != null && isFinite(v));
     if (est.length < 3) { this.log('Could not measure the flying height from the photos; assuming about 60 m.', 'warn'); return; }
     const g = median(est);
-    ds.groundZ = g; ds.frame.groundGuess = g;
+    ds.groundZ = g; ds.frame.groundGuess = g; ds.groundMeasured = true;
     const agl = median(enabledImages(ds).filter((im) => im.C0).map((im) => im.C0[2])) - g;
     this.log(`Flying height measured from the photo overlap: about ${Math.round(agl)} m above the ground (${est.length} photo pairs).`);
   }
@@ -381,10 +398,22 @@ export class Project {
     this.store.clear();
     const ims = enabledImages(ds).filter((im) => im.footprint);
     // area in tile coordinates
-    const ll = ims.flatMap((im) => im.footprint.map((p) => { const g = frame.toGeodetic(p[0], p[1], 0); return lonLatToPx(g[1], g[0], z); }));
+    const toPx = (p) => { const g = frame.toGeodetic(p[0], p[1], 0); return lonLatToPx(g[1], g[0], z); };
+    const ll = ims.flatMap((im) => im.footprint.map(toPx));
+    // the area to map: blocks and pixels outside it are left out, and the edge mask is cut to it
+    // (the alignment's own mask is kept, for building again with another area)
+    const area = this.areaENU();
+    if (!('coverageAll' in r)) r.coverageAll = r.coverage;
+    r.coverage = !area ? r.coverageAll : r.coverageAll ? clipGrid(r.coverageAll, area) : areaGrid(area, Math.max(0.2, Math.sqrt(polygonAreaXY(area)) / 400));
     const BT = 4; // block = 4×4 tiles, aligned so that z-1 and z-2 tiles are complete
-    const bx0 = Math.floor(Math.min(...ll.map((p) => p[0])) / 256 / BT), by0 = Math.floor(Math.min(...ll.map((p) => p[1])) / 256 / BT);
-    const bx1 = Math.floor(Math.max(...ll.map((p) => p[0])) / 256 / BT), by1 = Math.floor(Math.max(...ll.map((p) => p[1])) / 256 / BT);
+    const blockRange = (pts) => [Math.floor(Math.min(...pts.map((p) => p[0])) / 256 / BT), Math.floor(Math.min(...pts.map((p) => p[1])) / 256 / BT),
+      Math.floor(Math.max(...pts.map((p) => p[0])) / 256 / BT), Math.floor(Math.max(...pts.map((p) => p[1])) / 256 / BT)];
+    let [bx0, by0, bx1, by1] = blockRange(ll);
+    if (area) {
+      const a = blockRange(area.map(toPx));
+      bx0 = Math.max(bx0, a[0]); by0 = Math.max(by0, a[1]); bx1 = Math.min(bx1, a[2]); by1 = Math.min(by1, a[3]);
+      if (bx1 < bx0 || by1 < by0) throw new Error('The area to map is outside what the photos cover.');
+    }
     const hf = heightFn(r.surface);
     const zmin = r.surface.zmin ?? r.groundZ, zmax = r.surface.zmax ?? r.groundZ;
     const margin = P.blend === 'multiband' ? 64 : 0;
@@ -395,7 +424,7 @@ export class Project {
       const K = ds.cameras[im.cam].K;
       return { im, K, r2: validR2(K), penalty: (im.aligned ? 0 : 0.6) + (im.ypr0.pitch > -75 ? 0.3 : 0) };
     });
-    const ctx = { P, RO, z, pixel, margin, BT, frame, hf, zmin, zmax, info, blocks: [] };
+    const ctx = { P, RO, z, pixel, margin, BT, frame, hf, zmin, zmax, info, area, blocks: [] };
     this.rctx = ctx;
     this.seamUndo = [];
     this.seams = P.seams && RO.seams !== false ? await this.computeSeams(info, RO.edges !== 'all') : null;
@@ -411,6 +440,11 @@ export class Project {
       // block outline in ENU (with margin)
       const corners = [[px0 - margin, py0 - margin], [px0 + size + margin, py0 - margin], [px0 + size + margin, py0 + size + margin], [px0 - margin, py0 + size + margin]]
         .map(([x, y]) => { const g = pxToLonLat(x, y, z); return frame.toENU(g[1], g[0], frame.h0).slice(0, 2); });
+      if (area) {
+        const inner = [[px0, py0], [px0 + size, py0], [px0 + size, py0 + size], [px0, py0 + size]].map(([x, y]) => { const g = pxToLonLat(x, y, z); return frame.toENU(g[1], g[0], frame.h0).slice(0, 2); });
+        const part = clipConvex(area, inner);
+        if (part.length < 3 || polygonAreaXY(part) < 1e-4) continue;
+      }
       const cand = info.filter((d) => { const inter = clipConvex(d.im.footprint, corners); return inter.length >= 3 && polygonAreaXY(inter) > 0.01; });
       if (!cand.length) continue;
       blocks.push({ bx, by, px0, py0, size, corners, cand });
@@ -466,6 +500,7 @@ export class Project {
       z, px0, py0, w, h, frame: { lat0: frame.lat0, lon0: frame.lon0, h0: frame.h0 },
       surface: subSurface(r.surface, sb[0], sb[1], sb[2], sb[3]), beta: r.beta, images,
       mask: r.coverage ? subSurface(r.coverage, sb[0], sb[1], sb[2], sb[3]) : null,
+      area: ctx.area || null,
       labels: only == null ? subSeams(this.seams, sb[0], sb[1], sb[2], sb[3]) : null,
       opts: { blend: P.blend, sharp: P.sharp, interp: P.interp, margin: ctx.margin, levels: 5, trim: RO.edges !== 'all', gapColor: RO.gaps === 'color' ? hexRGB(RO.gapColor) : null, seamSoft: P.seamSoft, ...opts },
     };
@@ -688,7 +723,7 @@ export class Project {
         const mask = subSurface(cov, Math.min(...xs) - 2, Math.min(...ys) - 2, Math.max(...xs) + 2, Math.max(...ys) + 2);
         const blob = await this.pool.run('fillGaps', {
           blob: this.store.get(L, x, y), parent: L > minZ ? this.store.get(L - 1, x >> 1, y >> 1) : null,
-          z: L, x, y, frame, mask, format: P.format, quality: P.quality,
+          z: L, x, y, frame, mask, area: this.rctx?.area || null, format: P.format, quality: P.quality,
         });
         if (blob) { this.store.set(L, x, y, blob); if (L === z) filled++; }
       }));
@@ -709,6 +744,11 @@ export class Project {
       let i0 = Infinity, j0 = Infinity, i1 = -Infinity, j1 = -Infinity;
       for (let j = 0; j < cov.h; j++) for (let i = 0; i < cov.w; i++) if (cov.z[j * cov.w + i] >= 0.5) { i0 = Math.min(i0, i); i1 = Math.max(i1, i); j0 = Math.min(j0, j); j1 = Math.max(j1, j); }
       if (i1 >= i0) b = { x0: cov.x0 + i0 * cov.cell - 3, y0: cov.y0 + j0 * cov.cell - 3, x1: cov.x0 + i1 * cov.cell + 3, y1: cov.y0 + j1 * cov.cell + 3 };
+    }
+    const area = this.rctx?.area;
+    if (area) {
+      const xs = area.map((p) => p[0]), ys = area.map((p) => p[1]);
+      b = { x0: Math.max(b.x0, Math.min(...xs) - 5), y0: Math.max(b.y0, Math.min(...ys) - 5), x1: Math.min(b.x1, Math.max(...xs) + 5), y1: Math.min(b.y1, Math.max(...ys) + 5) };
     }
     const gsd = median(info.map((d) => d.im.gsd).filter((g) => g > 0)) || 0.02;
     let cell = 12 * gsd;
@@ -786,9 +826,49 @@ export class Project {
     if (r.distance > 3000) this.log('The control points are far from the photos: check the coordinate system.', 'warn');
   }
 
+  // ---------------- the area to map ----------------
+
+  /** The area to map in the local frame (metres east, north), or null. */
+  areaENU(ll = this.area) {
+    if (!ll || ll.length < 3 || !this.ds?.frame) return null;
+    const f = this.ds.frame, F = new LocalFrame(f.lat0, f.lon0, f.h0);
+    return ll.map(([la, lo]) => { const e = F.toENU(la, lo, f.h0); return [e[0], e[1]]; });
+  }
+
+  /**
+   * The photos an area would use, without applying it: { ids, used, ticked, areaM2 } (ticked:
+   * photos with a position that are ticked; used: those of them the area takes).
+   */
+  areaSelection(ll = this.area) {
+    const ds = this.ds;
+    if (!ds?.ok) return null;
+    const ticked = ds.images.filter((im) => im.enabled && im.C0);
+    const area = this.areaENU(ll);
+    if (!area) return { ids: new Set(ticked.map((im) => im.id)), used: ticked.length, ticked: ticked.length, areaM2: 0 };
+    const { ids } = photosForArea(photoFootprints(ds), area);
+    return { ids, used: ticked.filter((im) => ids.has(im.id)).length, ticked: ticked.length, areaM2: polygonAreaXY(area) };
+  }
+
+  /** Set the area to map ([[lat, lon], ...], or null for everything) and mark the photos outside it. */
+  setArea(ll) {
+    this.area = ll && ll.length >= 3 ? ll.map(([la, lo]) => [la, lo]) : null;
+    return this.applyArea();
+  }
+
+  applyArea() {
+    const sel = this.areaSelection();
+    if (!sel) return null;
+    for (const im of this.ds.images) im.outside = !!this.area && !sel.ids.has(im.id);
+    if (this.stage === 'aligned' || this.stage === 'rendered') this.stage = 'analysed';
+    return sel;
+  }
+
+  /** The quality check again for the photos now in use (after the area or the ticks changed). */
+  reanalyse() { if (this.analysis) this.analysis = analyse(this.ds, this.prep); return this.analysis; }
+
   /** Share of the usable photos that are RTK-fixed. */
   rtkShare() {
-    const ims = (this.ds?.images || []).filter((im) => im.enabled && im.C0);
+    const ims = (this.ds?.images || []).filter(inUse);
     return ims.length ? ims.filter((im) => im.rtk === 'fixed').length / ims.length : 0;
   }
 
@@ -876,7 +956,7 @@ export class Project {
     const ds = this.ds, r = this.recon;
     const hf = r?.surface ? heightFn(r.surface) : () => ds.groundZ ?? 0;
     const K = (im) => ds.cameras[im.cam].K;
-    const marked = [...g.marks].map(([id, uv]) => [ds.images[id], uv]).filter(([im]) => im?.R && im.C && im.enabled);
+    const marked = [...g.marks].map(([id, uv]) => [ds.images[id], uv]).filter(([im]) => im?.R && im.C && inUse(im));
     let X = null, source = 'survey';
     if (marked.length >= 2) {
       X = triangulate(marked.map(([im, [u, v]]) => ({ K: K(im), R: im.R, C: im.C, u, v })));
@@ -910,7 +990,7 @@ export class Project {
     const offs = [];
     for (const g of this.gcps) {
       if (g === except) continue;
-      const obs = [...g.marks].map(([id, [u, v]]) => { const im = ds.images[id]; return im?.R && im.C && im.enabled ? { K: K(im), R: im.R, C: im.C, u, v } : null; }).filter(Boolean);
+      const obs = [...g.marks].map(([id, [u, v]]) => { const im = ds.images[id]; return im?.R && im.C && inUse(im) ? { K: K(im), R: im.R, C: im.C, u, v } : null; }).filter(Boolean);
       if (obs.length < 2) continue;
       const X = triangulate(obs);
       if (!X) continue;

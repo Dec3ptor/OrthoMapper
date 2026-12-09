@@ -178,6 +178,20 @@ export function pointInPolygonXY(poly, x, y) {
   }
   return inside;
 }
+/** Inside test for a polygon (even–odd, so either winding works), with a bounding-box shortcut. */
+export function insideFn(poly) {
+  const n = poly.length, xs = new Float64Array(n), ys = new Float64Array(n);
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  poly.forEach(([x, y], i) => { xs[i] = x; ys[i] = y; x0 = Math.min(x0, x); y0 = Math.min(y0, y); x1 = Math.max(x1, x); y1 = Math.max(y1, y); });
+  return (x, y) => {
+    if (x < x0 || x > x1 || y < y0 || y > y1) return false;
+    let inside = false;
+    for (let i = 0, j = n - 1; i < n; j = i++) {
+      if ((ys[i] > y) !== (ys[j] > y) && x < ((xs[j] - xs[i]) * (y - ys[i])) / (ys[j] - ys[i]) + xs[i]) inside = !inside;
+    }
+    return inside;
+  };
+}
 /** Sutherland–Hodgman: clip polygon subj by convex polygon clip (both CCW or both CW is fine). */
 export function clipConvex(subj, clip) {
   if (polygonSignedAreaXY(clip) < 0) clip = clip.slice().reverse();

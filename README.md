@@ -27,6 +27,28 @@ computer: there is no server, and the page works offline once it has loaded.
 | High     | photo pixel                    | surface (DSM)     | placed, narrow, ghost-free     | WebP 95     |
 | Max      | finer than the photo pixel     | surface (DSM)     | placed, multi-band, ghost-free | PNG (lossless) |
 
+**Map only part of the flight.** After loading the photos, *Area to map* in the first card lets you
+draw the part you need. Tap its corners on the map, then tap the first corner or *Finish*. To adjust
+it, drag a corner, or drag the small dot between two corners to add one. *Load area file* takes a
+KML, KMZ or GeoJSON polygon instead; the area KML from the mission planner works, and so does a
+DJI mission KMZ. While you draw, the photos the area takes stay bright and the rest fade, with a
+count. Only those photos are decoded, matched and aligned. The map, the elevation model, contours
+and every export stop at the area's edge. *Map all of it* goes back to the whole flight.
+
+The photos are chosen from where each one points, worked out from its GPS position and gimbal angle
+before anything is decoded. Every spot in the area, and a band a tenth of a photo's width around it
+(for the error in that estimate), keeps the four photos that see it nearest the middle of their view.
+Those are the photos a full build would draw it from, with enough overlap for matching and heights.
+Photos that only catch the area at the edge of their view are left out.
+
+On an 87-photo flight over about 12 hectares, an area of about 0.3 ha took 44 of the photos and built in
+63 seconds instead of 145; the saving grows with the size of the flight. Nothing is drawn
+outside the edge. Without ground control points or RTK, an area built on its own
+is placed by fewer GPS positions than the whole flight, so it can sit a metre or a few away from a
+full build of the same photos. On a recent drone the two agreed to 0.2 m; on an old one with
+GPS-only heights it was about 3.7 m, where two full builds already differ by 1.3 m. Ground control
+points or RTK fix that; distances, areas and volumes measured within the map are not affected.
+
 **Watch it work.** A progress box on the map shows the stage, a bar, the count and the time left,
 and the map draws what is happening: photos appear at their GPS positions as they are read and light up
 as each one is checked; lines join each pair of photos as it is matched; the photos

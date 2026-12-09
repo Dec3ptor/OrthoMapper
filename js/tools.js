@@ -719,7 +719,7 @@ export function initTools({ L, map, getProject, fmt, esc, toast, report, beforeO
       return { name: x.name, check: !!x.check, xy: [gx, gy], h: +x.h, marks: x.marks?.size || 0, err: q?.d || null };
     });
     // photo positions as aligned
-    const photos = p.ds.images.filter((im) => im.enabled !== false && im.C).map((im) => ({ name: im.name, xy: toG(im.C[0], im.C[1]), z: H.abs ? H.disp(im.C[0], im.C[1], im.C[2]) : im.C[2], aligned: !!im.aligned, time: im.meta?.time ?? null, reproj: im.reproj ?? null, gpsShift: im.gpsShift ?? null }));
+    const photos = p.ds.images.filter((im) => im.enabled !== false && !im.outside && im.C).map((im) => ({ name: im.name, xy: toG(im.C[0], im.C[1]), z: H.abs ? H.disp(im.C[0], im.C[1], im.C[2]) : im.C[2], aligned: !!im.aligned, time: im.meta?.time ?? null, reproj: im.reproj ?? null, gpsShift: im.gpsShift ?? null }));
     // the map's edge: where the coverage mask crosses one half
     let outline = [];
     if (r.coverage) outline = M.contourLines(r.coverage, [0.5])[0].lines.filter((l) => l.closed && l.pts.length > 3).map((l) => l.pts.map(([E, N]) => toG(E, N)));

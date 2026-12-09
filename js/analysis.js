@@ -33,7 +33,9 @@ export function analyse(ds, prep) {
     const p = prep.get(im.id) || {};
     const flags = [];
     const r = { flags, gsd: im.gsd, sharp: p.sharp, expo: p.expo, speed: speedOf.get(im.id) };
-    if (!im.enabled || !im.C0) { flags.push({ level: 'bad', text: 'No GPS position' }); photos.set(im.id, r); continue; }
+    if (!im.C0) { flags.push({ level: 'bad', text: 'No GPS position' }); photos.set(im.id, r); continue; }
+    if (im.outside) { flags.push({ level: 'info', text: 'Outside the area to map' }); photos.set(im.id, r); continue; }
+    if (!im.enabled) { photos.set(im.id, r); continue; }
     const shutter = im.meta.exposure;
     if (r.speed != null && shutter && im.gsd) {
       r.blurPx = (r.speed * shutter) / im.gsd;

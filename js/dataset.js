@@ -150,7 +150,9 @@ export function buildDataset(images, logs = [], opts = {}) {
   return { images: imgs, cameras, frame, warnings, ok: true, groundZ: frame.groundGuess ?? 0 };
 }
 
-export function enabledImages(ds) { return ds.images.filter((im) => im.enabled && im.C0); }
+/** Whether a photo is used: ticked, with a position, and not outside the area to map. */
+export const inUse = (im) => !!(im.enabled && im.C0 && !im.outside);
+export function enabledImages(ds) { return ds.images.filter(inUse); }
 
 /** Height above ground used for priors and footprints. */
 export function aglOf(im, groundZ) { return Math.max(2, im.C[2] - groundZ); }

@@ -27,7 +27,7 @@ export function reconstruct(ds, kps, pairs, opts = {}) {
   // cameras that have observations
   const obsCount = new Map();
   for (let o = 0; o < tracks.cam.length; o++) obsCount.set(tracks.cam[o], (obsCount.get(tracks.cam[o]) || 0) + 1);
-  const imgs = ds.images.filter((im) => im.enabled && im.C0);
+  const imgs = ds.images.filter((im) => im.enabled && im.C0 && !im.outside); // ticked, placed and inside the area to map
   const camOf = new Map();
   const cams = [];
   const keys = Object.keys(ds.cameras);

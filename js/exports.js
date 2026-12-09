@@ -2,7 +2,7 @@
 // elevation model (UTM GeoTIFF), map tiles (ZIP), camera positions (CSV), quality report (HTML).
 import { writeTiff, deflateFloatTile } from './tiff.js';
 import { writeZip } from './zip.js';
-import { pxToMerc, pxToLonLat, equirectRows, MERC_MAX, worldPx, LocalFrame, toUTM, fromUTM, utmZone, utmEpsg, convexHull, pointInPolygonXY } from './geo.js';
+import { pxToMerc, pxToLonLat, equirectRows, MERC_MAX, worldPx, LocalFrame, toUTM, fromUTM, utmZone, utmEpsg, convexHull, pointInPolygonXY, clipConvex, insideFn, polygonAreaXY } from './geo.js';
 import { heightFn } from './surface.js';
 import { enabledImages, timeOrder } from './dataset.js';
 import { yprFromRotation } from './camera.js';
@@ -146,8 +146,11 @@ export async function exportDSM(project) {
   const abs = !!r.gcp?.transform;
   const ims = enabledImages(ds).filter((im) => im.aligned && im.footprint);
   const hull = convexHull(ims.flatMap((im) => im.footprint));
+  // cut to the area to map, when one is drawn
+  const area = project.areaENU?.() || null, inArea = area ? insideFn(area) : () => true;
+  const box = area ? clipConvex(area, hull) : hull;
   const res = Math.max(0.25, S.cell || 1);
-  const corners = hull.map((p) => { const g = frame.toGeodetic(p[0], p[1], 0); const u = toUTM(g[0], g[1], zone, south); return [u.e, u.n]; });
+  const corners = (box.length >= 3 ? box : hull).map((p) => { const g = frame.toGeodetic(p[0], p[1], 0); const u = toUTM(g[0], g[1], zone, south); return [u.e, u.n]; });
   const E0 = Math.floor(Math.min(...corners.map((c) => c[0])) / res) * res, N1 = Math.ceil(Math.max(...corners.map((c) => c[1])) / res) * res;
   const E1 = Math.max(...corners.map((c) => c[0])), N0 = Math.min(...corners.map((c) => c[1]));
   const W = Math.ceil((E1 - E0) / res), H = Math.ceil((N1 - N0) / res);
@@ -161,7 +164,7 @@ export async function exportDSM(project) {
       const E = E0 + (gx + 0.5) * res, N = N1 - (gy + 0.5) * res;
       const g = fromUTM(E, N, zone, south);
       const e = frame.toENU(g[0], g[1], frame.h0);
-      if (!pointInPolygonXY(hull, e[0], e[1])) continue;
+      if (!pointInPolygonXY(hull, e[0], e[1]) || !inArea(e[0], e[1])) continue;
       const z = hf(e[0], e[1]);
       // placed on ground control: heights in the GCPs' height system; else relative to take-off
       t[y * 256 + x] = abs ? frame.toGeodetic(e[0], e[1], z)[2] : z;
@@ -201,6 +204,14 @@ export function exportCameras(project) {
   download(new Blob([csv], { type: 'text/csv' }), `${baseName(project)}_cameras.csv`);
 }
 
+/** The area to map, when only part of the flight was mapped. */
+function areaRow(project, row) {
+  const area = project.area ? project.areaENU() : null;
+  if (!area) return '';
+  const ticked = project.ds.images.filter((im) => im.enabled && im.C0), used = ticked.filter((im) => !im.outside).length;
+  return row('Area mapped', `${(polygonAreaXY(area) / 10000).toFixed(2)} ha drawn; ${used} of ${ticked.length} photos used (the others do not see it)`);
+}
+
 export async function exportReport(project) {
   const a = project.analysis, r = project.recon, m = project.map;
   const esc = (s) => String(s).replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' })[c]);
@@ -223,7 +234,7 @@ ${row('Side overlap (median)', a?.overlap.side != null ? `${Math.round(a.overlap
 ${r ? `<h2>Alignment</h2><table>${row('Aligned photos', `${r.aligned} of ${s.usable}`)}${row('Reprojection error (RMS)', `${r.rms.toFixed(2)} px`)}${row('Tie points', r.tracks?.tracks?.toLocaleString?.() ?? '')}${row('GPS correction (median)', `${r.gpsResidualMedian.toFixed(2)} m`)}${row('Lens model', (r.intrinsics || []).map((k) => `${k.key}: f=${k.K.f.toFixed(1)} px, k1=${k.K.k1.toFixed(4)}, k2=${k.K.k2.toFixed(4)}`).join(' | '))}</table>` : ''}
 ${r?.gcp ? gcpTable(r.gcp, esc, project.gcpAgreement?.()) : ''}
 ${project.measureReport ? project.measureReport() : ''}
-${m ? `<h2>Map</h2><table>${row('Zoom level', m.z)}${row('Map pixel size', `${(m.pixel * 100).toFixed(2)} cm`)}${row('Quality preset', m.preset)}${row('Tiles', project.store.count)}</table>` : ''}
+${m ? `<h2>Map</h2><table>${areaRow(project, row)}${row('Zoom level', m.z)}${row('Map pixel size', `${(m.pixel * 100).toFixed(2)} cm`)}${row('Quality preset', m.preset)}${row('Tiles', project.store.count)}</table>` : ''}
 ${flagged ? `<h2>Flagged photos</h2><table>${flagged}</table>` : ''}
 <h2>Processing log</h2><ol>${(project.logLines || []).map((l) => `<li>${esc(l)}</li>`).join('')}</ol>
 </body></html>`;
