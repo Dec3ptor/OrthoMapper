@@ -171,6 +171,36 @@ function epipolar(map, x, y, dz) {
  * Returns { matches: Float32Array [kpIndex, xi, yi, xj, yj, ncc, meanI, meanJ]*, n, stats } or { n: 0, reason }.
  */
 export function matchPair(pyrI, pyrJ, kpI, map, opts = {}) {
+  const g = matchSteps(pyrI, pyrJ, kpI, map, opts);
+  let r = g.next();
+  while (!r.done) r = g.next(searchBatch(r.value));
+  return r.value;
+}
+
+/**
+ * matchPair with the template searches done by search(batch) → Promise of the results (the GPU,
+ * see gpumatch.js). opts.chunk: keypoints per batch at the fine level (default: all at once).
+ */
+export async function matchPairWith(search, pyrI, pyrJ, kpI, map, opts = {}) {
+  const g = matchSteps(pyrI, pyrJ, kpI, map, { chunk: Infinity, ...opts });
+  let r = g.next();
+  while (!r.done) r = g.next(await search(r.value));
+  return r.value;
+}
+
+/**
+ * A batch of template searches on one image: { img: { data, w, h }, half, excl, reqs: [{ t, qx, qy,
+ * ex, ey, tmin, tmax, rp }] } → [nccSearchBand result or null] (on the CPU).
+ */
+export function searchBatch({ img, half, excl, reqs }) {
+  return reqs.map((q) => nccSearchBand(img.data, img.w, img.h, q.t, half, q.qx, q.qy, q.ex, q.ey, q.tmin, q.tmax, q.rp, null, excl));
+}
+
+/**
+ * The matching itself, as a generator: each level's template searches are yielded as one batch
+ * (see searchBatch) and their results sent back, so they can run together.
+ */
+function* matchSteps(pyrI, pyrJ, kpI, map, opts) {
   const {
     priorErrPx = 80, pcSize = 128, fineHalf = 6, minNcc = 0.75, midHalf = 7, midNcc = 0.6,
     maxMatches = 4000, reliefUp = 0.45, reliefDown = 0.2, maxUpM = 30, maxDownM = 12,
@@ -222,8 +252,6 @@ export function matchPair(pyrI, pyrJ, kpI, map, opts = {}) {
   };
 
   // ---- middle levels: corners, band search along the epipolar line ----
-  const tmpl = new Float32Array((2 * Math.max(midHalf, fineHalf) + 1) ** 2);
-  const cache = new Float32Array(40000);
   // the wide relief search runs at a level where the band is short; finer levels only refine
   const ep0 = epipolar(map, (bx0 + bx1) / 2, (by0 + by1) / 2, agl * 0.1);
   // height range searched around the prediction: a fraction of the flying height, capped in metres
@@ -240,6 +268,7 @@ export function matchPair(pyrI, pyrJ, kpI, map, opts = {}) {
     const found = [];
     const first = L === firstMid;
     const rp = shift.weak && first ? Math.max(3, priorErrPx / sc / 2) : first ? 3 : 2;
+    const items = [], reqs = [];
     for (let k = 0; k < corners.length; k += 3) {
       const cx = corners[k], cy = corners[k + 1];
       const p0x = fromL(cx, L), p0y = fromL(cy, L);
@@ -254,12 +283,18 @@ export function matchPair(pyrI, pyrJ, kpI, map, opts = {}) {
       const A = jacobian(map.ij, p0x, p0y);
       const Ai = A && inv2(A);
       if (!Ai) continue;
-      const T = makeTemplate(lI.data, lI.w, lI.h, cx, cy, midHalf, Ai, tmpl);
+      const T = makeTemplate(lI.data, lI.w, lI.h, cx, cy, midHalf, Ai);
       if (!T) continue;
-      const m = nccSearchBand(lJ.data, lJ.w, lJ.h, T.t, midHalf, qx, qy, ep.ex, ep.ey, -span, span, rp, cache);
+      items.push(p0x, p0y, ep.ex, ep.ey);
+      reqs.push({ t: T.t, qx, qy, ex: ep.ex, ey: ep.ey, tmin: -span, tmax: span, rp });
+    }
+    const res = yield { img: lJ, half: midHalf, excl: 3, reqs };
+    for (let i = 0; i < reqs.length; i++) {
+      const m = res[i];
       if (!m || m.onEdge || m.score < midNcc || m.score - m.second < 0.04) continue;
+      const p0x = items[4 * i], p0y = items[4 * i + 1];
       const base = map.ij(p0x, p0y);
-      found.push({ x: p0x, y: p0y, dx: fromL(m.x, L) - base[0], dy: fromL(m.y, L) - base[1], ex: ep.ex, ey: ep.ey });
+      found.push({ x: p0x, y: p0y, dx: fromL(m.x, L) - base[0], dy: fromL(m.y, L) - base[1], ex: items[4 * i + 2], ey: items[4 * i + 3] });
     }
     const kept = filterAnchors(found, 1.5 * sc + 1, first ? Infinity : 6 * sc);
     if (kept.length >= 8) { anchors = kept; field = makeField(anchors, s0); }
@@ -270,31 +305,43 @@ export function matchPair(pyrI, pyrJ, kpI, map, opts = {}) {
   const out = [];
   const nI = kpI.length / 3;
   const margin = 8 + fineHalf + 2;
-  for (let k = 0; k < nI && out.length / MSTRIDE < maxMatches; k++) {
-    const px = kpI[3 * k], py = kpI[3 * k + 1];
-    const q = pred(px, py);
-    if (!q || q[0] < margin || q[1] < margin || q[0] > J0.w - margin - 1 || q[1] > J0.h - margin - 1) continue;
-    const ep = epipolar(map, px, py, agl * 0.1);
-    if (!ep) continue;
-    const A = jacobian(map.ij, px, py);
-    const Ai = A && inv2(A);
-    if (!Ai) continue;
-    const T = makeTemplate(I0.data, I0.w, I0.h, px, py, fineHalf, Ai, tmpl);
-    if (!T) continue;
-    const m = nccSearchBand(J0.data, J0.w, J0.h, T.t, fineHalf, q[0], q[1], ep.ex, ep.ey, -5, 5, 2, cache);
-    if (!m || m.onEdge || m.score < minNcc || m.score - m.second < 0.03) continue;
-    let sj = 0; const jx = Math.round(m.x), jy = Math.round(m.y);
-    for (let b = -2; b <= 2; b++) for (let a = -2; a <= 2; a++) sj += J0.data[(jy + b) * J0.w + jx + a];
-    let si = 0; const ix = Math.round(px), iy = Math.round(py);
-    for (let b = -2; b <= 2; b++) for (let a = -2; a <= 2; a++) si += I0.data[(iy + b) * I0.w + ix + a];
-    out.push(k, px, py, m.x, m.y, m.score, si / 25, sj / 25);
+  // in batches of `chunk` keypoints (in order), until maxMatches are found
+  const chunk = opts.chunk || 256;
+  for (let k = 0; k < nI && out.length / MSTRIDE < maxMatches;) {
+    const items = [], reqs = [];
+    for (; k < nI && reqs.length < chunk; k++) {
+      const px = kpI[3 * k], py = kpI[3 * k + 1];
+      const q = pred(px, py);
+      if (!q || q[0] < margin || q[1] < margin || q[0] > J0.w - margin - 1 || q[1] > J0.h - margin - 1) continue;
+      const ep = epipolar(map, px, py, agl * 0.1);
+      if (!ep) continue;
+      const A = jacobian(map.ij, px, py);
+      const Ai = A && inv2(A);
+      if (!Ai) continue;
+      const T = makeTemplate(I0.data, I0.w, I0.h, px, py, fineHalf, Ai);
+      if (!T) continue;
+      items.push(k);
+      reqs.push({ t: T.t, qx: q[0], qy: q[1], ex: ep.ex, ey: ep.ey, tmin: -5, tmax: 5, rp: 2 });
+    }
+    if (!reqs.length) continue;
+    const res = yield { img: J0, half: fineHalf, excl: 3, reqs };
+    for (let i = 0; i < reqs.length && out.length / MSTRIDE < maxMatches; i++) {
+      const m = res[i];
+      if (!m || m.onEdge || m.score < minNcc || m.score - m.second < 0.03) continue;
+      const kk = items[i], px = kpI[3 * kk], py = kpI[3 * kk + 1];
+      let sj = 0; const jx = Math.round(m.x), jy = Math.round(m.y);
+      for (let b = -2; b <= 2; b++) for (let a = -2; a <= 2; a++) sj += J0.data[(jy + b) * J0.w + jx + a];
+      let si = 0; const ix = Math.round(px), iy = Math.round(py);
+      for (let b = -2; b <= 2; b++) for (let a = -2; a <= 2; a++) si += I0.data[(iy + b) * I0.w + ix + a];
+      out.push(kk, px, py, m.x, m.y, m.score, si / 25, sj / 25);
+    }
   }
   // Low-texture scenes (lawn, crops, canopy): corners at full resolution are noise, but the
   // coarse anchors sit on real larger structures. Refine them at level 0 with bigger patches.
   if (out.length / MSTRIDE < (opts.minFine || 60) && anchors.length) {
     const bigHalf = fineHalf + 4;
-    const big = new Float32Array((2 * bigHalf + 1) ** 2);
     const m2 = bigHalf + 8;
+    const items = [], reqs = [];
     for (const a of anchors) {
       const px = a.x, py = a.y;
       if (px < m2 || py < m2 || px > I0.w - m2 - 1 || py > I0.h - m2 - 1) continue;
@@ -303,11 +350,16 @@ export function matchPair(pyrI, pyrJ, kpI, map, opts = {}) {
       const A = jacobian(map.ij, px, py);
       const Ai = A && inv2(A);
       if (!Ai) continue;
-      const T = makeTemplate(I0.data, I0.w, I0.h, px, py, bigHalf, Ai, big);
+      const T = makeTemplate(I0.data, I0.w, I0.h, px, py, bigHalf, Ai);
       if (!T) continue;
-      const m = nccSearchBand(J0.data, J0.w, J0.h, T.t, bigHalf, q[0], q[1], a.ex, a.ey, -4, 4, 2);
+      items.push(px, py, T.mean);
+      reqs.push({ t: T.t, qx: q[0], qy: q[1], ex: a.ex, ey: a.ey, tmin: -4, tmax: 4, rp: 2 });
+    }
+    const res = reqs.length ? yield { img: J0, half: bigHalf, excl: 3, reqs } : [];
+    for (let i = 0; i < reqs.length; i++) {
+      const m = res[i];
       if (!m || m.onEdge || m.score < minNcc - 0.05 || m.score - m.second < 0.03) continue;
-      out.push(-1, px, py, m.x, m.y, m.score, T.mean, T.mean);
+      out.push(-1, items[3 * i], items[3 * i + 1], m.x, m.y, m.score, items[3 * i + 2], items[3 * i + 2]);
     }
   }
   const n = out.length / MSTRIDE;

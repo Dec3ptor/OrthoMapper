@@ -97,7 +97,7 @@ function toast(msg, ms = 4000) {
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => { t.hidden = true; }, ms);
 }
-const STAGES = { metadata: 'Reading photos', prep: 'Checking photos', match: 'Matching overlapping photos', adjust: 'Aligning photos', seams: 'Placing seams between photos', render: 'Drawing the map', pyramid: 'Building zoom levels' };
+const STAGES = { metadata: 'Reading photos', prep: 'Checking photos', match: 'Matching overlapping photos', adjust: 'Aligning photos', seams: 'Placing seams between photos', dense: 'Making the dense surface', render: 'Drawing the map', pyramid: 'Building zoom levels' };
 const UNITS = { metadata: 'photos', prep: 'photos', match: 'photo pairs', render: 'map blocks' };
 
 // ---------------- progress: in the panel and over the map ----------------
@@ -645,17 +645,21 @@ $('btnCancel').addEventListener('click', () => { project.cancel(); addLog('Cance
 
 // ---- map edge and gap options (kept between visits) ----
 const MAPOPTS = 'om.mapopts';
-function mapOpts() { return { edges: $('optEdges').value, gaps: $('optGaps').value, gapColor: $('optGapColor').value, seams: $('optSeams').checked }; }
+function mapOpts() { return { edges: $('optEdges').value, gaps: $('optGaps').value, gapColor: $('optGapColor').value, seams: $('optSeams').checked, dense: $('optDense').value }; }
 function mapOptsChanged() {
   const o = mapOpts();
   $('gapColorRow').hidden = o.gaps !== 'color';
   $('edgeNote').textContent = o.edges === 'trim'
     ? 'Trimming removes the outer ring that only one or two photos see at a steep angle, where features can double up or bend. Open water at the edge has no tie points and is trimmed too.'
     : 'Everything the photos see is kept. The outer ring is seen by one oblique photo edge with no 3D information, so features there can double up, smear or bend.';
+  const px = { low: 8, medium: 4, high: 2, ultra: 1 }[o.dense];
+  $('denseNote').textContent = !o.dense
+    ? 'The map is drawn on a smooth surface from the tie points, so things that stand up (walls, kerbs, fences, roof edges) can lean, double or break at seams.'
+    : `Measures a height for ${px > 1 ? `every ${px} × ${px} photo pixels` : 'every photo pixel'} where the overlapping photos agree, and draws the map on that surface, so straight edges stay straight across seams. Adds a dense point cloud (LAS) and a finer elevation model to the exports.${px <= 2 ? ' Slow without a GPU.' : ''}`;
   localStorage.setItem(MAPOPTS, JSON.stringify(o));
 }
-try { const o = JSON.parse(localStorage.getItem(MAPOPTS) || '{}'); if (o.edges) $('optEdges').value = o.edges; if (o.gaps) $('optGaps').value = o.gaps; if (o.gapColor) $('optGapColor').value = o.gapColor; if (o.seams === false) $('optSeams').checked = false; } catch {}
-for (const id of ['optEdges', 'optGaps', 'optGapColor', 'optSeams']) $(id).addEventListener('input', mapOptsChanged);
+try { const o = JSON.parse(localStorage.getItem(MAPOPTS) || '{}'); if (o.edges) $('optEdges').value = o.edges; if (o.gaps) $('optGaps').value = o.gaps; if (o.gapColor) $('optGapColor').value = o.gapColor; if (o.seams === false) $('optSeams').checked = false; if (o.dense != null) $('optDense').value = o.dense; } catch {}
+for (const id of ['optEdges', 'optGaps', 'optGapColor', 'optSeams', 'optDense']) $(id).addEventListener('input', mapOptsChanged);
 mapOptsChanged();
 
 // ---- processing: GPU or CPU (kept between visits) ----
@@ -697,6 +701,7 @@ async function build() {
       // let the screen show the alignment's result before the map is started
       await new Promise((r) => requestAnimationFrame(() => setTimeout(r, 0)));
     }
+    await project.densify($('optDense').value || null);
     const zOverride = $('zoomSel').value ? +$('zoomSel').value : undefined;
     project.renderOpts = mapOpts();
     showOrtho(project.zoomFor(preset, zOverride).z, true);

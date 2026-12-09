@@ -16,6 +16,7 @@ import { analyse } from './analysis.js';
 import { median } from './linalg.js';
 import { newScratchSession, sweepScratch, removeScratch } from './scratch.js';
 import { finishAlignment } from './finish.js';
+import { levelsFor, smoothCells, blendSurface, MAXV, HALF } from './dense.js';
 
 const DEG = Math.PI / 180;
 const MB = 1048576;
@@ -25,6 +26,16 @@ const MB = 1048576;
 // copy and grey, and the corner score image. match/shift: both grey copies and their pyramids.
 const memPrep = (W, H, mw, mh) => (W * H * 8 + mw * mh * 14) / MB + 24;
 const memPair = (a, b) => ((a.w * a.h + b.w * b.h) * 6) / MB + 24;
+
+/** Dense surface densities: cell size in photo pixels. */
+export const DENSITY = {
+  low: { px: 8, label: 'Low' },
+  medium: { px: 4, label: 'Medium' },
+  high: { px: 2, label: 'High' },
+  ultra: { px: 1, label: 'Ultra' },
+};
+const fmtCm = (m) => (m < 1 ? `${(m * 100).toFixed(m < 0.1 ? 1 : 0)} cm` : `${m.toFixed(2)} m`);
+const fmtM = (n) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)} million` : Math.round(n).toLocaleString());
 
 export const PRESETS = {
   draft: {
@@ -224,7 +235,7 @@ export class Project {
     computeFootprints(ds, ds.groundZ);
     const pairs = findPairs(ds, {});
     const ims = enabledImages(ds);
-    this.log(`Matching ${pairs.length} overlapping photo pairs…`);
+    this.log(`Matching ${pairs.length} overlapping photo pairs${(await this.chooseGPU()) ? ` on the GPU (${this.gpu.name})` : ''}…`);
     this.event('pairs', { n: pairs.length });
     const t0 = performance.now();
     let done = 0;
@@ -238,7 +249,9 @@ export class Project {
         I: { ...this.greyArg(a.id), kp: pa.kp }, J: this.greyArg(b.id), cam,
         // search radius: what the GPS may be off by (standard GPS: several metres, worse with lag on older drones)
         opts: { priorErrPx: Math.max(1, 5 * Math.max(a.sigmaXY ?? 3, b.sigmaXY ?? 3)) / (a.gsd / pa.s) },
+        gpu: !!this.gpu?.match,
       }, [], null, memPair(pa, pb));
+      if (r.gpuError) this.gpuFailed('matching', r.gpuError);
       return r.n ? { i: p.i, j: p.j, matches: r.matches } : null;
     };
     await Promise.all(pairs.map(async (p) => {
@@ -311,6 +324,113 @@ export class Project {
     return r;
   }
 
+  /**
+   * Dense surface and point cloud (see dense.js), after the alignment: density 'low' | 'medium' |
+   * 'high' | 'ultra' (cells of 8, 4, 2 or 1 photo pixels), or null for the tie points only. The map
+   * is then drawn on it (r.surface; the tie-point surface is kept as r.surfaceSparse). Kept between
+   * builds while the alignment and the density stay the same.
+   */
+  async densify(density) {
+    this.cancelled = false;
+    const r = this.recon, ds = this.ds;
+    if (!r.surfaceSparse) r.surfaceSparse = r.surface;
+    const area = this.areaENU();
+    const key = density + '|' + JSON.stringify(area);
+    if (!density) { r.surface = r.surfaceSparse; r.dense = null; return null; }
+    if (r.dense?.key === key) { r.surface = r.dense.surface; this.log(`Using the dense surface already made (${r.dense.label}).`); return r.dense; }
+    r.surface = r.surfaceSparse; r.dense = null;
+    const sparse = r.surfaceSparse;
+    const ims = enabledImages(ds).filter((im) => im.aligned && im.footprint);
+    const gsd = median(ims.map((im) => im.gsd).filter((g) => g > 0)) || 0.03;
+    const f = DENSITY[density].px;
+    // the area: what the photos cover, cut to the area to map
+    const fp = ims.flatMap((im) => im.footprint);
+    let bx0 = Math.min(...fp.map((p) => p[0])), by0 = Math.min(...fp.map((p) => p[1])), bx1 = Math.max(...fp.map((p) => p[0])), by1 = Math.max(...fp.map((p) => p[1]));
+    if (area) {
+      bx0 = Math.max(bx0, Math.min(...area.map((p) => p[0])) - 2); by0 = Math.max(by0, Math.min(...area.map((p) => p[1])) - 2);
+      bx1 = Math.min(bx1, Math.max(...area.map((p) => p[0])) + 2); by1 = Math.min(by1, Math.max(...area.map((p) => p[1])) + 2);
+    }
+    let cell = gsd * f;
+    // a grid the device can hold (heights, scores and colours: 8 bytes a cell)
+    const maxCells = (this.mobile || this.lowMem ? 0.04 : 0.1) * this.memMB * MB / 8;
+    const cells0 = ((bx1 - bx0) / cell) * ((by1 - by0) / cell);
+    if (cells0 > maxCells) {
+      cell *= Math.sqrt(cells0 / maxCells);
+      this.log(`The dense surface would have ${fmtM(cells0)} cells, more than this device can hold: made with ${fmtCm(cell)} cells instead of ${fmtCm(gsd * f)}.`, 'warn');
+    }
+    const W = Math.ceil((bx1 - bx0) / cell) + 1, H = Math.ceil((by1 - by0) / cell) + 1;
+    const agl = median(ims.map((im) => im.C[2] - r.groundZ));
+    const up = Math.min(0.3 * agl, 25) + 2, down = Math.min(0.15 * agl, 8) + 2;
+    const levels = levelsFor(cell, up + down);
+    const B = Math.max((HALF + 2) << (levels - 1), Math.ceil(3 * smoothCells(cell)) + 6); // border cells around each tile
+    const T = this.mobile || this.lowMem ? 384 : 768; // tile, in cells
+    const nx = Math.ceil(W / T), ny = Math.ceil(H / T);
+    const hf = heightFn(sparse);
+    const zmin = (sparse.zmin ?? r.groundZ) - down, zmax = (sparse.zmax ?? r.groundZ) + up;
+    const info = ims.map((im) => ({ im, K: ds.cameras[im.cam].K }));
+    const gpu = await this.chooseGPU();
+    this.log(`Making the dense surface (${DENSITY[density].label}): ${W.toLocaleString()} × ${H.toLocaleString()} cells of ${fmtCm(cell)}, ${nx * ny} tiles${gpu ? ` on the GPU (${gpu.name})` : ''}…`);
+    const t0 = performance.now();
+    // measured heights (the point cloud), the surface the map is drawn on, scores and colours
+    const z = new Float32Array(W * H), zs = new Float32Array(W * H), rel = new Uint8Array(W * H), score = new Uint8Array(W * H), rgb = new Uint8Array(W * H * 3);
+    const tiles = [];
+    for (let ty = 0; ty < ny; ty++) for (let tx = 0; tx < nx; tx++) tiles.push([tx, ty]);
+    let done = 0;
+    this.progress({ stage: 'dense', f: 0, done: 0, total: tiles.length });
+    await mapLimit(tiles, this.poolSize, async ([tx, ty]) => {
+      this.checkCancel();
+      const i0 = tx * T, j0 = ty * T, iw = Math.min(T, W - i0), jh = Math.min(T, H - j0);
+      const x0 = bx0 + (i0 - B) * cell, y0 = by0 + (j0 - B) * cell, w = iw + 2 * B, h = jh + 2 * B;
+      const corners = [[x0, y0], [x0 + (w - 1) * cell, y0], [x0 + (w - 1) * cell, y0 + (h - 1) * cell], [x0, y0 + (h - 1) * cell]];
+      const cx = x0 + (w - 1) * cell / 2, cy = y0 + (h - 1) * cell / 2;
+      // the photos nearest the tile that see it, at about a pixel per cell
+      const cand = [];
+      for (const d of info) {
+        const crop = cropFor({ ...d, r2: validR2(d.K) }, corners, hf, zmin, zmax);
+        if (!crop || crop[2] * crop[3] < 0.05 * w * h * (cell / d.im.gsd) ** 2) continue;
+        cand.push({ d, crop, dist: Math.hypot(d.im.C[0] - cx, d.im.C[1] - cy) });
+      }
+      cand.sort((a, b) => a.dist - b.dist);
+      const use = cand.slice(0, MAXV);
+      if (use.length >= 2) {
+        const sources = [], images = [];
+        for (const { d, crop } of use) {
+          const sc = Math.min(1, d.im.gsd / cell);
+          sources.push({ id: d.im.id, file: this.files.get(d.im.id), sx: crop[0], sy: crop[1], sw: crop[2], sh: crop[3], dw: Math.max(8, Math.round(crop[2] * sc)), dh: Math.max(8, Math.round(crop[3] * sc)), fw: d.K.w, fh: d.K.h });
+          images.push({ id: d.im.id, K: d.K, R: d.im.R, C: d.im.C });
+        }
+        const job = { x0, y0, cell, w, h, levels, up, down, minScore: 0.5, surface: subSurface(sparse, x0 - 5, y0 - 5, x0 + w * cell + 5, y0 + h * cell + 5), images };
+        const mem = (sources.reduce((a, s) => a + s.dw * s.dh * 6 + s.fw * s.fh * 4, 0) + w * h * 40) / MB + 24;
+        const res = await this.pool.run('dense', { job, sources, gpu: !!this.gpu?.dense }, [], null, mem);
+        if (res.gpuError) this.gpuFailed('the dense surface', res.gpuError);
+        for (let j = 0; j < jh; j++) {
+          const src = (j + B) * w + B, dst = (j0 + j) * W + i0;
+          z.set(res.z.subarray(src, src + iw), dst);
+          zs.set(res.zs.subarray(src, src + iw), dst);
+          rel.set(res.rel.subarray(src, src + iw), dst);
+          score.set(res.score.subarray(src, src + iw), dst);
+          rgb.set(res.rgb.subarray(3 * src, 3 * (src + iw)), 3 * dst);
+        }
+      } else {
+        for (let j = 0; j < jh; j++) for (let i = 0; i < iw; i++) zs[(j0 + j) * W + i0 + i] = z[(j0 + j) * W + i0 + i] = hf(bx0 + (i0 + i) * cell, by0 + (j0 + j) * cell);
+      }
+      done++;
+      this.progress({ stage: 'dense', f: done / tiles.length, done, total: tiles.length });
+      this.event('denseTile', { x0: bx0 + i0 * cell, y0: by0 + j0 * cell, x1: bx0 + (i0 + iw) * cell, y1: by0 + (j0 + jh) * cell });
+    });
+    this.checkCancel();
+    const zd = blendSurface({ w: W, h: H, cell }, zs, rel, z, score, zs);
+    zs.set(zd);
+    let n = 0, zlo = Infinity, zhi = -Infinity;
+    for (let k = 0; k < W * H; k++) { if (score[k]) n++; if (zs[k] < zlo) zlo = zs[k]; if (zs[k] > zhi) zhi = zs[k]; }
+    const surface = { x0: bx0, y0: by0, cell, w: W, h: H, z: zs, zmin: zlo, zmax: zhi, mode: 'dense' };
+    r.dense = { key, density, label: DENSITY[density].label, surface, z, score, rgb, n, cell };
+    r.surface = surface;
+    this.log(`Dense surface: ${n.toLocaleString()} points measured (${Math.round((100 * n) / (W * H))}% of the cells) in ${((performance.now() - t0) / 1000).toFixed(0)} s.`, 'ok');
+    this.event('dense', { n });
+    return r.dense;
+  }
+
   /** A photo's grey copy for a worker job: the copy itself, or where it is kept and how to remake it. */
   greyArg(id) {
     const p = this.prep.get(id);
@@ -323,7 +443,7 @@ export class Project {
 
   /**
    * Whether this build uses the GPU (see gpu.js): processing 'auto' (when the browser offers one),
-   * 'gpu' or 'cpu'. Asked of a worker, where the work runs. Sets this.gpu = { name, draw } or null.
+   * 'gpu' or 'cpu'. Asked of a worker, where the work runs. Sets this.gpu = { name, draw, match } or null.
    */
   async chooseGPU() {
     this.gpu = null;
@@ -336,7 +456,7 @@ export class Project {
     }
     // a software stand-in for a GPU is slower than the CPU code: only when asked for
     if (st.software && this.processing === 'auto') return null;
-    this.gpu = { name: st.name, draw: true };
+    this.gpu = { name: st.name, draw: true, match: true, dense: false };
     return this.gpu;
   }
 
@@ -349,7 +469,7 @@ export class Project {
   gpuFailed(step, why) {
     if (!this.gpu) return;
     this.gpu = null;
-    this.log(`The GPU couldn't carry on ${step} (${why}); the rest is done on the CPU. The map is the same.`, 'warn');
+    this.log(`The GPU couldn't carry on ${step} (${why}); the rest is done on the CPU.`, 'warn');
   }
 
   /**

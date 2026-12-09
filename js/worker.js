@@ -1,6 +1,6 @@
 // Worker entry point: heavy jobs run here so the page stays responsive.
 import { rgbaToGray, buildPyramid, detectCorners, sharpnessScore, exposureStats } from './imgproc.js';
-import { matchPair, imageShift } from './match.js';
+import { matchPair, matchPairWith, searchBatch, imageShift } from './match.js';
 import { reconstruct } from './recon.js';
 import { releaseScratch } from './ba.js';
 import { finishAlignment } from './finish.js';
@@ -9,6 +9,9 @@ import { buildSurface, fitPlane, coverageMask, heightFn } from './surface.js';
 import { solveRadiometry, exposurePrior } from './color.js';
 import { renderSteps, fillInvalid } from './render.js';
 import { renderGPU } from './gpurender.js';
+import { searchBatchGPU } from './gpumatch.js';
+import { denseSteps, denseLevel, denseTile } from './dense.js';
+import { denseLevelGPU } from './gpudense.js';
 import { gpuStatus } from './gpu.js';
 import { LocalFrame, pxToLonLat, insideFn } from './geo.js';
 import { project, validR2 } from './camera.js';
@@ -19,7 +22,7 @@ import { writeScratch, readScratch, fileScratch } from './scratch.js';
 
 const handlers = {
   gpuStatus: async () => ({ result: await gpuStatus() }),
-  prep, match, shift, recon, reconFinish: finishAlignment, render, preview, pyramid, tiffTile, fillGaps, crop,
+  prep, match, shift, recon, reconFinish: finishAlignment, render, preview, pyramid, tiffTile, fillGaps, crop, dense,
   seamSamples: async (a) => {
     const grey = await greyOf({ grey: a.grey, ref: a.ref, file: a.file, w: a.gw, h: a.gh });
     const r = seamSamples({ ...a, grey });
@@ -140,11 +143,18 @@ async function shift({ I, J }) {
   return { result: best };
 }
 
-async function match({ I, J, cam, opts }) {
+async function match({ I, J, cam, opts, gpu = false }) {
   const map = pairMap(cam.KI, cam.RI, cam.CI, cam.sI, cam.KJ, cam.RJ, cam.CJ, cam.sJ, cam.groundZ);
   const pI = buildPyramid(await greyOf(I), I.w, I.h), pJ = buildPyramid(await greyOf(J), J.w, J.h);
-  const r = matchPair(pI, pJ, I.kp, map, opts);
-  return { result: { n: r.n, matches: r.matches, info: r.info }, transfer: r.matches ? [r.matches.buffer] : [] };
+  let r, gpuError;
+  if (gpu) {
+    // the template searches on the GPU; if it can't, that batch and the rest of the pair on the CPU
+    r = await matchPairWith(async (b) => {
+      if (!gpuError) try { return await searchBatchGPU(b); } catch (e) { gpuError = String(e.message || e); }
+      return searchBatch(b);
+    }, pI, pJ, I.kp, map, opts);
+  } else r = matchPair(pI, pJ, I.kp, map, opts);
+  return { result: { n: r.n, matches: r.matches, info: r.info, gpuError }, transfer: r.matches ? [r.matches.buffer] : [] };
 }
 
 /** Bundle adjustment, then surface and radiometry. ds arrives as plain data. */
@@ -170,6 +180,32 @@ function recon({ ds, kps, pairs, opts }, progress) {
   };
 }
 
+
+/**
+ * The dense surface of one tile (see dense.js): job (denseSteps job, with images [{ id, K, R, C }]),
+ * sources: the photo crops, as for drawing. Returns { z, score, rgb } for the tile's cells.
+ */
+async function dense({ job, sources, gpu = false }) {
+  const views = [];
+  for (let i = 0; i < sources.length; i++) {
+    const s = sources[i], im = job.images[i];
+    views.push({ id: s.id, K: im.K, R: im.R, C: im.C, rgba: await loadSource(s), pw: s.dw, ph: s.dh, ox: s.sx, oy: s.sy, s: s.dw / s.sw });
+  }
+  let r, gpuError;
+  if (gpu) {
+    // each level's search on the GPU; if it can't, that level and the rest of the tile on the CPU
+    const g = denseSteps(job, views);
+    let q = g.next();
+    while (!q.done) {
+      const L = q.value;
+      let res = null;
+      if (!gpuError) try { res = await denseLevelGPU(L.g, L.zc, L.lo, L.hi, L.dz, L.views); } catch (e) { gpuError = String(e.message || e); }
+      q = g.next(res || denseLevel(L.g, L.zc, L.lo, L.hi, L.dz, L.views));
+    }
+    r = q.value;
+  } else r = denseTile(job, views);
+  return { result: { ...r, gpuError }, transfer: [r.z.buffer, r.zs.buffer, r.rel.buffer, r.score.buffer, r.rgb.buffer] };
+}
 
 /** sees(E, N): whether a ground point (on the surface) falls inside any of the photos. */
 

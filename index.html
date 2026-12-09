@@ -83,6 +83,16 @@
             </select>
           </label>
         </div>
+        <label class="field">Dense point cloud
+          <select id="optDense">
+            <option value="">Off: tie points only (fastest)</option>
+            <option value="low">Low (cells of 8 photo pixels)</option>
+            <option value="medium">Medium (4 pixels)</option>
+            <option value="high">High (2 pixels)</option>
+            <option value="ultra">Ultra (every pixel, slowest)</option>
+          </select>
+        </label>
+        <p class="muted small" id="denseNote"></p>
         <label class="field" id="gapColorRow" hidden>Gap colour<input type="color" id="optGapColor" value="#ffffff"></label>
         <p class="muted small" id="edgeNote"></p>
         <details>
