@@ -35,7 +35,7 @@ function dosTime(d) {
   };
 }
 
-/** files: [{ name, data: Uint8Array | string }] -> Blob (application/zip). */
+/** files: [{ name, data: Uint8Array | string, compress? (this file: overrides the option) }] -> Blob (application/zip). */
 export async function writeZip(files, { compress = true, mime = 'application/zip', date = new Date() } = {}) {
   const enc = new TextEncoder();
   const { time, date: dd } = dosTime(date);
@@ -46,7 +46,7 @@ export async function writeZip(files, { compress = true, mime = 'application/zip
     const name = enc.encode(f.name);
     const crc = crc32(data);
     let body = data, method = 0;
-    if (compress && data.length > 64) {
+    if ((f.compress ?? compress) && data.length > 64) {
       const d = await rawDeflate(data);
       if (d.length < data.length) { body = d; method = 8; }
     }

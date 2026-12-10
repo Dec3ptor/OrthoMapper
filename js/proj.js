@@ -1,6 +1,6 @@
 // Map projections for reading elevation files: WGS84 lat/lon to the coordinates of a few common
 // projected systems (UTM and other Transverse Mercator grids, British National Grid, Web Mercator).
-import { geodeticToEcef, lonToMx, latToMy, DEG } from './geo.js';
+import { geodeticToEcef, lonToMx, latToMy, mxToLon, myToLat, DEG } from './geo.js';
 
 const WGS84 = { a: 6378137, f: 1 / 298.257223563 };
 const GRS80 = { a: 6378137, f: 1 / 298.257222101 };
@@ -85,15 +85,33 @@ const SHORT = { 27700: 'British National Grid (EPSG:27700)', 2193: 'NZGD2000 / N
  */
 export function projectionFor(epsg) {
   epsg = +epsg;
-  if ([4326, 4258, 4269, 4283, 7844, 4167, 4617, 6318].includes(epsg)) return { geographic: true, fwd: (lat, lon) => [lon, lat], name: `EPSG:${epsg} (latitude/longitude)` };
-  if ([3857, 900913, 3785, 102100, 102113].includes(epsg)) return { fwd: (lat, lon) => [lonToMx(lon), latToMy(lat)], name: 'Web Mercator (EPSG:3857)' };
+  if ([4326, 4258, 4269, 4283, 7844, 4167, 4617, 6318].includes(epsg)) return { geographic: true, fwd: (lat, lon) => [lon, lat], inv: (x, y) => [y, x], name: `EPSG:${epsg} (latitude/longitude)` };
+  if ([3857, 900913, 3785, 102100, 102113].includes(epsg)) return { fwd: (lat, lon) => [lonToMx(lon), latToMy(lat)], inv: (x, y) => [myToLat(y), mxToLon(x)], name: 'Web Mercator (EPSG:3857)' };
   const sys = tmSystem(epsg);
   if (!sys) return null;
   const tm = transverseMercator(GEOG[sys.geog].ell, sys);
   // the app takes ETRS89, NAD83, GDA and the like as WGS 84; British National Grid goes through OSGB36
   const fwd = sys.geog === 'osgb36' ? (lat, lon) => tm(...wgs84ToOsgb36(lat, lon)) : tm;
   const name = SHORT[epsg] || sys.name.replace(' / UTM zone ', ' / UTM ').replace('WGS 84 / UTM', 'WGS 84 / UTM');
-  return { fwd, name, wkt: wktFor(epsg), fullName: sys.name };
+  return { fwd, inv: inverse(fwd, sys), name, wkt: wktFor(epsg), fullName: sys.name };
+}
+
+/** (x, y) → [lat, lon] for a forward projection: Newton's method from a guess near the grid's origin. */
+function inverse(fwd, sys) {
+  return (x, y) => {
+    let lat = sys.lat0 + (y - sys.FN) / (111320 * sys.k0);
+    lat = Math.max(-89, Math.min(89, lat));
+    let lon = sys.lon0 + (x - sys.FE) / (111320 * sys.k0 * Math.cos(lat * DEG));
+    for (let k = 0; k < 12; k++) {
+      const [fx, fy] = fwd(lat, lon), ex = x - fx, ey = y - fy;
+      if (Math.abs(ex) + Math.abs(ey) < 1e-5) break;
+      const h = 1e-6, [ax, ay] = fwd(lat + h, lon), [bx, by] = fwd(lat, lon + h);
+      const a = (ax - fx) / h, b = (bx - fx) / h, c = (ay - fy) / h, d = (by - fy) / h, det = a * d - b * c;
+      if (!det) break;
+      lat += (d * ex - b * ey) / det; lon += (a * ey - c * ex) / det;
+    }
+    return [lat, lon];
+  };
 }
 
 const auth = (code) => `AUTHORITY["EPSG","${code}"]`;

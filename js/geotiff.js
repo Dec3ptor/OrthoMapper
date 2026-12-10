@@ -1,6 +1,8 @@
-// GeoTIFF elevation reader: classic TIFF and BigTIFF, strips or tiles, uncompressed / Deflate / LZW /
-// PackBits, predictors 1–3, 8–64-bit integer and floating-point samples (band 1 is used). Blocks are
-// read from the file only when needed, so large DEMs work without loading the whole file.
+// GeoTIFF reader: classic TIFF and BigTIFF, strips or tiles, uncompressed / Deflate / LZW / PackBits
+// (and JPEG, in a browser), predictors 1–3, 8–64-bit integer and floating-point samples. Elevation
+// files: heights from band 1, blocks read from the file only when needed, so large DEMs work
+// without loading the whole file. Images (an ortho map: RGB, RGBA, grey or palette): read whole,
+// from the smallest overview that is big enough, averaged down to the size asked for (raster()).
 import { projectionFor } from './proj.js';
 
 const TYPE_SIZE = { 1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 6: 1, 7: 1, 8: 2, 9: 4, 10: 8, 11: 4, 12: 8, 16: 8, 17: 8, 18: 8 };
@@ -20,8 +22,9 @@ export async function openGeoTiff(source) {
   const u64 = (d, o) => Number(d.getBigUint64(o, le));
   let ifdOff = big ? u64(dv(head), 8) : dv(head).getUint32(4, le);
 
-  // read IFDs until we find the full-resolution image (not a reduced-resolution overview or mask)
+  // the IFDs: the full-resolution image, and its reduced-resolution overviews (masks are left out)
   let tags = null;
+  const overviews = [];
   for (let guard = 0; ifdOff && guard < 64; guard++) {
     const cntB = await read(ifdOff, big ? 8 : 2);
     const n = big ? u64(dv(cntB), 0) : dv(cntB).getUint16(0, le);
@@ -36,25 +39,19 @@ export async function openGeoTiff(source) {
       const vb = size <= inline ? body.subarray(o + (big ? 12 : 8), o + (big ? 12 : 8) + size) : await read(big ? u64(d, o + 12) : d.getUint32(o + 8, le), size);
       t.set(tag, decodeValues(dv(vb), type, count, le));
     }
-    const next = big ? u64(d, n * esz) : d.getUint32(n * esz, le);
+    ifdOff = big ? u64(d, n * esz) : d.getUint32(n * esz, le);
     const subtype = t.get(254)?.[0] ?? 0;
-    if (!(subtype & 1) && !(subtype & 4)) { tags = t; break; }
-    ifdOff = next;
+    if (subtype & 4) continue;
+    if (!(subtype & 1) && !tags) tags = t;
+    else if (tags) overviews.push(t);
   }
   if (!tags) throw new Error('No full-resolution image in this TIFF');
 
-  const g = (k, d) => tags.get(k)?.[0] ?? d;
-  const width = g(256), height = g(257);
-  const bits = g(258, 1), compression = g(259, 1), spp = g(277, 1), planar = g(284, 1), predictor = g(317, 1);
-  const sampleFormat = g(339, 1);
-  const tiled = tags.has(322);
-  const bw = tiled ? g(322) : width, bh = tiled ? g(323) : Math.min(height, g(278, height));
-  const offsets = tags.get(tiled ? 324 : 273), counts = tags.get(tiled ? 325 : 279);
-  if (!width || !height || !offsets) throw new Error('Incomplete TIFF (no image data)');
-  if (![1, 5, 8, 32946, 32773].includes(compression)) throw new Error(`Unsupported TIFF compression (${compression}); save the DEM uncompressed, with Deflate or LZW`);
-  if (![8, 16, 32, 64].includes(bits)) throw new Error(`Unsupported sample size (${bits} bits)`);
-  const across = Math.ceil(width / bw), down = Math.ceil(height / bh);
-  const bpp = bits / 8, chunky = planar === 1 ? spp : 1;
+  const main = layout(tags), { width, height } = main;
+  for (let k = overviews.length - 1; k >= 0; k--) {
+    try { overviews[k] = layout(overviews[k]); } catch { overviews.splice(k, 1); }
+    if (overviews[k] && (overviews[k].spp !== main.spp || overviews[k].bits !== main.bits)) overviews.splice(k, 1);
+  }
   let nodata = tags.has(42113) ? parseFloat(String(tags.get(42113)).replace(/\0/g, '')) : null;
   if (!Number.isFinite(nodata)) nodata = null;
 
@@ -71,7 +68,7 @@ export async function openGeoTiff(source) {
   const epsg = model === 2 ? geo.get(2048) : geo.get(3072);
   let proj = epsg && epsg !== 32767 ? projectionFor(epsg) : null;
   if (!proj && model === 2) proj = projectionFor(4326); // user-defined geographic: treat as WGS84
-  if (!proj) throw new Error(`The DEM's coordinate system (${epsg ? `EPSG:${epsg}` : 'user-defined'}) isn't supported. Reproject it to WGS84 (EPSG:4326) or UTM, e.g. with QGIS or gdalwarp.`);
+  if (!proj) throw new Error(`The file's coordinate system (${epsg ? `EPSG:${epsg}` : 'user-defined'}) isn't supported. Reproject it to WGS84 (EPSG:4326), Web Mercator or UTM, e.g. with QGIS or gdalwarp.`);
   // raster space (I, J) → model: x = M0 I + M1 J + M2; pixel centres are at +0.5 unless PixelIsPoint
   const det = M[0] * M[4] - M[1] * M[3];
   const half = pixelIsPoint ? 0 : 0.5;
@@ -80,28 +77,38 @@ export async function openGeoTiff(source) {
     const dx = x - M[2], dy = y - M[5];
     return [(M[4] * dx - M[1] * dy) / det - half, (-M[3] * dx + M[0] * dy) / det - half];
   };
+  /** Pixel (centre-based, as toPixel) → [lat, lon]. */
+  const toLatLon = (i, j) => proj.inv(M[0] * (i + half) + M[1] * (j + half) + M[2], M[3] * (i + half) + M[4] * (j + half) + M[5]);
   const pixelSize = Math.hypot(M[0], M[3]) * (proj.geographic ? 111320 : 1);
+  // an image (8-bit colour or grey, or 16-bit colour) or heights (one band of anything else)
+  const isImage = main.photometric === 2 || main.photometric === 3 || main.photometric === 6 || main.compression === 7 || (main.bits === 8 && main.fmt !== 3);
 
   // ---- blocks: decoding is async, lookups are not, so load() fills `done` before heightAt() ----
   const cache = new Map(), done = new Map();
+  const { across, bw, bh } = main;
   async function block(bx, by) {
     const k = by * across + bx;
     if (cache.has(k)) return cache.get(k);
-    const p = (async () => {
-      let raw = await read(offsets[k], counts?.[k] ?? bw * bh * chunky * bpp);
-      if (compression === 8 || compression === 32946) raw = await inflate(raw);
-      else if (compression === 5) raw = lzwDecode(raw, bw * bh * chunky * bpp);
-      else if (compression === 32773) raw = packBits(raw, bw * bh * chunky * bpp);
-      const rows = tiled ? bh : Math.min(bh, height - by * bh);
-      return toFloat(raw, bw, rows, chunky, bits, sampleFormat, predictor, le);
-    })();
+    const p = decode(main, k).then((raw) => toFloat(raw, bw, main.rowsOf(by), main.chunky, main.bits, main.fmt, main.predictor, le));
     cache.set(k, p);
     return p;
   }
+  /** Block k of image I: its bytes, decompressed (JPEG: RGBA). */
+  async function decode(I, k) {
+    let raw = await read(I.offsets[k], I.counts?.[k] ?? I.bw * I.bh * I.chunky * I.bpp);
+    const size = I.bw * I.bh * I.chunky * I.bpp;
+    if (I.compression === 8 || I.compression === 32946) raw = await inflate(raw);
+    else if (I.compression === 5) raw = lzwDecode(raw, size);
+    else if (I.compression === 32773) raw = packBits(raw, size);
+    else if (I.compression === 7) raw = await jpegBlock(raw, I.jpegTables, I.bw, I.bh);
+    return raw;
+  }
 
   return {
-    width, height, epsg, crs: proj.name, pixelSize, nodata, blocks: across * down,
-    toPixel,
+    width, height, epsg, crs: proj.name, pixelSize, nodata, blocks: main.across * main.down, isImage, bands: main.spp, bits: main.bits,
+    toPixel, toLatLon,
+    /** The image's corners as [lat, lon] (top left, top right, bottom right, bottom left). */
+    corners() { return [[-0.5, -0.5], [width - 0.5, -0.5], [width - 0.5, height - 0.5], [-0.5, height - 0.5]].map(([i, j]) => toLatLon(i, j)); },
     /** Load every block needed to look up heights in a lat/lon box: [[s, w], [n, e]]. */
     async load(bbox) {
       const [[s, w], [n, e]] = bbox;
@@ -136,7 +143,107 @@ export async function openGeoTiff(source) {
       }
       return ws > 0.25 ? s / ws : null;
     },
+    /**
+     * The whole file at most maxSide pixels a side, from the smallest overview that is big enough,
+     * each pixel the average of the ones it covers. An image: { rgba (Uint8ClampedArray), w, h };
+     * heights (band 1): { z (Float32Array, NaN where there is none), w, h }. Either way kx, ky: how
+     * many full-size pixels one is, so a full-size pixel (i, j) is at u = (i + 0.5) / (w kx), v = (j
+     * + 0.5) / (h ky) across it. onProgress(fraction).
+     */
+    async raster({ maxSide = 4096 } = {}, onProgress = () => {}) {
+      const need = Math.min(maxSide, Math.max(width, height));
+      const I = [main, ...overviews].sort((a, b) => a.width - b.width).find((d) => Math.max(d.width, d.height) >= need) || main;
+      const f = Math.max(1, Math.ceil(Math.max(I.width, I.height) / maxSide));
+      const w = Math.ceil(I.width / f), h = Math.ceil(I.height / f), N = w * h;
+      const out = { w, h, kx: (f * width) / I.width, ky: (f * height) / I.height };
+      const img = isImage, sum = new Float32Array(N * (img ? 4 : 1)), cnt = new Float32Array(N);
+      const total = I.across * I.down;
+      const cmap = I.colormap, nd = nodata, grey = I.photometric <= 1 || I.photometric === 3;
+      const alphaBand = (I.spp === 4 || I.spp === 2 || (I.extra && I.extra.length)) && I.spp > (grey ? 1 : 3) ? I.spp - 1 : -1;
+      const scale = I.bits === 16 ? 1 / 257 : I.bits === 32 && I.fmt !== 3 ? 1 / 16843009 : 1;
+      for (let k = 0; k < total; k++) {
+        const bx = k % I.across, by = Math.floor(k / I.across), rows = I.rowsOf(by);
+        const x0 = bx * I.bw, y0 = by * I.bh, cols = Math.min(I.bw, I.width - x0);
+        let raw = await decode(I, k);
+        if (I.compression === 7) {
+          // JPEG blocks come back as RGBA bytes
+          for (let y = 0; y < rows && y0 + y < I.height; y++) {
+            const oy = Math.floor((y0 + y) / f) * w;
+            for (let x = 0; x < cols; x++) {
+              const o = oy + Math.floor((x0 + x) / f), q = 4 * (y * I.bw + x);
+              cnt[o]++;
+              sum[4 * o] += raw[q] * 255; sum[4 * o + 1] += raw[q + 1] * 255; sum[4 * o + 2] += raw[q + 2] * 255; sum[4 * o + 3] += 255;
+            }
+          }
+        } else {
+          // samples, as numbers: one array per band (planar files: each band its own blocks)
+          let bands;
+          if (I.planar === 2) {
+            bands = [toFloat(raw, I.bw, rows, 1, I.bits, I.fmt, I.predictor, le)];
+            if (img) for (let b = 1; b < Math.min(I.spp, 4); b++) bands.push(toFloat(await decode(I, k + b * total), I.bw, rows, 1, I.bits, I.fmt, I.predictor, le));
+          } else bands = Array.from({ length: img ? Math.min(I.spp, 4) : 1 }, (_, b) => toFloat(raw, I.bw, rows, I.chunky, I.bits, I.fmt, I.predictor, le, b));
+          for (let y = 0; y < rows && y0 + y < I.height; y++) {
+            const oy = Math.floor((y0 + y) / f) * w;
+            for (let x = 0; x < cols; x++) {
+              const o = oy + Math.floor((x0 + x) / f), s = y * I.bw + x;
+              if (!img) {
+                const v = bands[0][s];
+                if (!Number.isFinite(v) || v < -1e4 || (nd !== null && Math.abs(v - nd) < 1e-6 * Math.max(1, Math.abs(nd)))) continue;
+                sum[o] += v; cnt[o]++;
+                continue;
+              }
+              let r, g, b, a = 255;
+              if (I.photometric === 3 && cmap) { const c = bands[0][s], m = cmap.length / 3; r = cmap[c] / 257; g = cmap[m + c] / 257; b = cmap[2 * m + c] / 257; }
+              else if (grey) { r = g = b = I.photometric === 0 ? 255 - bands[0][s] * scale : bands[0][s] * scale; }
+              else { r = bands[0][s] * scale; g = bands[1][s] * scale; b = bands[2][s] * scale; }
+              if (alphaBand >= 0 && bands[alphaBand]) a = bands[alphaBand][s] * scale;
+              if (nd !== null && bands[0][s] === nd && (grey || (bands[1][s] === nd && bands[2][s] === nd))) a = 0;
+              cnt[o]++;
+              if (a <= 0) continue;
+              sum[4 * o] += r * a; sum[4 * o + 1] += g * a; sum[4 * o + 2] += b * a; sum[4 * o + 3] += a;
+            }
+          }
+        }
+        raw = null;
+        if (k % 8 === 7) { onProgress((k + 1) / total); await new Promise((res) => setTimeout(res, 0)); }
+      }
+      if (img) {
+        const rgba = new Uint8ClampedArray(4 * N);
+        for (let o = 0; o < N; o++) {
+          const A = sum[4 * o + 3];
+          if (!A) continue;
+          rgba[4 * o] = sum[4 * o] / A; rgba[4 * o + 1] = sum[4 * o + 1] / A; rgba[4 * o + 2] = sum[4 * o + 2] / A; rgba[4 * o + 3] = A / cnt[o];
+        }
+        out.rgba = rgba;
+      } else {
+        const z = new Float32Array(N);
+        for (let o = 0; o < N; o++) z[o] = cnt[o] ? sum[o] / cnt[o] : NaN;
+        out.z = z;
+      }
+      onProgress(1);
+      return out;
+    },
   };
+
+  /** An IFD's image layout. */
+  function layout(t) {
+    const g = (k, d) => t.get(k)?.[0] ?? d;
+    const w = g(256), h = g(257);
+    const bits = g(258, 1), compression = g(259, 1), spp = g(277, 1), planar = g(284, 1), predictor = g(317, 1);
+    const tiled = t.has(322);
+    const bw = tiled ? g(322) : w, bh = tiled ? g(323) : Math.min(h, g(278, h));
+    const offsets = t.get(tiled ? 324 : 273), counts = t.get(tiled ? 325 : 279);
+    if (!w || !h || !offsets) throw new Error('Incomplete TIFF (no image data)');
+    if (![1, 5, 7, 8, 32946, 32773].includes(compression)) throw new Error(`Unsupported TIFF compression (${compression}); save it uncompressed, with Deflate or LZW`);
+    if (compression === 7 && typeof createImageBitmap === 'undefined') throw new Error('JPEG-compressed TIFFs can only be read in a browser');
+    if (![8, 16, 32, 64].includes(bits)) throw new Error(`Unsupported sample size (${bits} bits)`);
+    const across = Math.ceil(w / bw), down = Math.ceil(h / bh);
+    return {
+      width: w, height: h, bits, bpp: bits / 8, compression, spp, planar, predictor, fmt: g(339, 1), tiled, bw, bh, offsets, counts, across, down,
+      chunky: planar === 1 ? spp : 1, photometric: g(262, spp >= 3 ? 2 : 1), jpegTables: t.get(347) || null, colormap: t.get(320) || null, extra: t.get(338) || null,
+      rowsOf: (by) => (tiled ? bh : Math.min(bh, h - by * bh)),
+    };
+  }
 
   function sample(i, j) {
     const bx = Math.floor(i / bw), by = Math.floor(j / bh);
@@ -146,6 +253,22 @@ export async function openGeoTiff(source) {
     if (!Number.isFinite(v) || (nodata !== null && (v === nodata || Math.abs(v - nodata) < 1e-6 * Math.max(1, Math.abs(nodata)))) || v < -1e4) return null;
     return v;
   }
+}
+
+/** A JPEG-compressed block (with the file's shared tables) → its RGBA bytes, bw × bh. */
+async function jpegBlock(raw, tables, bw, bh) {
+  let bytes = raw;
+  if (tables && tables.length > 4) {
+    // tables: SOI … EOI; the block: SOI … EOI. Joined: the tables without their EOI, the block without its SOI
+    const T = Uint8Array.from(tables);
+    bytes = new Uint8Array(T.length - 2 + raw.length - 2);
+    bytes.set(T.subarray(0, T.length - 2)); bytes.set(raw.subarray(2), T.length - 2);
+  }
+  const bmp = await createImageBitmap(new Blob([bytes], { type: 'image/jpeg' }));
+  const c = new OffscreenCanvas(bw, bh), g = c.getContext('2d');
+  g.drawImage(bmp, 0, 0);
+  bmp.close?.();
+  return g.getImageData(0, 0, bw, bh).data;
 }
 
 function decodeValues(d, type, count, le) {
@@ -242,8 +365,8 @@ function packBits(src, expected) {
   return out;
 }
 
-/** Decoded block bytes → Float64Array of band 1 (rows × bw), undoing the predictor. */
-function toFloat(raw, bw, rows, chunky, bits, fmt, predictor, le) {
+/** Decoded block bytes → Float64Array of one band (rows × bw; band 1 unless given), undoing the predictor. */
+function toFloat(raw, bw, rows, chunky, bits, fmt, predictor, le, band = 0) {
   const bpp = bits / 8, rowBytes = bw * chunky * bpp;
   const bytes = new Uint8Array(rows * rowBytes);
   bytes.set(raw.subarray(0, Math.min(raw.length, bytes.length)));
@@ -266,7 +389,7 @@ function toFloat(raw, bw, rows, chunky, bits, fmt, predictor, le) {
   for (let y = 0; y < rows; y++) {
     let acc = 0;
     for (let x = 0; x < bw; x++) {
-      let v = get(y * rowBytes + x * chunky * bpp);
+      let v = get(y * rowBytes + (x * chunky + band) * bpp);
       if (predictor === 2) {
         // horizontal differencing on integers, wrapping at the sample size
         acc = x ? acc + v : v;
