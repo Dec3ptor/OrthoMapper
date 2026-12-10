@@ -18,7 +18,7 @@
 import { gpuDevice, gpuLoss, pipelineChecked, readBack, guarded } from './gpu.js';
 import { SF, densify, logit, learningRates } from './splat.js';
 
-const TILE = 16, CHUNK = 512;
+const TILE = 16, CHUNK = 512, QPAIRS = 64;
 
 const PRELUDE = /* wgsl */ `
 struct U {
@@ -707,6 +707,10 @@ export class SplatGPU {
     g.cnt = device.createBuffer({ size: 16, usage: STOR() });
     g.u = device.createBuffer({ size: 128, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     g.cap = 0; g.n = 0; g.ncap = 0; g.sortU = new Map();
+    // (timed steps: each pass's time on the GPU, where it offers timestamps)
+    if (device.features?.has('timestamp-query')) {
+      try { g.qs = device.createQuerySet({ type: 'timestamp', count: 2 * QPAIRS }); g.qsBuf = device.createBuffer({ size: 16 * QPAIRS, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC }); } catch { g.qs = null; }
+    }
     return g;
   }
 
@@ -791,8 +795,23 @@ export class SplatGPU {
    * One step on view v: draw, compare, gradients, and (mode 0) Adam with learning rates lr at step t.
    * mode 1: keep the gradients (GR) instead; 2: also keep the picture (in PX: rgb, T).
    */
-  async step(v, { t = 1, lr = null, mode = 0 } = {}) {
+  async step(v, { t = 1, lr = null, mode = 0, time = null } = {}) {
     const d = this.device, { cam, img } = this.views[v], n = this.n;
+    // timed (time: { gpu: { stage: ms } } to add to): by the GPU's timestamps, else each part waited for
+    const qs = time && this.qs, labels = [];
+    let clock = 0;
+    if (time && !qs) { await d.queue.onSubmittedWorkDone(); clock = performance.now(); }
+    const begin = (e, name) => {
+      if (!qs || labels.length >= QPAIRS) return e.beginComputePass();
+      const i = labels.push(name) - 1;
+      return e.beginComputePass({ timestampWrites: { querySet: qs, beginningOfPassWriteIndex: 2 * i, endOfPassWriteIndex: 2 * i + 1 } });
+    };
+    const tick = async (name) => {
+      if (!time || qs) return;
+      await d.queue.onSubmittedWorkDone();
+      const now = performance.now();
+      time.gpu[name] = (time.gpu[name] || 0) + now - clock; clock = now;
+    };
     if (mode === 1 && !this.GR) { this.GR = d.createBuffer({ size: this.ncap * SF * 4, usage: STOR() }); this.binds = null; }
     if (this.imgView !== v) { d.queue.writeBuffer(this.img, 0, img.buffer, img.byteOffset, cam.w * cam.h * 4); this.imgView = v; }
     this.writeUniform(v, { t, lr, mode });
@@ -800,24 +819,26 @@ export class SplatGPU {
     // part the GPU fails on is named, and the sort checked. Careful: each part a GPU job of its own
     const watch = this.watch > 0;
     if (watch) this.watch--;
-    const parted = this.careful || watch || this.sortMode !== 'gpu';
+    const parted = this.careful || watch || this.sortMode !== 'gpu' || (time && !qs);
     let enc = d.createCommandEncoder();
-    const part = async (name, fn) => {
+    const part = async (name, fn, stage = name) => {
       this.doing = name;
-      const pass = enc.beginComputePass(); fn(pass); pass.end();
+      const pass = begin(enc, stage); fn(pass); pass.end();
       if (!parted) return;
       d.queue.submit([enc.finish()]);
       enc = d.createCommandEncoder();
       if (watch) await this.probe(name);
+      await tick(stage);
     };
     const run = (pass, p, b, g) => { pass.setPipeline(p); pass.setBindGroup(0, b); pass.dispatchWorkgroups(...g); };
     enc.clearBuffer(this.cnt, 0, 4);
     this.doing = 'placing the splats';
-    const pass = enc.beginComputePass();
+    const pass = begin(enc, 'placing');
     run(pass, this.p.project, this.bindings().project, groups(n));
     pass.end();
     d.queue.submit([enc.finish()]);
     const total = new Uint32Array(await this.probe(watch ? 'placing the splats' : null, 'total'))[0];
+    await tick('placing');
     this.lastTotal = total;
     this.ensureEntries(total);
     const size = pow2(total), B = this.bindings(), tiles = Math.ceil(cam.w / TILE) * Math.ceil(cam.h / TILE);
@@ -825,7 +846,7 @@ export class SplatGPU {
     enc = d.createCommandEncoder();
     enc.clearBuffer(this.rg, 0, tiles * 8);
     enc.clearBuffer(this.G, 0, n * 80);
-    await part('listing the splats by tile', (p) => { run(p, this.p.emit, B.emit, groups(n)); run(p, this.p.pad, B.pad, groups(size - total)); });
+    await part('listing the splats by tile', (p) => { run(p, this.p.emit, B.emit, groups(n)); run(p, this.p.pad, B.pad, groups(size - total)); }, 'listing');
     // the sort: on the GPU (each step of it a GPU job of its own, 'split'), or on the CPU
     this.doing = 'sorting';
     if (this.sortMode === 'cpu') {
@@ -835,6 +856,7 @@ export class SplatGPU {
         d.queue.writeBuffer(this.K, 0, o.K.buffer, o.K.byteOffset, total * 4);
         d.queue.writeBuffer(this.V, 0, o.V.buffer, o.V.byteOffset, total * 4);
       }
+      await tick('sorting');
     } else {
       const chunks = size / CHUNK, cg = chunks <= 65535 ? [chunks, 1] : [65535, Math.ceil(chunks / 65535)];
       const one = this.sortMode === 'split' ? async (p, b, g) => part('sorting', (q) => run(q, p, b, g)) : null;
@@ -852,7 +874,7 @@ export class SplatGPU {
         });
       }
     }
-    await part('finding the tiles\' lists', (p) => run(p, this.p.ranges, B.ranges, groups(total)));
+    await part('finding the tiles\' lists', (p) => run(p, this.p.ranges, B.ranges, groups(total)), 'tile lists');
     if (watch && total) {
       // the sort and the tiles' lists checked here (on the CPU)
       const K = new Uint32Array(await readBack(d, this.K, total * 4, this.rb, 'ck')), V = new Uint32Array(await readBack(d, this.V, total * 4, this.rb, 'cv'));
@@ -864,10 +886,18 @@ export class SplatGPU {
     const tx = Math.ceil(cam.w / TILE), ty = Math.ceil(cam.h / TILE);
     await part('drawing', (p) => run(p, this.p.forward, B.forward, [tx, ty]));
     if (mode < 2) {
-      await part('the gradients', (p) => run(p, this.p.backward, B.backward, [tx, ty]));
-      await part('the update', (p) => run(p, this.p.update, B.update, groups(n)));
+      await part('the gradients', (p) => run(p, this.p.backward, B.backward, [tx, ty]), 'gradients');
+      await part('the update', (p) => run(p, this.p.update, B.update, groups(n)), 'update');
     }
-    if (!parted) d.queue.submit([enc.finish()]);
+    if (qs && labels.length) {
+      enc.resolveQuerySet(qs, 0, 2 * labels.length, this.qsBuf, 0);
+      d.queue.submit([enc.finish()]);
+      const ns = new BigUint64Array(await readBack(d, this.qsBuf, 16 * labels.length, this.rb, 'ts'));
+      labels.forEach((name, i) => {
+        const ms = Number(ns[2 * i + 1] - ns[2 * i]) / 1e6;
+        if (ms >= 0 && ms < 60000) time.gpu[name] = (time.gpu[name] || 0) + ms;
+      });
+    } else if (!parted) d.queue.submit([enc.finish()]);
     return total;
   }
 
@@ -930,7 +960,8 @@ export class SplatGPU {
   }
 
   destroy() {
-    for (const b of [this.S, this.M, this.PJ, this.TL, this.G, this.ST, this.GR, this.noGR, this.K, this.V, this.img, this.px, this.rg, this.cnt, this.u]) b?.destroy();
+    for (const b of [this.S, this.M, this.PJ, this.TL, this.G, this.ST, this.GR, this.noGR, this.K, this.V, this.img, this.px, this.rg, this.cnt, this.u, this.qsBuf]) b?.destroy();
+    this.qs?.destroy();
     for (const e of this.sortU.values()) e.buf.destroy();
     this.rb?.clear();
   }
@@ -967,7 +998,9 @@ class MiniCache {
  */
 export async function trainSplats(views, S0, n0, { steps = 3000, extent = 10, maxN = 1e6, box = null, onProgress = () => {}, rnd = Math.random, bg = 0, waits = [1000, 3000, 6000, 10000], careful = false, backward = null, raster = 'shared', sort = 'gpu' } = {}) {
   const lr0 = learningRates(extent), lr = Float32Array.from(lr0), until = Math.floor(0.6 * steps);
-  let saved = { S: S0, A: null, n: n0, t: 0 }, last = { loss: 0, n: n0 }, tries = 0;
+  let saved = { S: S0, A: null, n: n0, t: 0 }, last = { loss: 0, n: n0 }, tries = 0, savedAt = performance.now();
+  // where the time goes (see timingText): GPU stages on sampled steps, waits, the work every 100 steps
+  const timing = { how: '', sampled: 0, gpu: {}, steps: 0, ms: 0, photo: 0, loss: 0, back: [0, 0], grow: [0, 0], send: [0, 0] }, t00 = performance.now();
   const how = { careful, backward, raster, sort }, history = []; // (careful … sort: to start another way)
   const way = (h) => [h.careful ? 'part by part' : 'all at once',
     h.raster === 'simple' ? 'simple drawing' : `${h.kind === 'reduce' ? 'slower' : 'quicker'} gradients`,
@@ -989,35 +1022,51 @@ export async function trainSplats(views, S0, n0, { steps = 3000, extent = 10, ma
           lr[0] = lr[1] = lr[2] = lr0[0] * 0.01 ** (t / steps);
           const v = order.pop(), next = order.length ? order[order.length - 1] : -1;
           // (photos kept as JPEGs: this one made whole, and the next one while the GPU works)
+          let c0 = performance.now();
           if (views[v].load) await views[v].load();
           if (next >= 0 && views[next].load) views[next].load().catch(() => {});
-          await g.step(v, { t, lr });
+          timing.photo += performance.now() - c0;
+          // (every 20th step timed: by the GPU's timestamps, else every 50th, each part waited for)
+          const timed = !(g.watch > 0) && t % (g.qs ? 20 : 50) === 7;
+          if (timed) { timing.sampled++; timing.how = g.qs ? 'timestamps' : 'waits'; }
+          await g.step(v, { t, lr, time: timed ? timing : null });
           if (t % 25 === 0 || t === steps) {
+            c0 = performance.now();
             loss += await g.takeLoss(); lossN++;
+            timing.loss += performance.now() - c0;
             last = { loss: loss / lossN, n: g.n };
             loss = 0; lossN = 0;
             onProgress(t / steps, last);
           }
           const grow = t >= 300 && t <= until && t % 100 === 0, reset = t % (steps >= 6000 ? 3000 : 1000) === 0 && t <= until;
-          if (grow || reset || t % 100 === 0) {
+          // (kept to go on from when the GPU stops: at each growth, else every 100 steps once 8 s
+          // have gone by since the last; a read-back of all the splats is slow on a big run)
+          if (grow || reset || (t % 100 === 0 && performance.now() - savedAt > 8000)) {
+            c0 = performance.now();
             const s = await g.splats();
             let { S, A, n } = s;
+            timing.back[0] += performance.now() - c0; timing.back[1]++;
             if (grow) {
+              c0 = performance.now();
               const mean = new Float32Array(n);
               for (let i = 0; i < n; i++) mean[i] = s.st[2 * i + 1] ? s.st[2 * i] / s.st[2 * i + 1] : 0;
               const D = densify(S, A, n, mean, { grow: Math.max(1000, Math.floor(0.15 * n)), small: 0.01 * extent, big: 0.1 * extent, box, maxN, rnd });
               ({ S, A, n } = D);
+              timing.grow[0] += performance.now() - c0; timing.grow[1]++;
             }
             if (reset) { const lo = logit(0.01); for (let i = 0; i < n; i++) if (S[i * SF + 3] > lo) S[i * SF + 3] = lo; }
-            if (grow || reset) g.setSplats(S, n, A);
+            if (grow || reset) { c0 = performance.now(); g.setSplats(S, n, A); timing.send[0] += performance.now() - c0; timing.send[1]++; }
             saved = { S, A, n, t };
+            savedAt = performance.now();
             tries = 0;
           }
+          timing.steps++;
         }
         at = 'the end';
         const s = await g.splats();
         const h0 = history[0], note = !h0 ? '' : `${h0.sortWrong ? 'the GPU sorted wrongly' : `the GPU stopped${h0.stage ? ` in ${h0.stage}` : ''}`}${history.length > 1 ? ` (${history.length} tries)` : ''}; went on ${way({ ...how, kind: backward })}`;
-        return { S: s.S, n: s.n, loss: last.loss, backward, note };
+        timing.ms = performance.now() - t00;
+        return { S: s.S, n: s.n, loss: last.loss, backward, note, timing };
       });
     } catch (e) {
       if (e.fatal) throw e;

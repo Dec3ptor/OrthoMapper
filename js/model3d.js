@@ -14,6 +14,7 @@ import { RAMPS, rampLUT } from './measure.js';
 import { planViews, Fusion } from './mvs.js';
 import { enabledImages } from './dataset.js';
 import { mapLimit } from './pool.js';
+import { timingText } from './splat.js';
 
 /** Mesh detail: the triangle budget, and for full 3D the depth maps' size (long side, pixels). */
 export const DETAIL = {
@@ -432,6 +433,8 @@ async function trainModel(project, quality, onProgress) {
     res = await project.pool.run('splat', { views, pts: init, init, side, steps, maxN, extent, box, budget }, [], frac((p) => onProgress(`Training the Gaussian splats (${Q.label.toLowerCase()})`, p)), mem);
   } finally { awake(); }
   project.log?.(`Gaussian splats (${Q.label.toLowerCase()}): ${res.n.toLocaleString('en-GB')} from ${ims.length} photos at ${res.side || side} px, ${steps} steps, mean difference ${(res.loss * 100).toFixed(1)}%, in ${((performance.now() - t0) / 1000).toFixed(0)} s${res.note ? ` (${res.note})` : res.backward === 'reduce' ? ' (by the slower way: this GPU refused the quicker one)' : ''}.`);
+  const tt = timingText(res.timing);
+  if (tt) project.log?.(`Gaussian splats' timings: ${tt}.`);
   return res;
 }
 const SF_BYTES = 64;

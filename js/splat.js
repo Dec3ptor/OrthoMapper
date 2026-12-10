@@ -461,3 +461,25 @@ export function prepareView(rgba, w, h, K, R, C, pts, { cell = 8 } = {}) {
   }
   return out;
 }
+
+/**
+ * Where a training's time went (trainSplats' timing), in a line for the log: the time a step, the
+ * GPU's stages on the steps timed (by its timestamps, else each part waited for: a little more), the
+ * waits a step for the splat count and the photos, and the work every so many steps.
+ */
+export function timingText(T) {
+  if (!T || !T.steps) return '';
+  const ms = (x) => (x >= 100 ? Math.round(x).toLocaleString('en-GB') : x >= 1 ? x.toFixed(1) : x.toFixed(2));
+  const parts = [`${ms(T.ms / T.steps)} ms a step (${T.steps.toLocaleString('en-GB')} steps in ${Math.round(T.ms / 1000)} s)`];
+  if (T.sampled) {
+    const st = Object.entries(T.gpu).sort((a, b) => b[1] - a[1]).map(([k, v], i) => `${k} ${ms(v / T.sampled)}${i ? '' : ' ms'}`);
+    const sum = Object.values(T.gpu).reduce((a, b) => a + b, 0) / T.sampled;
+    parts.push(`on the GPU, ${ms(sum)} ms a step: ${st.join(', ')} (${T.how === 'timestamps' ? 'its timestamps' : 'each part waited for'}, ${T.sampled} steps)`);
+    // (the rest of a step: the GPU waiting on the page, for the splat count and what the CPU does)
+    if (T.how === 'timestamps') parts.push(`the GPU idle about ${ms(Math.max(0, T.ms / T.steps - sum))} ms a step`);
+  }
+  parts.push(`waiting for photos ${ms(T.photo / T.steps)} ms a step, for the loss ${ms(T.loss / T.steps)}`);
+  const every = [['splats read back', T.back], ['growing', T.grow], ['sent back', T.send]].filter(([, v]) => v[1]).map(([k, v]) => `${k} ${ms(v[0] / v[1])} ms × ${v[1]}`);
+  if (every.length) parts.push(every.join(', '));
+  return parts.join('; ');
+}
