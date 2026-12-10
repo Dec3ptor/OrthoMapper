@@ -816,7 +816,9 @@ function updatePickButtons() {
   $('btnPick').textContent = picking ? 'Done choosing' : 'Choose photo for a spot';
   $('btnPickUndo').disabled = !ok || busy || pickBusy || !project.seamUndo?.length;
   $('pickNote').textContent = project.map && !project.seams
-    ? 'Needs seams placed between the photos: build again with “Place seams where the photos agree” ticked (under Advanced).'
+    ? project.opened && !project.rctx
+      ? 'Opened from a project file: choosing photos for spots needs the photos added again and a build (the spots chosen before are already in the map).'
+      : 'Needs seams placed between the photos: build again with “Place seams where the photos agree” ticked (under Advanced).'
     : pickNoteText;
   const u = pickPanel.querySelector('[data-act="undo"]');
   if (u) u.disabled = busy || pickBusy || !project.seamUndo?.length;
