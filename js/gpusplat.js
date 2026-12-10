@@ -209,15 +209,17 @@ const RANGES = /* wgsl */ `
 struct U { r0: vec4<f32>, r1: vec4<f32>, r2: vec4<f32>, c: vec4<f32>, dim: vec4<u32>, cnt: vec4<u32>, lr0: vec4<f32>, lr1: vec4<f32> };
 @group(0) @binding(0) var<uniform> u: U;
 @group(0) @binding(1) var<storage, read> K: array<u32>;
-@group(0) @binding(2) var<storage, read_write> RG: array<vec2<u32>>;
+// (a tile's start and end as two words: one thread writes the start, another the end, and a write to
+// half of a vec2 can store the whole of it, so that one would undo the other, as on an iPhone)
+@group(0) @binding(2) var<storage, read_write> RG: array<u32>;
 @compute @workgroup_size(256)
 fn ranges(@builtin(global_invocation_id) gid: vec3<u32>) {
   let i = gid.x + gid.y * 65535u * 256u;
   let n = u.cnt.y;
   if (i >= n) { return; }
   let t = K[i] >> 18u;
-  if (i == 0u || (K[i - 1u] >> 18u) != t) { RG[t].x = i; }
-  if (i == n - 1u || (K[i + 1u] >> 18u) != t) { RG[t].y = i + 1u; }
+  if (i == 0u || (K[i - 1u] >> 18u) != t) { RG[2u * t] = i; }
+  if (i == n - 1u || (K[i + 1u] >> 18u) != t) { RG[2u * t + 1u] = i + 1u; }
 }
 `;
 
