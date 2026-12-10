@@ -97,41 +97,52 @@ test('the .ply file reads back, and the drawing order runs furthest first', asyn
 
 test('the CPU sort of the GPU\'s entries, and the check of a sort and its tiles\' lists', async () => {
   const { sortPairs, checkSort } = await import('../js/gpusplat.js');
-  // keys: tile << 18 | depth; values: splats
+  // the GPU's list: splats nearest first, each splat's entries (tile, splat) in turn; then sorted
+  // by tile, stably, so each tile's splats stay nearest first
   let seed = 5; const rnd = () => ((seed = (seed * 16807) % 2147483647) / 2147483647);
-  const n = 50, total = 3000, K = new Uint32Array(total), V = new Uint32Array(total);
-  for (let i = 0; i < total; i++) { K[i] = ((Math.floor(rnd() * 40) << 18) | Math.floor(rnd() * 262144)) >>> 0; V[i] = i % n; }
-  const pairs = [...K].map((k, i) => [k, V[i]]);
-  const o = sortPairs(K.slice(), V.slice());
+  const n = 50, z = Float32Array.from({ length: n }, () => 1 + 50 * rnd());
+  const near = [...Array(n).keys()].sort((a, b) => z[a] - z[b]), K = [], V = [];
+  for (const s of near) for (let k = 0, c = 1 + Math.floor(rnd() * 30); k < c; k++) { K.push(Math.floor(rnd() * 40)); V.push(s); }
+  const total = K.length, pairs = K.map((k, i) => [k, V[i]]);
+  const o = sortPairs(Uint32Array.from(K), Uint32Array.from(V));
   for (let i = 1; i < total; i++) assert.ok(o.K[i - 1] <= o.K[i]);
   // the same entries, each key still with its own splat
   const key = (k, v) => k * 64 + v;
   assert.deepEqual([...o.K].map((k, i) => key(k, o.V[i])).sort((a, b) => a - b), pairs.map(([k, v]) => key(k, v)).sort((a, b) => a - b));
   // the tiles' lists as the GPU makes them
   const RG = new Uint32Array(2 * 40);
-  for (let i = 0; i < total; i++) { const t = o.K[i] >>> 18; if (!i || o.K[i - 1] >>> 18 !== t) RG[2 * t] = i; if (i === total - 1 || o.K[i + 1] >>> 18 !== t) RG[2 * t + 1] = i + 1; }
-  assert.equal(checkSort(o.K, o.V, RG, n), '');
-  const K2 = o.K.slice(); [K2[10], K2[2000]] = [K2[2000], K2[10]];
+  for (let i = 0; i < total; i++) { const t = o.K[i]; if (!i || o.K[i - 1] !== t) RG[2 * t] = i; if (i === total - 1 || o.K[i + 1] !== t) RG[2 * t + 1] = i + 1; }
+  assert.equal(checkSort(o.K, o.V, RG, n, z), '');
+  const K2 = o.K.slice(), a = RG[2 * 3], b = RG[2 * 30]; [K2[a], K2[b]] = [K2[b], K2[a]];
   assert.match(checkSort(K2, o.V, RG, n), /out of order/);
   const V2 = o.V.slice(); V2[7] = n;
   assert.match(checkSort(o.K, V2, RG, n), /names splat/);
   const R2 = RG.slice(); R2[2 * 3 + 1] = R2[2 * 3] - 5; // a tile's end before its start
   assert.match(checkSort(o.K, o.V, R2, n), /tile 3/);
+  // a tile's splats out of depth order
+  const t = [...Array(40).keys()].find((q) => RG[2 * q + 1] - RG[2 * q] > 2 && z[o.V[RG[2 * q]]] < z[o.V[RG[2 * q] + 1]]), V3 = o.V.slice();
+  [V3[RG[2 * t]], V3[RG[2 * t] + 1]] = [V3[RG[2 * t] + 1], V3[RG[2 * t]]];
+  assert.match(checkSort(o.K, V3, RG, n, z), /nearer/);
 });
 
-test('big photos: the sort key gives depth bits to tile bits', async () => {
-  const { keyShift, checkSort } = await import('../js/gpusplat.js');
-  const tiles = (w, h) => Math.ceil(w / 16) * Math.ceil(h / 16);
-  assert.equal(keyShift(tiles(1280, 960)), 18); // Standard and Fine: as before
-  assert.equal(keyShift(tiles(2000, 1500)), 18);
-  assert.equal(keyShift(tiles(2800, 2100)), 17); // Finest on a computer: 23,100 tiles
-  assert.equal(keyShift(tiles(4000, 3000)), 16);
-  // every tile number (0 to tiles - 1) fits below the padding's (all ones)
-  for (const t of [100, 16382, 16383, 16384, 23100, 65534]) assert.ok(t - 1 < 2 ** (32 - keyShift(t)) - 1, String(t));
-  // a sort's lists checked with that split
-  const shift = 17, K = Uint32Array.from([0, 1, (5 << shift) >>> 0, ((5 << shift) | 7) >>> 0, (20000 << shift) >>> 0]), V = new Uint32Array(5);
-  const RG = new Uint32Array(2 * 20001);
-  RG.set([0, 2], 0); RG.set([2, 4], 10); RG.set([4, 5], 40000);
-  assert.equal(checkSort(K, V, RG, 1, shift), '');
-  assert.match(checkSort(K, V, RG, 1, 18), /wrong/);
+test('D-SSIM: the CPU reference\'s value and its gradient (by finite differences)', async () => {
+  const { ssimCPU, lossGrad, SSIM_W } = await import('../js/splat.js');
+  assert.ok(Math.abs(SSIM_W.reduce((a, b) => a + b) - 1) < 1e-12);
+  let seed = 9; const rnd = () => ((seed = (seed * 16807) % 2147483647) / 2147483647);
+  const w = 19, h = 14, N = w * h, img = new Float64Array(3 * N), tgt = new Float64Array(3 * N), mask = new Uint8Array(N);
+  for (let q = 0; q < N; q++) { mask[q] = (q % w) > 3 ? 1 : 0; for (let c = 0; c < 3; c++) { tgt[3 * q + c] = 0.2 + 0.6 * rnd(); img[3 * q + c] = Math.min(1, Math.max(0, tgt[3 * q + c] + (rnd() - 0.5) * 0.3)); } }
+  // the same picture: SSIM 1 everywhere
+  const same = ssimCPU(tgt, tgt, w, h, mask);
+  assert.ok(Math.abs(same.sum / same.n - 1) < 1e-9);
+  const S = ssimCPU(img, tgt, w, h, mask);
+  assert.ok(S.sum / S.n < 0.95 && S.sum / S.n > 0);
+  for (const p of [0, 5, 3 * 40 + 1, 3 * 100 + 2, 3 * (N - 1)]) {
+    const e = 1e-6, a = img.slice(), b = img.slice(); a[p] += e; b[p] -= e;
+    const num = (ssimCPU(a, tgt, w, h, mask).sum - ssimCPU(b, tgt, w, h, mask).sum) / (2 * e);
+    assert.ok(Math.abs(num - S.grad[p]) < 1e-5 * (1 + Math.abs(num)), `pixel value ${p}: ${num} vs ${S.grad[p]}`);
+  }
+  // the training loss's gradient: 0.8 × L1's sign, less 0.2 × SSIM's gradient
+  const L = lossGrad(img, tgt, w, h, mask);
+  const p = 3 * 50 + 1, d = img[p] - tgt[p];
+  assert.ok(Math.abs(L.g[p] - (0.8 * Math.sign(d) * mask[50] - 0.2 * S.grad[p])) < 1e-12);
 });

@@ -92,21 +92,14 @@ function quad(p, s, q) {
   return p[0] * (s[0] * q[0] + s[1] * q[1] + s[2] * q[2]) + p[1] * (s[1] * q[0] + s[3] * q[1] + s[4] * q[2]) + p[2] * (s[2] * q[0] + s[4] * q[1] + s[5] * q[2]);
 }
 
-/** Depth's sort key (as the GPU's: 18 bits of log depth between 0.2 m and 20 km). */
-export function depthKey(z) {
-  const t = (Math.log(Math.max(z, NEAR)) - Math.log(NEAR)) / (Math.log(2e4) - Math.log(NEAR));
-  return Math.min(262143, Math.max(0, Math.floor(t * 262143)));
-}
-
-/** For each tile, the splats touching it, nearest first (by depthKey, then number). */
+/** For each tile, the splats touching it, nearest first (by depth, then number: as the GPU). */
 export function tileLists(P, cam) {
   const tx = Math.ceil(cam.w / TILE), ty = Math.ceil(cam.h / TILE), lists = Array.from({ length: tx * ty }, () => []);
   for (let i = 0; i < P.n; i++) {
     if (!P.radius[i]) continue;
     for (let y = P.rect[4 * i + 1]; y < P.rect[4 * i + 3]; y++) for (let x = P.rect[4 * i]; x < P.rect[4 * i + 2]; x++) lists[y * tx + x].push(i);
   }
-  const key = new Float64Array(P.n);
-  for (let i = 0; i < P.n; i++) key[i] = depthKey(P.depth[i]);
+  const key = Float32Array.from(P.depth); // (the GPU's depths are 32-bit)
   for (const L of lists) L.sort((a, b) => key[a] - key[b] || a - b);
   return { lists, tx, ty };
 }
@@ -143,11 +136,12 @@ export function renderCPU(S, n, cam, bg = [0, 0, 0]) {
 /**
  * Gradients (CPU) of a loss with dL/d(picture) = gImg (rgb per pixel), through the drawing above.
  * Returns { grad (SF per splat, as the splats), g2 (2D: |dL/d centre|, px, per splat), d2 (the 2D
- * gradients: u, v, A, B, Cc, opacity logit, r, g, b; 9 per splat) }.
+ * gradients: u, v, A, B, Cc, opacity logit, r, g, b; 9 per splat), abs2 (AbsGS's growth statistic:
+ * the sum of each pixel's |dL/d centre|, px) }.
  */
 export function backwardCPU(S, n, cam, R0, gImg, bg = [0, 0, 0]) {
   const { P, lists, T: Tl, last } = R0, { w, h } = cam, tx = Math.ceil(w / TILE);
-  const d2 = new Float64Array(9 * n);
+  const d2 = new Float64Array(9 * n), abs2 = new Float64Array(n);
   for (let py = 0; py < h; py++) for (let px = 0; px < w; px++) {
     const p = py * w + px, L = lists[Math.floor(py / TILE) * tx + Math.floor(px / TILE)];
     const g0 = gImg[3 * p], g1 = gImg[3 * p + 1], g2 = gImg[3 * p + 2];
@@ -166,8 +160,9 @@ export function backwardCPU(S, n, cam, R0, gImg, bg = [0, 0, 0]) {
       if (raw > ALPHA_MAX) continue;
       const dG = dAl * P.a0[i], dP = dG * G;
       d2[9 * i + 5] += dAl * G * P.a0[i] * (1 - P.a0[i]);
-      d2[9 * i] += dP * -(P.A[i] * dx + P.B[i] * dy);
-      d2[9 * i + 1] += dP * -(P.Cc[i] * dy + P.B[i] * dx);
+      const gu = dP * -(P.A[i] * dx + P.B[i] * dy), gv = dP * -(P.Cc[i] * dy + P.B[i] * dx);
+      d2[9 * i] += gu; d2[9 * i + 1] += gv;
+      abs2[i] += Math.hypot(gu, gv); // (AbsGS: each pixel's share's size)
       d2[9 * i + 2] += dP * -0.5 * dx * dx; d2[9 * i + 3] += dP * -dx * dy; d2[9 * i + 4] += dP * -0.5 * dy * dy;
     }
   }
@@ -179,7 +174,7 @@ export function backwardCPU(S, n, cam, R0, gImg, bg = [0, 0, 0]) {
     for (let k = 0; k < SF; k++) grad[SF * i + k] = out[k];
     g2[i] = Math.hypot(d2[9 * i], d2[9 * i + 1]);
   }
-  return { grad, g2, d2 };
+  return { grad, g2, d2, abs2 };
 }
 
 /**
@@ -414,6 +409,68 @@ export function l1Grad(img, target, mask = null) {
   return { g, loss: m ? s / m : 0 };
 }
 
+/** The loss's weight on D-SSIM (as 3DGS: 0.8 · L1 + 0.2 · (1 − SSIM)). */
+export const SSIM_WEIGHT = 0.2;
+// SSIM's window: 11 × 11 Gaussian, σ 1.5 (its 1D weights, summing to one)
+export const SSIM_W = (() => { const w = Array.from({ length: 11 }, (_, k) => Math.exp(-((k - 5) ** 2) / 4.5)), s = w.reduce((a, b) => a + b); return w.map((x) => x / s); })();
+const C1 = 0.01 ** 2, C2 = 0.03 ** 2;
+
+// a w × h map blurred by SSIM's window (zeros past the edges)
+function blurSSIM(src, w, h) {
+  const t = new Float64Array(w * h), out = new Float64Array(w * h), W = SSIM_W;
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    let a = 0;
+    for (let k = -5; k <= 5; k++) { const xx = x + k; if (xx >= 0 && xx < w) a += W[k + 5] * src[y * w + xx]; }
+    t[y * w + x] = a;
+  }
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    let a = 0;
+    for (let k = -5; k <= 5; k++) { const yy = y + k; if (yy >= 0 && yy < h) a += W[k + 5] * t[yy * w + x]; }
+    out[y * w + x] = a;
+  }
+  return out;
+}
+
+/**
+ * SSIM of a drawing (img, rgb) against the photo (target), each colour on its own, summed over the
+ * pixels where mask > 0 (all when null): { sum, n (pixels × colours), grad (d sum / d img) }. The
+ * window's statistics at each pixel (means, second moments) are blurs of img and target, so the
+ * gradient is the blurred derivatives by those (the GPU's way too).
+ */
+export function ssimCPU(img, target, w, h, mask = null) {
+  const N = w * h, grad = new Float64Array(3 * N);
+  let sum = 0, cnt = 0;
+  const x = new Float64Array(N), y = new Float64Array(N), xx = new Float64Array(N), yy = new Float64Array(N), xy = new Float64Array(N);
+  for (let c = 0; c < 3; c++) {
+    for (let q = 0; q < N; q++) { const a = img[3 * q + c], b = target[3 * q + c]; x[q] = a; y[q] = b; xx[q] = a * a; yy[q] = b * b; xy[q] = a * b; }
+    const m1 = blurSSIM(x, w, h), m2 = blurSSIM(y, w, h), s11 = blurSSIM(xx, w, h), s22 = blurSSIM(yy, w, h), s12 = blurSSIM(xy, w, h);
+    const dm = new Float64Array(N), d11 = new Float64Array(N), d12 = new Float64Array(N);
+    for (let p = 0; p < N; p++) {
+      if (mask && !mask[p]) continue;
+      const a = m1[p], b = m2[p], A1 = 2 * a * b + C1, A2 = 2 * (s12[p] - a * b) + C2, B1 = a * a + b * b + C1, B2 = s11[p] - a * a + s22[p] - b * b + C2, D = B1 * B2, S = (A1 * A2) / D;
+      sum += S; cnt++;
+      dm[p] = (2 * b * (A2 - A1) - 2 * a * (B2 - B1) * S) / D;
+      d11[p] = -S / B2;
+      d12[p] = (2 * A1) / D;
+    }
+    const gm = blurSSIM(dm, w, h), g11 = blurSSIM(d11, w, h), g12 = blurSSIM(d12, w, h);
+    for (let q = 0; q < N; q++) grad[3 * q + c] = gm[q] + 2 * x[q] * g11[q] + y[q] * g12[q];
+  }
+  return { sum, n: cnt, grad };
+}
+
+/**
+ * The training loss's gradient by the drawing, on the scale of a sum over pixels and colours (as
+ * the GPU's): (1 − SSIM_WEIGHT) · L1 + SSIM_WEIGHT · (1 − SSIM) where mask > 0 (ssim false: L1 alone).
+ */
+export function lossGrad(img, target, w, h, mask = null, ssim = true) {
+  const { g, loss } = l1Grad(img, target, mask);
+  if (!ssim) return { g, loss };
+  const S = ssimCPU(img, target, w, h, mask), k = 1 - SSIM_WEIGHT;
+  for (let p = 0; p < g.length; p++) g[p] = k * g[p] - SSIM_WEIGHT * S.grad[p];
+  return { g, loss, ssim: S.n ? S.sum / S.n : 1 };
+}
+
 // ---------------- the photos ----------------
 
 /**
@@ -478,8 +535,9 @@ export function timingText(T) {
     // (the rest of a step: the GPU waiting on the page, for the splat count and what the CPU does)
     if (T.how === 'timestamps') parts.push(`the GPU idle about ${ms(Math.max(0, T.ms / T.steps - sum))} ms a step`);
   }
-  parts.push(`waiting for photos ${ms(T.photo / T.steps)} ms a step, for the loss ${ms(T.loss / T.steps)}`);
+  parts.push(`waiting for photos ${ms(T.photo / T.steps)} ms a step`);
   const every = [['splats read back', T.back], ['growing', T.grow], ['sent back', T.send]].filter(([, v]) => v[1]).map(([k, v]) => `${k} ${ms(v[0] / v[1])} ms × ${v[1]}`);
   if (every.length) parts.push(every.join(', '));
+  if (T.over) parts.push(`${T.over} steps' lists past their room (their farthest splats left out)`);
   return parts.join('; ');
 }

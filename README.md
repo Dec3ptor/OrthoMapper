@@ -306,9 +306,19 @@ not a surface, and nothing new is seen (the side no photo saw stays empty or blu
   photo at a time: each photo (scaled to *Low* 640, *Medium* 960, *High* 1280 px, undistorted, and
   masked to where the points are, so the sky and the far background are left out) is compared with
   the splats drawn from its camera, and every splat is moved, resized, turned, faded and recoloured
-  a little to make the difference smaller. Every 100 steps the splats the photos pull at most are
-  copied (small ones) or split in two (big ones), and nearly clear ones go; every 1000 steps all are
-  faded (every 3000 in long runs), so that clutter fades away.
+  a little to make the difference smaller. The difference is the original paper's: 0.8 × the mean
+  colour difference + 0.2 × D-SSIM (how far the local contrast and structure, in 11 × 11 px
+  windows, are from the photo's), so edges and texture count, not only colour. Each photo also
+  gets its own exposure (a gain and an offset for each colour, learned with the splats and held
+  close to none): a drone's photos are exposed a little differently each, and without it the splats
+  would take those differences on as clutter; the splats keep the colours the photos share. Every
+  100 steps the splats the photos pull at most are copied (small ones) or split in two (big ones),
+  and nearly clear ones go; every 1000 steps all are faded (every 3000 in long runs), so that
+  clutter fades away.
+- Coarse to fine (as DashGaussian): for the first tenth of the steps the photos are used 4 times
+  smaller, then twice smaller till 35% of the way, then whole (never under 320 px across; the GPU
+  makes the smaller photo). The early steps learn the broad shapes and colours, which need no fine
+  detail, at a fraction of the cost.
 - *Splats* in the 3D view (and *Gaussian splats quality* by the downloads) sets how sharp they are
   close up: a splat can be no sharper than the photos it learns from, and fine detail needs many
   splats. On a computer *Standard* learns from the photos at 1280 px with 3000 steps and up to
@@ -317,16 +327,22 @@ not a surface, and nothing new is seen (the side no photo saw stays empty or blu
   800,000. Fine takes about 5 times as long as Standard, Finest 10 to 20 times. For the most detail
   in one place, draw the area to map first: the same splats then cover less ground. The photos are
   kept in memory as they are when they fit (160 MB on a phone, 1 GB otherwise); past that, each is
-  kept as a JPEG and made whole when its turn comes. The GPU sorts each photo's splats by 16 px
-  tile and then by depth in one 32-bit key; up to 16,383 tiles (2000 px photos) the depth gets 18
-  bits, bigger photos give depth bits to the tile number (2800 px: 17 bits, still about a
-  millimetre apart at 10 m), up to 4000 px photos.
+  kept as a JPEG and made whole when its turn comes. Each step the GPU sorts the splats by depth
+  (their exact depths), lists each one's 16 px tiles nearest first, and sorts that list by tile
+  (radix sorts, 8 bits a pass; the second keeps each tile's splats in depth order). The list's
+  length stays on the GPU, which sizes its own later work from it, so the page never waits for it:
+  each step is sent while the GPU works on the one before.
+- The log notes where the training's time went: the time a step, each part's share on the GPU
+  (from the GPU's timestamps where it offers them, every 20th step), how long the GPU sat idle, the
+  waits for photos, and the work every 100 steps (reading the splats back, growing them). Train
+  once on the computer you use and the line says what to make faster.
 - It needs WebGPU (Chrome and Edge, Safari 26 on iPhone, iPad and Mac) and a real GPU: it takes a
   few minutes on a computer's GPU, longer on a phone. A software GPU is far too slow (it can be
   tried by setting *Processing* to *GPU*).
 - On a phone, keep the screen on and the app in front while it trains: the browser stops a page's
   GPU work when it goes to the background or the phone locks. The app asks the phone to keep the
-  screen on while it builds and trains, and keeps a copy of the splats every 100 steps. If the GPU
+  screen on while it builds and trains, and keeps a copy of the splats at each growth and otherwise
+  every 100 steps once 8 s have passed (a million splats are about 200 MB to read back). If the GPU
   stops anyway it waits, takes the GPU again and carries on from that copy (up to four times in a
   row). Each try's first step waits for each part of the GPU work in turn, to see which part the
   GPU fails on, and checks the GPU's sort on the CPU. When the GPU stopped before the first copy,
