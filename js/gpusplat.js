@@ -111,7 +111,13 @@ fn project(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 `;
 
-const EMIT = /* wgsl */ `
+/**
+ * The sort key: a tile's number in the high bits, the splat's depth (log, nearest first) in the low
+ * `shift` bits: 18 bits of depth for up to 16,383 tiles a photo; bigger photos give up depth bits
+ * for tile bits (keyShift).
+ */
+export const keyShift = (tiles) => 32 - Math.max(14, Math.ceil(Math.log2(tiles + 1)));
+const emitCode = (shift = 18) => /* wgsl */ `
 struct U { r0: vec4<f32>, r1: vec4<f32>, r2: vec4<f32>, c: vec4<f32>, dim: vec4<u32>, cnt: vec4<u32>, lr0: vec4<f32>, lr1: vec4<f32> };
 @group(0) @binding(0) var<uniform> u: U;
 @group(0) @binding(1) var<storage, read> PJ: array<vec4<f32>>;
@@ -135,7 +141,7 @@ fn emit(@builtin(global_invocation_id) gid: vec3<u32>) {
   for (var y = y0; y < y1; y++) {
     for (var x = x0; x < x1; x++) {
       if (o >= end) { return; } // (never past its own share)
-      K[o] = ((y * u.dim.z + x) << 18u) | dk;
+      K[o] = ((y * u.dim.z + x) << ${shift}u) | (dk >> ${18 - shift}u);
       V[o] = i;
       o++;
     }
@@ -205,7 +211,7 @@ fn sortMerge(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_ind
 }
 `;
 
-const RANGES = /* wgsl */ `
+const rangesCode = (shift = 18) => /* wgsl */ `
 struct U { r0: vec4<f32>, r1: vec4<f32>, r2: vec4<f32>, c: vec4<f32>, dim: vec4<u32>, cnt: vec4<u32>, lr0: vec4<f32>, lr1: vec4<f32> };
 @group(0) @binding(0) var<uniform> u: U;
 @group(0) @binding(1) var<storage, read> K: array<u32>;
@@ -217,9 +223,9 @@ fn ranges(@builtin(global_invocation_id) gid: vec3<u32>) {
   let i = gid.x + gid.y * 65535u * 256u;
   let n = u.cnt.y;
   if (i >= n) { return; }
-  let t = K[i] >> 18u;
-  if (i == 0u || (K[i - 1u] >> 18u) != t) { RG[2u * t] = i; }
-  if (i == n - 1u || (K[i + 1u] >> 18u) != t) { RG[2u * t + 1u] = i + 1u; }
+  let t = K[i] >> ${shift}u;
+  if (i == 0u || (K[i - 1u] >> ${shift}u) != t) { RG[2u * t] = i; }
+  if (i == n - 1u || (K[i + 1u] >> ${shift}u) != t) { RG[2u * t + 1u] = i + 1u; }
 }
 `;
 
@@ -621,7 +627,8 @@ fn update(@builtin(global_invocation_id) gid: vec3<u32>) {
 `;
 
 /** The shaders (for checking them with other compilers). */
-export const WGSL = { PROJECT, EMIT, SORT, RANGES, RASTER, RASTER2, RASTER3, UPDATE };
+const EMIT = emitCode(18), RANGES = rangesCode(18);
+export const WGSL = { PROJECT, EMIT, EMIT16: emitCode(16), SORT, RANGES, RANGES16: rangesCode(16), RASTER, RASTER2, RASTER3, UPDATE };
 
 const STOR = () => GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC;
 const pow2 = (n) => 2 ** Math.ceil(Math.log2(Math.max(CHUNK, n)));
@@ -644,7 +651,7 @@ export function sortPairs(K, V) {
  * Whether the GPU's sort and tiles' lists are right: K in order, V's splats under n, and each
  * tile's (start, end) in RG holding that tile's entries, all of them. Returns '' or what is wrong.
  */
-export function checkSort(K, V, RG, n) {
+export function checkSort(K, V, RG, n, shift = 18) {
   const total = K.length;
   for (let i = 0; i < total; i++) {
     if (i && K[i - 1] > K[i]) return `entry ${i} of ${total} out of order`;
@@ -654,7 +661,7 @@ export function checkSort(K, V, RG, n) {
   for (let t = 0; t < RG.length / 2; t++) {
     const a = RG[2 * t], b = RG[2 * t + 1];
     if (a === 0 && b === 0) continue;
-    if (!(a < b && b <= total) || K[a] >>> 18 !== t || K[b - 1] >>> 18 !== t) return `tile ${t}'s list (${a} to ${b}) is wrong`;
+    if (!(a < b && b <= total) || K[a] >>> shift !== t || K[b - 1] >>> shift !== t) return `tile ${t}'s list (${a} to ${b}) is wrong`;
     sum += b - a;
   }
   return sum === total ? '' : `the tiles' lists hold ${sum} of ${total} entries`;
@@ -673,7 +680,12 @@ export class SplatGPU {
     g.device = device; g.views = views; g.bg = bg;
     // the programs first, one at a time (each checked: a refusal names the step and the reason)
     g.raster = raster; g.sortMode = sort; g.maxN = maxN;
-    const want = [['project', PROJECT], ['emit', EMIT], ['pad', EMIT], ['sortLocal', SORT], ['sortStep', SORT], ['sortMerge', SORT], ['ranges', RANGES], ['forward', raster === 'simple' ? RASTER3 : RASTER], ['update', UPDATE]];
+    // the photos' size: the sort key's split between tile and depth bits
+    const maxPix = Math.max(...views.map((v) => v.cam.w * v.cam.h)), maxTiles = Math.max(...views.map((v) => Math.ceil(v.cam.w / TILE) * Math.ceil(v.cam.h / TILE)));
+    if (maxTiles >= 65535) { const e = new Error(`Gaussian splats: the photos are too large (${maxTiles} tiles of ${TILE} px; at most 65,534)`); e.fatal = true; throw e; }
+    g.shift = keyShift(maxTiles);
+    const emit = g.shift === 18 ? EMIT : emitCode(g.shift), ranges = g.shift === 18 ? RANGES : rangesCode(g.shift);
+    const want = [['project', PROJECT], ['emit', emit], ['pad', emit], ['sortLocal', SORT], ['sortStep', SORT], ['sortMerge', SORT], ['ranges', ranges], ['forward', raster === 'simple' ? RASTER3 : RASTER], ['update', UPDATE]];
     g.p = {};
     const bad = [];
     for (const [entry, code] of want) {
@@ -687,8 +699,6 @@ export class SplatGPU {
     }
     if (!g.p.backward) bad.push(...why);
     if (bad.length) { const e = new Error(`Gaussian splats: ${bad.join('; ')}`); e.fatal = !device.isLost; throw e; }
-    const maxPix = Math.max(...views.map((v) => v.cam.w * v.cam.h)), maxTiles = Math.max(...views.map((v) => Math.ceil(v.cam.w / TILE) * Math.ceil(v.cam.h / TILE)));
-    if (maxTiles >= 16383) { const e = new Error('Gaussian splats: the photos are too large'); e.fatal = true; throw e; }
     // one photo on the GPU at a time (each step puts its own there): little GPU memory on a phone
     g.img = device.createBuffer({ size: Math.max(16, maxPix * 4), usage: STOR() });
     g.imgView = -1;
@@ -847,7 +857,7 @@ export class SplatGPU {
       // the sort and the tiles' lists checked here (on the CPU)
       const K = new Uint32Array(await readBack(d, this.K, total * 4, this.rb, 'ck')), V = new Uint32Array(await readBack(d, this.V, total * 4, this.rb, 'cv'));
       const RG = new Uint32Array(await readBack(d, this.rg, tiles * 8, this.rb, 'cr'));
-      const bad = checkSort(K, V, RG, n);
+      const bad = checkSort(K, V, RG, n, this.shift);
       this.sortChecked = !bad;
       if (bad) { const e = new Error(`the sort came out wrong: ${bad}`); e.sortWrong = true; e.stage = 'sorting'; throw e; }
     }

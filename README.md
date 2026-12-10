@@ -315,7 +315,10 @@ not a surface, and nothing new is seen (the side no photo saw stays empty or blu
   800,000. Fine takes about 5 times as long as Standard, Finest 10 to 20 times. For the most detail
   in one place, draw the area to map first: the same splats then cover less ground. The photos are
   kept in memory as they are when they fit (160 MB on a phone, 1 GB otherwise); past that, each is
-  kept as a JPEG and made whole when its turn comes.
+  kept as a JPEG and made whole when its turn comes. The GPU sorts each photo's splats by 16 px
+  tile and then by depth in one 32-bit key; up to 16,383 tiles (2000 px photos) the depth gets 18
+  bits, bigger photos give depth bits to the tile number (2800 px: 17 bits, still about a
+  millimetre apart at 10 m), up to 4000 px photos.
 - It needs WebGPU (Chrome and Edge, Safari 26 on iPhone, iPad and Mac) and a real GPU: it takes a
   few minutes on a computer's GPU, longer on a phone. A software GPU is far too slow (it can be
   tried by setting *Processing* to *GPU*).

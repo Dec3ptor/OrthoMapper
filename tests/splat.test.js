@@ -118,3 +118,20 @@ test('the CPU sort of the GPU\'s entries, and the check of a sort and its tiles\
   const R2 = RG.slice(); R2[2 * 3 + 1] = R2[2 * 3] - 5; // a tile's end before its start
   assert.match(checkSort(o.K, o.V, R2, n), /tile 3/);
 });
+
+test('big photos: the sort key gives depth bits to tile bits', async () => {
+  const { keyShift, checkSort } = await import('../js/gpusplat.js');
+  const tiles = (w, h) => Math.ceil(w / 16) * Math.ceil(h / 16);
+  assert.equal(keyShift(tiles(1280, 960)), 18); // Standard and Fine: as before
+  assert.equal(keyShift(tiles(2000, 1500)), 18);
+  assert.equal(keyShift(tiles(2800, 2100)), 17); // Finest on a computer: 23,100 tiles
+  assert.equal(keyShift(tiles(4000, 3000)), 16);
+  // every tile number (0 to tiles - 1) fits below the padding's (all ones)
+  for (const t of [100, 16382, 16383, 16384, 23100, 65534]) assert.ok(t - 1 < 2 ** (32 - keyShift(t)) - 1, String(t));
+  // a sort's lists checked with that split
+  const shift = 17, K = Uint32Array.from([0, 1, (5 << shift) >>> 0, ((5 << shift) | 7) >>> 0, (20000 << shift) >>> 0]), V = new Uint32Array(5);
+  const RG = new Uint32Array(2 * 20001);
+  RG.set([0, 2], 0); RG.set([2, 4], 10); RG.set([4, 5], 40000);
+  assert.equal(checkSort(K, V, RG, 1, shift), '');
+  assert.match(checkSort(K, V, RG, 1, 18), /wrong/);
+});
