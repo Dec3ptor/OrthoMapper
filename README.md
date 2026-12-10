@@ -238,7 +238,8 @@ mound, because nothing under an edge was ever seen. *3D model method* (under the
 - *Full 3D*: a depth map for every photo (the distance to everything it shows, found by comparing
   small patches with the photos beside it at many distances), the depth maps joined into a 3D point
   cloud where at least two photos agree, a surface fitted to the points (walls, overhangs and the
-  sides of things included), simplified to the triangle budget, and textured from the photos
+  sides of things included; small holes, up to about 1.5 m across, closed), simplified to the
+  triangle budget, and textured from the photos
   themselves: each triangle takes the photo that sees it best, with neighbouring triangles kept on
   the same photo where it is nearly as good, so the texture has few seams. Slower, and only as good
   as the photos' view of each side.
@@ -450,7 +451,8 @@ waypoint limit, battery). The *Custom* profile covers other cameras.
   relative altitude (older firmware), the flying height is measured from the overlap in the same way.
 - **Full 3D** is as good as the photos' view of each side: a wall seen by no photo has a hole or a
   guessed slope, and thin things (poles, wires, bare branches) and plain surfaces (white walls, still
-  water, glass) leave holes or noise, as in any photo-based 3D. Its mesh can have a few edges shared
+  water, glass) leave holes or noise, as in any photo-based 3D (holes up to about 1.5 m across are
+  closed flat). Its mesh can have a few edges shared
   by four triangles (where the fitted surface pinches), so its STL may need a repair in the slicer;
   for 3D printing the height map's STL is always a clean closed solid. The depth maps take minutes on
   a CPU (about 4 minutes for 31 photos on a 4-core computer at *Medium*); the GPU is much quicker.

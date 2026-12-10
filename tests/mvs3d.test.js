@@ -158,3 +158,25 @@ test('texture: each triangle gets a photo that sees it, and the atlas shows that
   }
   assert.ok(n > 1000 && err / n < 15, `mean difference ${(err / n).toFixed(1)} grey levels over ${n}`);
 });
+
+test('small holes are closed, facing as the triangles around them, and the outline is left open', async () => {
+  const { fillHoles } = await import('../js/mesh3d.js');
+  // a 12 × 12 grid of squares with a 2 × 2 hole in the middle
+  const n = 12, pos = [], idx = [];
+  for (let j = 0; j <= n; j++) for (let i = 0; i <= n; i++) pos.push(i, j, 0);
+  for (let j = 0; j < n; j++) for (let i = 0; i < n; i++) {
+    if (i >= 5 && i < 7 && j >= 5 && j < 7) continue;
+    const a = j * (n + 1) + i;
+    idx.push(a, a + 1, a + n + 2, a, a + n + 2, a + n + 1);
+  }
+  const M = { pos: Float64Array.from(pos), idx: Int32Array.from(idx) };
+  const F = fillHoles(M, 20);
+  assert.equal(F.filled, 1);
+  assert.equal(F.nt, idx.length / 3 + 8);
+  for (let t = idx.length / 3; t < F.nt; t++) {
+    const [a, b, c] = [F.idx[3 * t], F.idx[3 * t + 1], F.idx[3 * t + 2]];
+    const nz = (F.pos[3 * b] - F.pos[3 * a]) * (F.pos[3 * c + 1] - F.pos[3 * a + 1]) - (F.pos[3 * b + 1] - F.pos[3 * a + 1]) * (F.pos[3 * c] - F.pos[3 * a]);
+    assert.ok(nz > 0, 'fill faces up like the grid');
+  }
+  assert.equal(fillHoles(M, 7).filled, 0); // longer than allowed: left open
+});

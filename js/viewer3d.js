@@ -249,6 +249,10 @@ export function initViewer3d({ els, getProject, detail, method, onDownload, repo
       const [bx0, by0, bx1, by1] = mesh.bounds, span = Math.max(bx1 - bx0, by1 - by0);
       const S = modelSurface(r), hf = heightFn(S);
       const first = !model; // (a new map clears the model: switching method or detail keeps the view)
+      // the view is relative to the model's origin: keep it on the same spot
+      if (model && (model.origin[0] !== mesh.origin[0] || model.origin[1] !== mesh.origin[1])) {
+        view.target[0] += model.origin[0] - mesh.origin[0]; view.target[1] += model.origin[1] - mesh.origin[1];
+      }
       model = { kind: M.kind, mesh, tex, cloud: M.cloud, points: model?.mesh === mesh ? model.points : null, hf, zBase: zLo, zLo, zHi, span, origin: mesh.origin, cell: S.cell || mesh.step };
       G = {
         mesh: { vb: buffer(mesh.pos, GPUBufferUsage.VERTEX), ub: buffer(mesh.uv, GPUBufferUsage.VERTEX), ib: buffer(mesh.idx, GPUBufferUsage.INDEX), count: mesh.idx.length },

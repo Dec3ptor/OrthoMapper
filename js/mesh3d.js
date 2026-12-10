@@ -196,6 +196,62 @@ export function dropSmallPieces(M, minTris) {
 }
 
 /**
+ * Close small holes (where the photos found nothing to match, such as a plain roof): each loop of
+ * border edges no longer than maxLength (in pos units) gets a fan of triangles to its middle, facing
+ * as the triangles around it. Loops through a vertex where the border branches are left open, and
+ * so are long ones (the mesh's outline). Returns { pos, idx, nv, nt, filled }.
+ */
+export function fillHoles(M, maxLength, maxEdges = 400) {
+  const { pos, idx } = M, nt = idx.length / 3, nv = pos.length / 3;
+  // directed edges as the triangles run; a border edge a → b is one whose b → a no triangle has
+  const keys = new Float64Array(3 * nt);
+  for (let t = 0; t < nt; t++) for (let k = 0; k < 3; k++) keys[3 * t + k] = idx[3 * t + k] * nv + idx[3 * t + ((k + 1) % 3)];
+  const sorted = keys.slice().sort();
+  const count = (key) => {
+    let lo = 0, hi = sorted.length;
+    while (lo < hi) { const m = (lo + hi) >> 1; if (sorted[m] < key) lo = m + 1; else hi = m; }
+    let n = 0;
+    while (lo + n < sorted.length && sorted[lo + n] === key) n++;
+    return n;
+  };
+  const next = new Int32Array(nv).fill(-1), branch = new Uint8Array(nv);
+  for (let i = 0; i < sorted.length; i++) {
+    const key = sorted[i];
+    if ((i > 0 && sorted[i - 1] === key) || (i + 1 < sorted.length && sorted[i + 1] === key)) continue;
+    const a = Math.floor(key / nv), b = key - a * nv;
+    if (count(b * nv + a)) continue;
+    if (next[a] >= 0) branch[a] = 1; else next[a] = b;
+  }
+  const seen = new Int32Array(nv), loop = [], P = new Grow(Float64Array, 1024), I = new Grow(Int32Array, 4096);
+  let walk = 0, filled = 0;
+  for (let s = 0; s < nv; s++) {
+    if (next[s] < 0 || branch[s] || seen[s]) continue;
+    walk++;
+    loop.length = 0;
+    let v = s, len = 0, ok = false;
+    while (true) {
+      if (branch[v] || next[v] < 0 || (seen[v] && seen[v] !== walk)) break;
+      if (seen[v] === walk) { ok = v === s; break; }
+      seen[v] = walk; loop.push(v);
+      const w = next[v];
+      len += Math.hypot(pos[3 * w] - pos[3 * v], pos[3 * w + 1] - pos[3 * v + 1], pos[3 * w + 2] - pos[3 * v + 2]);
+      if (len > maxLength || loop.length > maxEdges) break;
+      v = w;
+    }
+    if (!ok || loop.length < 3) continue;
+    let cx = 0, cy = 0, cz = 0;
+    for (const u of loop) { cx += pos[3 * u]; cy += pos[3 * u + 1]; cz += pos[3 * u + 2]; }
+    const c = nv + P.n / 3;
+    P.push3(cx / loop.length, cy / loop.length, cz / loop.length);
+    for (const u of loop) I.push3(next[u], u, c);
+    filled++;
+  }
+  const op = new Float64Array(pos.length + P.n), oi = new Int32Array(idx.length + I.n);
+  op.set(pos); op.set(P.a.subarray(0, P.n), pos.length); oi.set(idx); oi.set(I.a.subarray(0, I.n), idx.length);
+  return { pos: op, idx: oi, nv: op.length / 3, nt: oi.length / 3, filled };
+}
+
+/**
  * Quadric edge-collapse simplification to about target triangles (after the fast method of
  * S. Forstmann: rounds of collapses below a rising error threshold, with checks against folding
  * triangles over). Edges along the mesh's border only collapse along it, and keep its line.
@@ -402,6 +458,8 @@ export function pointsMesh(P, { voxel, maxTris = 1e6, minPiece = null, onProgres
   let M = zeroLevel(G);
   say(0.45);
   M = dropSmallPieces(M, minPiece ?? Math.max(40, Math.round(M.nt * 0.0005)));
+  // holes up to about 1.5 m across (a 5 m loop), or 24 voxels round at coarse voxels
+  M = fillHoles(M, Math.max(24, 5 / voxel));
   say(0.5);
   if (M.nt > maxTris) M = simplifyMesh(M, maxTris, { onProgress: (f) => say(0.5 + 0.48 * f) });
   // grid units → local metres, relative to the middle
