@@ -5,6 +5,16 @@ const CRC_TABLE = (() => {
   for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; }
   return t;
 })();
+/** The CRC tables for slicing by 8 (see projectfile.js crc32Update). */
+export const CRC_TABLES = (() => {
+  const T = [CRC_TABLE];
+  for (let k = 1; k < 8; k++) {
+    const t = new Uint32Array(256), p = T[k - 1];
+    for (let n = 0; n < 256; n++) t[n] = (p[n] >>> 8) ^ CRC_TABLE[p[n] & 255];
+    T.push(t);
+  }
+  return T;
+})();
 export function crc32(bytes) {
   let c = 0xffffffff;
   for (let i = 0; i < bytes.length; i++) c = CRC_TABLE[(c ^ bytes[i]) & 255] ^ (c >>> 8);

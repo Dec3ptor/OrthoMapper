@@ -32,9 +32,12 @@
           <p><b>Drop a folder of DJI photos here</b><br>JPEG photos plus any flight logs (MRK, CSV, GPX, KML, SRT).</p>
           <div class="row wrap">
             <label class="btn primary">Choose folder<input type="file" id="pickDir" webkitdirectory directory multiple hidden></label>
-            <label class="btn">Choose files<input type="file" id="pickFiles" multiple accept=".jpg,.jpeg,.JPG,.mrk,.csv,.gpx,.kml,.srt,.txt,.tsv" hidden></label>
+            <label class="btn">Choose files<input type="file" id="pickFiles" multiple accept=".jpg,.jpeg,.JPG,.mrk,.csv,.gpx,.kml,.srt,.txt,.tsv,.omproj" hidden></label>
+            <label class="btn" title="A project saved here before (.omproj): the map, the results, the 3D models and splats">Open project<input type="file" id="pickProject" accept=".omproj" hidden></label>
           </div>
         </div>
+        <div id="recentProjects" class="recent-projects" hidden></div>
+        <p id="projectStatus" class="muted small" role="status" hidden></p>
         <div id="inputSummary" class="muted"></div>
         <div id="areaBox" class="area-box" hidden>
           <div class="area-head"><b>Area to map</b><span id="areaInfo" class="muted small">All of it</span></div>
@@ -47,6 +50,7 @@
         </div>
         <div class="row wrap" id="inputActions" hidden>
           <button id="btnAnalyse" class="btn primary">Check photos</button>
+          <button class="btn" data-save-project title="Everything done so far in one file (.omproj), to open again here later: the photos are not in it">Save project</button>
           <button id="btnClear" class="btn">Start over</button>
         </div>
       </div>
@@ -174,7 +178,7 @@
           <label class="check"><input type="checkbox" id="optPixel"> Show pixels when zoomed in (no smoothing)</label>
           <label class="field">Opacity <input type="range" id="orthoOpacity" min="0" max="1" step="0.05" value="1"></label>
         </div>
-        <div class="row wrap"><button id="btn3d" class="btn primary">View in 3D <small>surface and point cloud</small></button></div>
+        <div class="row wrap"><button id="btn3d" class="btn primary">View in 3D <small>surface and point cloud</small></button><button class="btn" data-save-project title="Everything done so far in one file (.omproj), to open again here later: the photos are not in it">Save project <small>to open again later</small></button></div>
         <h3>Fix a spot</h3>
         <p id="pickNote" class="muted small">Where something looks broken at a join between photos (a pipe, a fence, a car), tap it and choose which photo to use there. The join moves around that spot, to where the photos agree.</p>
         <div class="row wrap"><button id="btnPick" class="btn">Choose photo for a spot</button><button id="btnPickUndo" class="btn" disabled>Undo last choice</button></div>
@@ -422,6 +426,7 @@
     <button id="v3Top" class="btn small">Top</button>
     <button id="v3Reset" class="btn small">Reset</button>
     <button id="v3Download" class="btn small">Download 3D model</button>
+    <button id="v3Save" class="btn small" title="The whole project, with the 3D models, splats and this view, to open again later">Save project</button>
   </div>
 </div>
 

@@ -14,6 +14,8 @@ import { geojsonArea } from './aoi.js';
 import { readAreaFile } from './mission/wpml.js';
 import { initViewer3d } from './viewer3d.js';
 import { dropModel, resolveMethod, fullCloud, stayAwake } from './model3d.js';
+import { saveProject, loadProject } from './projectfile.js';
+import { canRemember, recentProjects, rememberProject, forgetProject, fileOf } from './recent.js';
 
 const L = window.L;
 const $ = (id) => document.getElementById(id);
@@ -34,7 +36,7 @@ L.control.scale({ imperial: false, maxWidth: 160 }).addTo(map);
 const logLines = [];
 const CRUMB = 'om.buildRunning', LOWMEM = 'om.lowMem', PROC = 'om.processing'; // see crumbCheck
 // shown in each build's log and in the report after a crash, to tell which version of the app ran
-const APP_VERSION = '2026-12-10k';
+const APP_VERSION = '2026-12-10m';
 let project = newProject();
 let viewer3d = null; // the 3D view (set up further down)
 let preset = localStorage.getItem('om.preset') || 'high';
@@ -345,6 +347,8 @@ function setBusy(b) {
   document.querySelectorAll('[data-export]').forEach((el) => { el.disabled = b; });
   if ($('btnPlan')) $('btnPlan').disabled = b;
   if ($('btn3d')) $('btn3d').disabled = b;
+  document.querySelectorAll('[data-save-project]').forEach((el) => { el.disabled = b; });
+  if ($('pickProject')) { $('pickProject').disabled = b; $('pickProject').closest('label')?.classList.toggle('disabled', b); }
   for (const id of ['btnArea', 'btnAreaClear', 'pickArea']) $(id).disabled = b;
   $('pickArea').closest('label').classList.toggle('disabled', b);
   if (b) areaDraw?.close();
@@ -399,6 +403,9 @@ async function walkEntry(entry, out) {
 async function addFiles(files) {
   if (!files.length) return;
   if (busy) { toast('Wait for the current step to finish, or cancel it.'); return; }
+  const pf = files.find(isProjectFile);
+  if (pf) { openProjectFile(pf); return; }
+  if (project.opened && project.ds) { photosBack(files); return; }
   if (project.stage !== 'empty' && project.stage !== 'files' && project.stage !== 'metadata') resetResults();
   const r = project.addFiles(files);
   if (!r.photos && !r.logs) { toast('No JPEG photos or flight logs found there.'); return; }
@@ -436,17 +443,24 @@ function resetResults() {
 
 function showInputSummary() {
   const ds = project.ds;
-  const n = project.photoFiles.length, ok = ds.images.filter((im) => im.enabled).length;
+  const n = project.opened ? ds.images.length : project.photoFiles.length, ok = ds.images.filter((im) => im.enabled).length;
   const cams = [...new Set(Object.values(ds.cameras).map((c) => c.info?.name || c.model))].join(', ');
   const times = ds.images.map((im) => im.meta.time).filter(isFinite);
   const when = times.length ? new Date(Math.min(...times)).toLocaleString() : 'unknown date';
   const rtk = ds.images.filter((im) => im.rtk === 'fixed').length;
-  $('inputSummary').innerHTML = `<b>${n}</b> photos (${ok} with GPS), <b>${project.logFiles.length}</b> log file(s).<br>${esc(cams || 'Unknown camera')} · ${esc(when)}${rtk ? ` · <b>${rtk}</b> RTK-fixed` : ''}` +
-    (ds.ok ? '' : '<br><b class="bad">Need at least two photos with GPS positions.</b>');
+  $('inputSummary').innerHTML = `<b>${n}</b> photos (${ok} with GPS)${project.opened ? '' : `, <b>${project.logFiles.length}</b> log file(s)`}.<br>${esc(cams || 'Unknown camera')} · ${esc(when)}${rtk ? ` · <b>${rtk}</b> RTK-fixed` : ''}` +
+    (ds.ok ? '' : '<br><b class="bad">Need at least two photos with GPS positions.</b>') +
+    (project.opened ? `<br>Opened from <b>${esc(project.opened.name)}</b>. ${photosNote()}` : '');
+}
+/** For a project opened from a file: whether its photos are here too. */
+function photosNote() {
+  const ims = project.ds.images, have = ims.filter((im) => project.files.get(im.id)).length;
+  return have === ims.length ? 'Its photos are here too.' : have ? `${have} of ${ims.length} of its photos are here: add the rest to process more.`
+    : 'The photos are not in a project file: to process more (build again, other 3D models or splats), add the photo folder again.';
 }
 
-$('btnClear').addEventListener('click', () => {
-  if (busy) return;
+$('btnClear').addEventListener('click', () => { if (!busy) startOver(); });
+function startOver() {
   resetResults();
   setPicking(false);
   closeGcp();
@@ -459,11 +473,12 @@ $('btnClear').addEventListener('click', () => {
   showGcpCard();
   tools.refresh();
   logLines.length = 0;
-});
+  setProjectStatus('');
+}
 
 // ---------------- quality ----------------
 $('btnAnalyse').addEventListener('click', async () => {
-  if (busy) return;
+  if (busy || !photosHere('Checking the photos')) return;
   setBusy(true);
   crumbStart('photo check');
   try { await project.preparePhotos(preset); renderQuality(); drawPhotoLayers(); }
@@ -698,6 +713,7 @@ procNote();
 
 async function build() {
   if (busy || !project.ds?.ok) return;
+  if (!photosHere('Building the map')) return;
   setPicking(false);
   tools.close();
   viewer3d?.forget(); dropModel(project);
@@ -1395,8 +1411,157 @@ viewer3d = initViewer3d({
     setBusy(true);
     try { say(await runExport('mesh', say)); } catch (e) { report(e); say(''); } finally { setBusy(false); }
   },
+  onSave: (say) => saveProjectFile(say),
 });
 $('btn3d').addEventListener('click', () => { if (busy) return; if (!project.map) { toast('Build the map first.'); return; } viewer3d.open(); });
+
+// ---------------- project files ----------------
+// The whole project saved to a file (projectfile.js: the map, the results, the 3D models and
+// splats, the 3D view), to open again here in moments. The photos are not in it.
+const isProjectFile = (f) => /\.omproj(\.zip)?$/i.test(f.name);
+// (iPhone and iPad: the file picker greys out a type it does not know, so let it offer any file)
+if (/iPhone|iPad|iPod/.test(navigator.userAgent) || (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1)) $('pickProject').removeAttribute('accept');
+function setProjectStatus(t) { $('projectStatus').textContent = t; $('projectStatus').hidden = !t; }
+function photosHere(what) {
+  if (!project.opened) return true;
+  const miss = enabledImages(project.ds).filter((im) => !project.files.get(im.id)).length;
+  if (!miss) return true;
+  toast(`${what} needs the photos (${miss} missing): add the photo folder again (Choose folder, or drop it here). The project file keeps the results, not the photos.`, 9000);
+  return false;
+}
+/** The app's settings kept with a project. */
+function projectUI() {
+  return {
+    app: APP_VERSION, preset, mapOpts: mapOpts(), zoom: $('zoomSel').value,
+    export3d: Object.fromEntries(KEPT3D.map((id) => [id, $(id).value])),
+    view3d: viewer3d?.state() || null,
+  };
+}
+function applyProjectUI(ui) {
+  if (ui.preset && PRESETS[ui.preset]) setPreset(ui.preset);
+  const o = ui.mapOpts;
+  if (o) {
+    for (const [k, id] of [['edges', 'optEdges'], ['gaps', 'optGaps'], ['gapColor', 'optGapColor'], ['dense', 'optDense'], ['filter', 'optFilter'], ['drawOn', 'optDrawOn']]) {
+      if (o[k] != null && (!$(id).options || [...$(id).options].some((op) => op.value === o[k]))) $(id).value = o[k];
+    }
+    if (typeof o.seams === 'boolean') $('optSeams').checked = o.seams;
+    if (typeof o.trueOrtho === 'boolean') $('optTrueOrtho').checked = o.trueOrtho;
+    mapOptsChanged();
+  }
+  for (const id of KEPT3D) { const v = ui.export3d?.[id]; if (v && [...$(id).options].some((op) => op.value === v)) $(id).value = v; }
+  save3d();
+}
+/** Ask where to save first (while the click still counts), then make the file. */
+async function pickSaveTarget(name) {
+  if (!window.showSaveFilePicker) return null;
+  try {
+    return await window.showSaveFilePicker({ suggestedName: name, types: [{ description: 'OrthoMapper project', accept: { 'application/zip': ['.omproj'] } }] });
+  } catch (e) {
+    if (e.name === 'AbortError') return false;
+    return null; // (refused: downloaded instead)
+  }
+}
+async function saveProjectFile(say = setProjectStatus) {
+  if (busy) { toast('Wait for the current step to finish, or cancel it.'); return; }
+  if (!project.ds) { toast('Add photos first.'); return; }
+  const name = (project.opened?.name?.replace(/\.omproj(\.zip)?$/i, '') || X.baseName(project)) + '.omproj';
+  const target = await pickSaveTarget(name);
+  if (target === false) return;
+  setBusy(true);
+  const t0 = performance.now();
+  try {
+    const r = await saveProject(project, projectUI(), (what, f) => say(`${what}… ${Math.round(f * 100)}%`));
+    if (r.classes.length) console.warn('Project file: kept as plain data:', r.classes.join(', '));
+    say('Saving the file…');
+    if (target) { const w = await target.createWritable(); await w.write(r.blob); await w.close(); rememberProject(target).then(renderRecent); } else X.download(r.blob, name);
+    const c = project.cache3d || {}, has = [c.mesh || c.fullMesh ? '3D model' : '', c.cloud ? '3D points' : '', ...Object.keys(c.splats || {}).map((q) => `${q} splats`)].filter(Boolean);
+    const msg = `Saved ${target?.name || name}: ${fmt(r.size / 1048576, 1)} MB, ${fmt(r.tiles)} map tiles${has.length ? `, ${has.join(', ')}` : ''}, in ${fmt((performance.now() - t0) / 1000, 1)} s. Open it again with Open project (the photos are not in it).`;
+    addLog(msg, 'ok');
+    say(msg);
+  } catch (e) { report(e); say(''); } finally { setBusy(false); }
+}
+async function openProjectFile(file, handle = null) {
+  if (busy) { toast('Wait for the current step to finish, or cancel it.'); return; }
+  if (project.map && !confirm(`Open ${file.name}? The project open now is closed (save it first to keep it).`)) return;
+  startOver();
+  setBusy(true);
+  const t0 = performance.now();
+  let ok = false, ui = null;
+  try {
+    const r = await loadProject(project, file, (what, f) => setProjectStatus(`${what}… ${Math.round(f * 100)}%`));
+    ui = r.ui;
+    applyProjectUI(ui);
+    showProject();
+    if (ui.zoom && [...$('zoomSel').options].some((op) => op.value === ui.zoom)) $('zoomSel').value = ui.zoom;
+    const c = project.cache3d || {}, has = [c.mesh || c.fullMesh ? '3D model' : '', ...Object.keys(c.splats || {}).map((q) => `${q} splats`)].filter(Boolean);
+    const msg = `Opened ${file.name} (saved ${new Date(r.head.saved).toLocaleString()}): ${fmt(r.head.photos)} photos, ${fmt(project.store.count)} map tiles${has.length ? `, ${has.join(', ')}` : ''}, in ${fmt((performance.now() - t0) / 1000, 1)} s.`;
+    addLog(msg, 'ok');
+    setProjectStatus(msg);
+    ok = true;
+    if (handle) rememberProject(handle).then(renderRecent);
+  } catch (e) { report(e); setProjectStatus(''); startOver(); } finally { setBusy(false); }
+  // straight back into the 3D view when it was open
+  if (ok && ui?.view3d?.open && project.map && project.recon) viewer3d.open(ui.view3d);
+  else if (ok && project.map) toast('Project opened. The 3D view opens from the results card.');
+}
+/** The project's photos, tick boxes, map and results on screen (after opening a project file). */
+function showProject() {
+  showInputSummary();
+  drawPhotoLayers();
+  fitToPhotos();
+  $('inputActions').hidden = false;
+  $('cardBuild').hidden = !project.ds.ok;
+  $('areaBox').hidden = !project.ds.ok;
+  showAreaInfo();
+  areaDraw.redraw();
+  fillZoomOptions();
+  if (project.analysis) renderQuality();
+  if (project.recon?.points?.n) {
+    pointsLayer = makePointLayer(project.recon.points, frame());
+    if ($('lyrPoints').checked) pointsLayer.addTo(procLayers);
+  }
+  if (project.map) { showOrtho(project.map.z, false); showResult(); }
+  showGcpCard();
+  tools.refresh();
+}
+/** Photos added to a project opened from a file: matched to its photos. */
+function photosBack(files) {
+  const r = project.relinkPhotos(files);
+  if (!r.matched && !r.have) { toast(r.other ? 'Those photos are not this project\'s. To map them, use Start over first.' : 'No photos there.', 8000); return; }
+  addLog(`Photos added back: ${r.have} of ${r.total} of the project's photos are here${r.other ? ` (${r.other} other photo(s) left out)` : ''}.`, r.have === r.total ? 'ok' : 'warn');
+  showInputSummary();
+  toast(r.have === r.total ? 'All the photos are back: you can carry on processing.' : `${r.have} of ${r.total} of the project's photos found.`);
+}
+// (Chrome and Edge on a computer: the browser's own file picker, whose file the app can remember)
+$('pickProject').addEventListener('click', async (e) => {
+  if (!canRemember()) return;
+  e.preventDefault();
+  if (busy) { toast('Wait for the current step to finish, or cancel it.'); return; }
+  try {
+    const [h] = await window.showOpenFilePicker({ types: [{ description: 'OrthoMapper project', accept: { 'application/octet-stream': ['.omproj'] } }] });
+    openProjectFile(await h.getFile(), h);
+  } catch (err) { if (err.name !== 'AbortError') report(err); }
+});
+/** Recent project files (where the browser lets the app remember them): one click to open again. */
+async function renderRecent() {
+  const box = $('recentProjects'), list = await recentProjects();
+  box.hidden = !list.length;
+  box.innerHTML = list.length ? '<span class="muted small">Recent:</span>' + list.map((r, i) => `<button type="button" class="btn small" data-recent="${i}" title="${esc(r.name)}, saved or opened ${esc(new Date(r.when).toLocaleString())}">${esc(r.name.replace(/\.omproj$/i, ''))}</button>`).join('') : '';
+  box.querySelectorAll('[data-recent]').forEach((b) => b.addEventListener('click', async () => {
+    const r = list[+b.dataset.recent];
+    if (busy) { toast('Wait for the current step to finish, or cancel it.'); return; }
+    try { openProjectFile(await fileOf(r.handle), r.handle); } catch (e) {
+      if (e.name === 'NotFoundError') { await forgetProject(r.handle); renderRecent(); toast(`${r.name} is no longer where it was (moved or deleted). Open it with Open project.`, 8000); } else report(e);
+    }
+  }));
+}
+renderRecent();
+$('pickProject').addEventListener('change', (e) => {
+  const f = e.target.files[0];
+  e.target.value = '';
+  if (f) openProjectFile(f);
+});
+document.querySelectorAll('[data-save-project]').forEach((b) => b.addEventListener('click', () => saveProjectFile()));
 
 // ---------------- measuring and analysing ----------------
 let camsHeldByTools = false;

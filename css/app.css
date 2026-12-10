@@ -48,6 +48,9 @@ label.btn.disabled { opacity: .5; pointer-events: none; }
 #drop { border: 2px dashed var(--line); border-radius: 10px; padding: 12px; text-align: center; transition: background .15s, border-color .15s; }
 #drop p { margin: 0 0 10px; }
 #drop .row { justify-content: center; }
+.recent-projects { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-top: 8px; }
+.recent-projects .btn { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#projectStatus { margin: 8px 0 0; }
 #drop.over { background: #e0f2f1; border-color: var(--accent); }
 #inputSummary { margin: 8px 0; font-size: 14px; }
 #inputActions { margin-top: 6px; }

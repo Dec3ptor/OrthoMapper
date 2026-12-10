@@ -179,7 +179,7 @@ function mul(a, b) {
  * project; detail: { get(), set(v) } the shared mesh detail setting; onDownload(): the 3D model
  * download (the panel's format and detail).
  */
-export function initViewer3d({ els, getProject, detail, method, splatQuality = { get: () => 'standard', set() {} }, onDownload, report, fmt }) {
+export function initViewer3d({ els, getProject, detail, method, splatQuality = { get: () => 'standard', set() {} }, onDownload, onSave, report, fmt }) {
   const $ = (id) => els.root.querySelector('#' + id);
   const canvas = $('v3Canvas'), status = $('v3Status'), msg = $('v3Msg');
   // the copy-mode canvas, under the WebGPU one (which still takes the touches)
@@ -193,6 +193,7 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
   let model = null; // { kind, mesh, tex, cloud, points, hf, zBase, zLo, zHi, span, origin }
   const view = { target: [0, 0, 0], dist: 100, yaw: 0, pitch: 0.9, exag: 1, show: 'mesh', colour: 'photo' };
   let open = false, pending = false, loading = 0;
+  let restore = null; // a saved view to take up when the model is in (see state())
 
   const setStatus = (t) => { status.textContent = t; };
   const showMsg = (t) => { msg.hidden = !t; msg.textContent = t || ''; };
@@ -346,7 +347,13 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
       G.bind = dev.createBindGroup({ layout: pipes.layout, entries: [{ binding: 0, resource: { buffer: ubuf } }, { binding: 1, resource: G.tex.createView() }, { binding: 2, resource: sampler }] });
       if (view.show === 'points') loadPoints();
       if (view.show === 'splats') loadSplats();
-      if (first) reset();
+      if (first && restore?.target) {
+        // the view saved with the project: its centre was kept in the map's frame
+        view.target = [restore.target[0] - mesh.origin[0], restore.target[1] - mesh.origin[1], restore.target[2]];
+        view.dist = restore.dist; view.yaw = restore.yaw; view.pitch = restore.pitch;
+        clampView();
+      } else if (first) reset();
+      restore = null;
       describe();
       draw();
     } catch (e) { if (my === loading) { setStatus(''); report(e); } }
@@ -616,11 +623,30 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
   $('v3Reset').addEventListener('click', reset);
   $('v3Compass').addEventListener('click', () => { view.yaw = 0; draw(); });
   $('v3Download').addEventListener('click', () => onDownload((t) => setStatus(t)));
+  $('v3Save')?.addEventListener('click', () => onSave?.((t) => setStatus(t)));
   $('v3Close').addEventListener('click', () => close());
 
-  async function openView() {
+  /** How the view is set up (kept in a project file): what shows, the colours, and where it looks from. */
+  function state() {
+    const o = model?.origin || [0, 0];
+    return {
+      open, show: view.show, colour: view.colour, exag: view.exag,
+      ...(model ? { target: [view.target[0] + o[0], view.target[1] + o[1], view.target[2]], dist: view.dist, yaw: view.yaw, pitch: view.pitch } : {}),
+    };
+  }
+  /** Take up a saved view (state()): what shows now, where it looks from once the model is in. */
+  function applyState(st) {
+    if (!st) return;
+    if (['mesh', 'points', 'splats'].includes(st.show)) { view.show = st.show; showBtns.forEach((b) => b.classList.toggle('on', b.dataset.v3show === st.show)); }
+    if (['photo', 'plain', 'height'].includes(st.colour)) { view.colour = st.colour; $('v3Colour').value = st.colour; }
+    if (st.exag >= 1 && st.exag <= 5) { view.exag = st.exag; $('v3Exag').value = String(st.exag); $('v3ExagVal').textContent = `×${st.exag}`; }
+    restore = Array.isArray(st.target) && [st.dist, st.yaw, st.pitch, ...st.target].every(Number.isFinite) ? st : null;
+  }
+
+  async function openView(st = null) {
     const project = getProject();
     if (!project?.map || !project.recon) return;
+    if (st) { freeGPU(); model = null; applyState(st); }
     open = true;
     els.root.hidden = false;
     document.body.classList.add('v3-open');
@@ -643,7 +669,7 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
   /** Free the GPU copies (a new map). */
   function forget() { freeGPU(); model = null; }
 
-  return { open: openView, close, forget, get isOpen() { return open; } };
+  return { open: openView, close, forget, state, get isOpen() { return open; } };
 }
 
 export { DETAIL };

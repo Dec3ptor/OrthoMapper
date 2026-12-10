@@ -23,6 +23,8 @@ computer: there is no server, and the page works offline once it has loaded.
    Google Earth, DSM (float32 GeoTIFF, UTM), 3D model (glTF, OBJ, PLY or STL, with the map or the
    photos as its texture), point cloud (LAS, PLY or XYZ, UTM), Gaussian splats (.ply), XYZ tile ZIP,
    camera CSV and an HTML report.
+5. Save the project (*Save project*, by the photos, the results or in the 3D view) and open it
+   again later with *Open project*: see below.
 
 | Quality  | Map pixel                      | Model             | Seams                          | Tiles       |
 |----------|--------------------------------|-------------------|--------------------------------|-------------|
@@ -339,6 +341,28 @@ not a surface, and nothing new is seen (the side no photo saw stays empty or blu
   shading), which splat viewers and editors open (SuperSplat, the Polycam and Luma web viewers,
   Blender add-ons, PostShot…). Coordinates as for the 3D model: UTM metres less a whole-metre offset
   (noted in the file's comments), z up, so in a viewer that expects y up turn it upright.
+
+**Save and open projects.** *Save project* puts everything done so far into one file (`.omproj`):
+the photo check, the alignment, the surfaces, the map's tiles, the area, the control points and the
+seams chosen by hand, the 3D models made (height map or full 3D, with their textures and points),
+the Gaussian splats trained (each quality), the settings and the 3D view as it was. *Open project*
+(or dropping the file on the page) brings it all back in moments: the map shows at once, and if the
+3D view was open when it was saved it opens again where it was, with the splats or the model shown
+straight from the file, without making them again. Saving reads the map's tiles once and writes
+the file as it goes, so a big project takes seconds, and opening reads only the 3D models and
+numbers: the tiles are read from the file as the map shows them. On a computer with Chrome or Edge
+it asks where to save, and remembers the project files saved and opened (where they are, not a copy)
+under *Recent* by the photo buttons: one click opens one again (the browser may ask to let the page
+read it). Elsewhere the file downloads, and *Open project* finds it.
+- **The photos are not in the file** (they are big, and on the device already). Measuring, the
+  exports from the map and the 3D models and splats already made all work without them. To process
+  more (build again, another 3D detail or method, splats of another quality), add the photo folder
+  again (*Choose folder*, or drop it on the page): the photos are found by name and size, the results
+  stay, and the photo copies the processing needs are made again. Choosing photos for spots needs a
+  build after opening (the seams' working data is not kept; the spots already chosen are in the map).
+- The file is a zip (stored, zip64 when past 4 GB): `project.json` with the project's data, `bin/`
+  with its arrays, `img/` with the textures, `tiles/Z/X/Y.webp` with the map's tiles (the same XYZ
+  layout as the tile ZIP).
 
 **Measure and analyse.** After a build, the ruler button at the top left of the map (or *Measure
 and analyse* in the side panel) opens the tools. Tap the map to place points; drag a point to move it,

@@ -143,6 +143,7 @@ export class Project {
     this.store.release = (b) => { if (session && b instanceof File && b.name) setTimeout(() => removeScratch(session, b.name), 30000); };
     this.map = null; // { z, minZ, bounds }
     this.stage = 'empty';
+    this.opened = null; // { name, saved } when opened from a project file (projectfile.js)
   }
 
   destroy() { this.pool.destroy(); }
@@ -475,6 +476,50 @@ export class Project {
     this.log(`Dense surface: ${n.toLocaleString()} points, measured on ${Math.round((100 * hit) / Math.max(1, seen))}% of the mapped ground (the rest is filled in), in ${((performance.now() - t0) / 1000).toFixed(0)} s.`, 'ok');
     this.event('dense', { n });
     return r.dense;
+  }
+
+  /** Whether a photo's grey copy is at hand (a project opened from a file has only the photo check's numbers). */
+  hasGrey(id) { const p = this.prep.get(id); return !!(p && (p.grey || p.ref)); }
+
+  /**
+   * Make sure the photos ims can be used for `what` (a project opened from a file has no photos
+   * until they are added again): their files, and unless grey is false their grey copies (made
+   * again here, at the size they were made for the alignment).
+   */
+  async readyPhotos(ims, what = 'This', { grey = true } = {}) {
+    const miss = ims.filter((im) => !this.files.get(im.id));
+    if (miss.length) {
+      throw Object.assign(new Error(`${what} needs the photos, and this project was opened from a project file, which keeps the results but not the photos (${miss.length} of ${ims.length} missing). Add the photo folder again (Choose folder, or drop it here), then try again`), { needPhotos: true });
+    }
+    if (!grey) return;
+    const todo = ims.filter((im) => !this.hasGrey(im.id));
+    if (!todo.length) return;
+    const P0 = PRESETS[(this.alignKey || '').split(':')[0]] || PRESETS.high;
+    const size = this.prep.get(todo[0].id)?.size;
+    this.spill = !!this.scratch && this.mobile;
+    this.cancelled = false;
+    await this.prepList(todo, size ? { ...P0, matchSize: size } : P0);
+    this.pool.recycle();
+  }
+
+  /**
+   * Photos added to a project opened from a project file: matched to its photos by name and size
+   * (or path), so the results stay and processing can carry on. Returns { matched, total, other }.
+   */
+  relinkPhotos(list) {
+    const ims = this.ds?.images || [];
+    const byPath = new Map(ims.map((im) => [im.path, im])), byName = new Map();
+    for (const im of ims) { const k = im.name + '|' + im.size; if (!byName.has(k)) byName.set(k, im); }
+    let matched = 0, other = 0;
+    for (const f of list) {
+      if (!IMG_RE.test(f.name)) continue;
+      const im = byName.get(f.name + '|' + f.size) || byPath.get(pathOf(f));
+      if (!im) { other++; continue; }
+      if (!this.files.get(im.id)) matched++;
+      this.files.set(im.id, f);
+      if (!this.photoFiles.includes(f)) this.photoFiles.push(f);
+    }
+    return { matched, total: ims.length, other, have: ims.filter((im) => this.files.get(im.id)).length };
   }
 
   /** A photo's grey copy for a worker job: the copy itself, or where it is kept and how to remake it. */
