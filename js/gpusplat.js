@@ -217,7 +217,11 @@ fn ranges(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 `;
 
-const RASTER = PRELUDE + /* wgsl */ `
+// the tile programs' common part: bindings, the batch in shared memory (N splats), and adding to
+// the splats' 2D gradients. Those are sums in 64-bit fixed point (SC per unit), each a low and a high
+// word: two plain atomic adds, the second carrying when the first wraps round (a float
+// compare-and-swap loop is the usual way, but Safari's Metal compiler refused it)
+const rasterHead = (N) => PRELUDE + /* wgsl */ `
 @group(0) @binding(0) var<uniform> u: U;
 @group(0) @binding(1) var<storage, read> PJ: array<vec4<f32>>;
 @group(0) @binding(2) var<storage, read> V: array<u32>;
@@ -227,14 +231,11 @@ const RASTER = PRELUDE + /* wgsl */ `
 @group(0) @binding(6) var<storage, read_write> CNT: array<atomic<u32>>;
 @group(0) @binding(7) var<storage, read_write> G: array<atomic<u32>>;
 
-// (shared memory: at most 16 KB everywhere)
-var<workgroup> sA: array<vec4<f32>, 256>; // u, v, A, B
-var<workgroup> sB: array<vec4<f32>, 256>; // Cc, opacity, red, green
-var<workgroup> sb: array<f32, 256>;       // blue
-var<workgroup> sE: array<u32, 256>;
+var<workgroup> sA: array<vec4<f32>, ${N}>; // u, v, A, B
+var<workgroup> sB: array<vec4<f32>, ${N}>; // Cc, opacity, red, green
+var<workgroup> sb: array<f32, ${N}>;       // blue
+var<workgroup> sE: array<u32, ${N}>;
 const BB = 128u; // the backward pass's batch
-var<workgroup> acc: array<atomic<i32>, 1152>; // 9 per splat of its batch
-
 const SC = 32768.0; // fixed point for the sums
 
 fn load(e: u32, end: u32, li: u32) {
@@ -245,6 +246,29 @@ fn load(e: u32, end: u32, li: u32) {
   }
 }
 
+// G[i], G[i + 1] (low, high word) += hi·2³² + lo
+fn add64(i: u32, lo: u32, hi: u32) {
+  let old = atomicAdd(&G[i], lo);
+  let sum = old + lo;
+  var h = hi;
+  if (sum < old) { h = h + 1u; }
+  if (h != 0u) { atomicAdd(&G[i + 1u], h); }
+}
+fn addI(i: u32, v: i32) {
+  if (v == 0) { return; }
+  var hi = 0u;
+  if (v < 0) { hi = 0xffffffffu; }
+  add64(i, bitcast<u32>(v), hi);
+}
+// x: in fixed-point units already
+fn addX(i: u32, x: f32) {
+  if (abs(x) < 2147483000.0) { addI(i, i32(round(x))); return; }
+  let hi = floor(x / 4294967296.0);
+  add64(i, u32(clamp(x - hi * 4294967296.0, 0.0, 4294967295.0)), bitcast<u32>(i32(hi)));
+}
+`;
+
+const FORWARD = /* wgsl */ `
 @compute @workgroup_size(16, 16)
 fn forward(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) l: vec3<u32>, @builtin(local_invocation_index) li: u32) {
   let tile = wg.y * u.dim.z + wg.x;
@@ -290,21 +314,12 @@ fn forward(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) l
   PX[2u * q + 1u] = vec4<f32>(g, 0.0);
   if (u.lr1.w > 1.5) { PX[2u * q] = vec4<f32>(out, T); }
 }
+`;
 
-fn addF(i: u32, v: f32) {
-  if (v == 0.0) { return; }
-  var old = atomicLoad(&G[i]);
-  loop {
-    let r = atomicCompareExchangeWeak(&G[i], old, bitcast<u32>(bitcast<f32>(old) + v));
-    if (r.exchanged) { break; }
-    old = r.old_value;
-  }
-}
-
-@compute @workgroup_size(16, 16)
-fn backward(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) l: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+// the backward pass's start for each pixel: its transmittance at the end, its last splat, the loss's
+// gradient there, and what lies behind (the background)
+const BACK_START = /* wgsl */ `
   let tile = wg.y * u.dim.z + wg.x;
-  // (read-only storage at the tile's index: the same for the whole workgroup)
   let r = RG[tile];
   let px = wg.x * 16u + l.x; let py = wg.y * 16u + l.y;
   let inside = px < u.dim.x && py < u.dim.y;
@@ -317,6 +332,14 @@ fn backward(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) 
   }
   var behind = vec3<f32>(T * u.c.w);
   let nb = (r.y - r.x + BB - 1u) / BB;
+`;
+
+// backward, first choice: each batch's sums in shared memory with atomic adds (fixed point)
+const BACKWARD_ATOMIC = /* wgsl */ `
+var<workgroup> acc: array<atomic<i32>, 1152>; // 9 per splat of its batch
+@compute @workgroup_size(16, 16)
+fn backward(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) l: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+${BACK_START}
   for (var bi = 0u; bi < nb; bi++) {
     let b = nb - 1u - bi;
     workgroupBarrier();
@@ -355,22 +378,87 @@ fn backward(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) 
     }
     workgroupBarrier();
     if (li < BB && r.x + b * BB + li < r.y) {
-      let s = sE[li]; let A = sA[li]; let Cc = sB[li].x;
-      var un = array<f32, 9>(1.0, 1.0, 1.0 / A.z, 1.0 / sqrt(A.z * Cc), 1.0 / Cc, 1.0, 1.0, 1.0, 1.0);
-      for (var k = 0u; k < 9u; k++) { addF(10u * s + k, f32(atomicLoad(&acc[9u * li + k])) / SC * un[k]); }
+      let s = sE[li];
+      for (var k = 0u; k < 9u; k++) { addI(20u * s + 2u * k, atomicLoad(&acc[9u * li + k])); }
     }
   }
 }
 `;
+
+// backward, second choice (no atomics in shared memory): splat by splat, every pixel's share
+// summed over the tile in shared memory, halving each round
+const BACKWARD_REDUCE = /* wgsl */ `
+var<workgroup> red: array<f32, 2304>; // 9 × 256
+@compute @workgroup_size(16, 16)
+fn backward(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) l: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+${BACK_START}
+  for (var bi = 0u; bi < nb; bi++) {
+    let b = nb - 1u - bi;
+    workgroupBarrier();
+    if (li < BB) { load(r.x + b * BB + li, r.y, li); }
+    workgroupBarrier();
+    let m = min(BB, r.y - r.x - b * BB);
+    for (var jj = 0u; jj < m; jj++) {
+      let j = m - 1u - jj;
+      var v0 = 0.0; var v1 = 0.0; var v2 = 0.0; var v3 = 0.0; var v4 = 0.0; var v5 = 0.0; var v6 = 0.0; var v7 = 0.0; var v8 = 0.0;
+      let A = sA[j]; let d = A.xy - pf; let Cc = sB[j].x; let a0 = sB[j].y;
+      let power = -0.5 * (A.z * d.x * d.x + Cc * d.y * d.y) - A.w * d.x * d.y;
+      if (b * BB + j < last && power <= 0.0) {
+        let G0 = exp(power); let raw = a0 * G0; let al = min(ALPHA_MAX, raw);
+        if (al >= ALPHA_MIN) {
+          let Tb = T / (1.0 - al);
+          let c = vec3<f32>(sB[j].z, sB[j].w, sb[j]);
+          let dAl = dot(g, c * Tb - behind / (1.0 - al));
+          let dc = g * (al * Tb);
+          behind += c * (al * Tb);
+          T = Tb;
+          v6 = dc.x; v7 = dc.y; v8 = dc.z;
+          if (raw <= ALPHA_MAX) {
+            let dP = dAl * a0 * G0;
+            v5 = dAl * G0 * a0 * (1.0 - a0);
+            v0 = dP * -(A.z * d.x + A.w * d.y);
+            v1 = dP * -(Cc * d.y + A.w * d.x);
+            v2 = dP * -0.5 * d.x * d.x * A.z;
+            v3 = dP * -d.x * d.y * sqrt(A.z * Cc);
+            v4 = dP * -0.5 * d.y * d.y * Cc;
+          }
+        }
+      }
+      red[li] = v0; red[256u + li] = v1; red[512u + li] = v2; red[768u + li] = v3; red[1024u + li] = v4;
+      red[1280u + li] = v5; red[1536u + li] = v6; red[1792u + li] = v7; red[2048u + li] = v8;
+      workgroupBarrier();
+      for (var h = 128u; h > 0u; h = h >> 1u) {
+        if (li < h) {
+          for (var k = 0u; k < 9u; k++) { red[256u * k + li] += red[256u * k + li + h]; }
+        }
+        workgroupBarrier();
+      }
+      if (li < 9u) { addX(20u * sE[j] + 2u * li, red[256u * li] * SC); }
+      workgroupBarrier();
+    }
+  }
+}
+`;
+
+const RASTER = rasterHead(256) + FORWARD + BACKWARD_ATOMIC;
+const RASTER2 = rasterHead(128) + BACKWARD_REDUCE;
 
 const UPDATE = PRELUDE + /* wgsl */ `
 @group(0) @binding(0) var<uniform> u: U;
 @group(0) @binding(1) var<storage, read_write> S: array<vec4<f32>>;
 @group(0) @binding(2) var<storage, read_write> M: array<vec4<f32>>;
 @group(0) @binding(3) var<storage, read> PJ: array<vec4<f32>>;
-@group(0) @binding(4) var<storage, read> G: array<f32>;
+@group(0) @binding(4) var<storage, read> G: array<u32>;
 @group(0) @binding(5) var<storage, read_write> ST: array<vec2<f32>>;
 @group(0) @binding(6) var<storage, read_write> GR: array<vec4<f32>>;
+
+// the 2D gradient sums (64-bit fixed point: low, high word) as numbers
+fn get64(i: u32) -> f32 {
+  let lo = G[i]; let hi = bitcast<i32>(G[i + 1u]);
+  if (hi == 0 && lo < 0x80000000u) { return f32(lo) / 32768.0; }
+  if (hi == -1 && lo >= 0x80000000u) { return f32(bitcast<i32>(lo)) / 32768.0; }
+  return (f32(hi) * 4294967296.0 + f32(lo)) / 32768.0;
+}
 
 fn adam(j: u32, g: vec4<f32>, lr: vec4<f32>) {
   let m = 0.9 * M[2u * j] + 0.1 * g;
@@ -383,7 +471,10 @@ fn adam(j: u32, g: vec4<f32>, lr: vec4<f32>) {
 fn update(@builtin(global_invocation_id) gid: vec3<u32>) {
   let i = gid.x + gid.y * 65535u * 256u;
   if (i >= u.cnt.x || PJ[3u * i + 1u].w == 0.0) { return; }
-  let gu = G[10u * i]; let gv = G[10u * i + 1u]; let gA = G[10u * i + 2u]; let gB = G[10u * i + 3u]; let gC = G[10u * i + 4u];
+  // (the shape's sums were scaled by A, √(A Cc), Cc)
+  let cA = PJ[3u * i].z; let cC = PJ[3u * i + 1u].x;
+  let gu = get64(20u * i); let gv = get64(20u * i + 2u);
+  let gA = get64(20u * i + 4u) / cA; let gB = get64(20u * i + 6u) / sqrt(cA * cC); let gC = get64(20u * i + 8u) / cC;
   let R0 = u.r0.xyz; let R1 = u.r1.xyz; let R2 = u.r2.xyz; let f = u.r0.w;
   let p = S[4u * i];
   let dd = p.xyz - u.c.xyz;
@@ -425,9 +516,9 @@ fn update(@builtin(global_invocation_id) gid: vec3<u32>) {
   let gz = 2.0 * (-2.0 * qz * r0.x - qw * r0.y + qx * r0.z + qw * r1.x - 2.0 * qz * r1.y + qy * r1.z + qx * r2.x + qy * r2.y);
   let gq = vec4<f32>(gw, gx, gy, gz);
   let gqn = (gq - q * dot(q, gq)) / qn;
-  let gpo = vec4<f32>(gp, G[10u * i + 5u]);
+  let gpo = vec4<f32>(gp, get64(20u * i + 10u));
   let gsz = vec4<f32>(gs, 0.0);
-  let gcol = vec4<f32>(G[10u * i + 6u], G[10u * i + 7u], G[10u * i + 8u], 0.0);
+  let gcol = vec4<f32>(get64(20u * i + 12u), get64(20u * i + 14u), get64(20u * i + 16u), 0.0);
   ST[i] += vec2<f32>(length(vec2<f32>(gu, gv)), 1.0);
   if (u.lr1.w > 0.5) {
     GR[4u * i] = gpo; GR[4u * i + 1u] = gsz; GR[4u * i + 2u] = gqn; GR[4u * i + 3u] = gcol;
@@ -441,7 +532,7 @@ fn update(@builtin(global_invocation_id) gid: vec3<u32>) {
 `;
 
 /** The shaders (for checking them with other compilers). */
-export const WGSL = { PROJECT, EMIT, SORT, RANGES, RASTER, UPDATE };
+export const WGSL = { PROJECT, EMIT, SORT, RANGES, RASTER, RASTER2, UPDATE };
 
 const STOR = () => GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC;
 const pow2 = (n) => 2 ** Math.ceil(Math.log2(Math.max(CHUNK, n)));
@@ -453,17 +544,23 @@ const groups = (n) => { const g = Math.max(1, Math.ceil(n / 256)); return g <= 6
  * img: Uint32Array (RGBA8 per pixel, alpha 255 where the scene is, 0 elsewhere) }].
  */
 export class SplatGPU {
-  static async create(views, { bg = 0 } = {}) {
+  static async create(views, { bg = 0, backward = null } = {}) {
     const device = await gpuDevice();
     const g = new SplatGPU();
     g.device = device; g.views = views; g.bg = bg;
     // the programs first, one at a time (each checked: a refusal names the step and the reason)
-    const want = [['project', PROJECT], ['emit', EMIT], ['pad', EMIT], ['sortLocal', SORT], ['sortStep', SORT], ['sortMerge', SORT], ['ranges', RANGES], ['forward', RASTER], ['backward', RASTER], ['update', UPDATE]];
+    const want = [['project', PROJECT], ['emit', EMIT], ['pad', EMIT], ['sortLocal', SORT], ['sortStep', SORT], ['sortMerge', SORT], ['ranges', RANGES], ['forward', RASTER], ['update', UPDATE]];
     g.p = {};
     const bad = [];
     for (const [entry, code] of want) {
       try { g.p[entry] = await pipelineChecked(device, code, entry); } catch (e) { bad.push(e.message); }
     }
+    // the backward pass: with atomic sums in shared memory, else (that refused) without
+    const kinds = backward ? [backward] : ['atomic', 'reduce'], why = [];
+    for (const kind of kinds) {
+      try { g.p.backward = await pipelineChecked(device, kind === 'atomic' ? RASTER : RASTER2, 'backward'); g.backwardKind = kind; break; } catch (e) { why.push(e.message); }
+    }
+    if (!g.p.backward) bad.push(...why);
     if (bad.length) throw new Error(`Gaussian splats: ${bad.join('; ')}`);
     let off = 0;
     g.offsets = views.map((v) => { const o = off; off += v.cam.w * v.cam.h; return o; });
@@ -492,7 +589,7 @@ export class SplatGPU {
       this.M = d.createBuffer({ size: c * SF * 8, usage: STOR() });
       this.PJ = d.createBuffer({ size: c * 48, usage: STOR() });
       this.TL = d.createBuffer({ size: c * 16, usage: STOR() });
-      this.G = d.createBuffer({ size: c * 40, usage: STOR() });
+      this.G = d.createBuffer({ size: c * 80, usage: STOR() });
       this.ST = d.createBuffer({ size: c * 8, usage: STOR() });
       this.GR = d.createBuffer({ size: c * SF * 4, usage: STOR() });
       this.binds = null;
@@ -576,7 +673,7 @@ export class SplatGPU {
     this.writeUniform(v, { t, lr, mode, total, size });
     enc = d.createCommandEncoder();
     enc.clearBuffer(this.rg, 0, tiles * 8);
-    enc.clearBuffer(this.G, 0, n * 40);
+    enc.clearBuffer(this.G, 0, n * 80);
     pass = enc.beginComputePass();
     pass.setPipeline(this.p.emit); pass.setBindGroup(0, B.emit); pass.dispatchWorkgroups(...groups(n));
     pass.setPipeline(this.p.pad); pass.setBindGroup(0, B.pad); pass.dispatchWorkgroups(...groups(size - total));
@@ -619,7 +716,18 @@ export class SplatGPU {
   /** The last step's gradients (mode 1): SF per splat, and the 2D ones (10 per splat). */
   async gradients() {
     const n = this.n;
-    return { grad: new Float32Array(await readBack(this.device, this.GR, n * SF * 4, this.rb, 'gr')), d2: new Float32Array(await readBack(this.device, this.G, n * 40, this.rb, 'g2')) };
+    const G = new Uint32Array(await readBack(this.device, this.G, n * 80, this.rb, 'g2'));
+    const PJ = new Float32Array(await readBack(this.device, this.PJ, n * 48, this.rb, 'pj'));
+    // the sums (64-bit fixed point) as numbers; the shape's were scaled by A, √(A Cc), Cc
+    const d2 = new Float32Array(10 * n);
+    for (let i = 0; i < n; i++) {
+      const A = PJ[12 * i + 2], Cc = PJ[12 * i + 4], un = [1, 1, 1 / A, 1 / Math.sqrt(A * Cc), 1 / Cc, 1, 1, 1, 1];
+      for (let k = 0; k < 9; k++) {
+        const v = ((G[20 * i + 2 * k + 1] | 0) * 4294967296 + G[20 * i + 2 * k]) / 32768;
+        d2[10 * i + k] = v === 0 ? 0 : v * un[k];
+      }
+    }
+    return { grad: new Float32Array(await readBack(this.device, this.GR, n * SF * 4, this.rb, 'gr')), d2 };
   }
 
   /** The splats, their Adam state and growth statistics (sum of 2D gradient sizes, views) back. */
@@ -693,7 +801,7 @@ export async function trainSplats(views, S0, n0, { steps = 3000, extent = 10, ma
         }
       }
       const s = await g.splats();
-      return { S: s.S, n: s.n, loss: last.loss };
+      return { S: s.S, n: s.n, loss: last.loss, backward: g.backwardKind };
     });
   } finally { g.destroy(); }
 }

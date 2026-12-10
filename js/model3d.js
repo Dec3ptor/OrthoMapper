@@ -402,7 +402,7 @@ async function trainModel(project, detail, onProgress) {
   const t0 = performance.now();
   const mem = (init.n * 60 + maxN * SF_BYTES * 4 + views.length * side * side * 1.5) / MB + 100;
   const res = await project.pool.run('splat', { views, pts: init, init, side, steps, maxN, extent, box }, [], frac((p) => onProgress('Training the Gaussian splats', p)), mem);
-  project.log?.(`Gaussian splats: ${res.n.toLocaleString('en-GB')} from ${ims.length} photos, ${steps} steps, mean difference ${(res.loss * 100).toFixed(1)}%, in ${((performance.now() - t0) / 1000).toFixed(0)} s.`);
+  project.log?.(`Gaussian splats: ${res.n.toLocaleString('en-GB')} from ${ims.length} photos, ${steps} steps, mean difference ${(res.loss * 100).toFixed(1)}%, in ${((performance.now() - t0) / 1000).toFixed(0)} s${res.backward === 'reduce' ? ' (by the slower way: this GPU refused the quicker one)' : ''}.`);
   return res;
 }
 const SF_BYTES = 64;
