@@ -15,7 +15,7 @@
 //            projectBackward), then Adam; and the 2D gradient's size, for growing
 // Growing and pruning happen in JavaScript (splat.js densify) every so many steps.
 
-import { gpuDevice, pipelineChecked, readBack, guarded } from './gpu.js';
+import { gpuDevice, gpuLoss, pipelineChecked, readBack, guarded } from './gpu.js';
 import { SF, densify, logit, learningRates } from './splat.js';
 
 const TILE = 16, CHUNK = 512;
@@ -561,15 +561,12 @@ export class SplatGPU {
       try { g.p.backward = await pipelineChecked(device, kind === 'atomic' ? RASTER : RASTER2, 'backward'); g.backwardKind = kind; break; } catch (e) { why.push(e.message); }
     }
     if (!g.p.backward) bad.push(...why);
-    if (bad.length) throw new Error(`Gaussian splats: ${bad.join('; ')}`);
-    let off = 0;
-    g.offsets = views.map((v) => { const o = off; off += v.cam.w * v.cam.h; return o; });
-    const all = new Uint32Array(Math.max(4, off));
-    views.forEach((v, i) => all.set(v.img, g.offsets[i]));
-    g.img = device.createBuffer({ size: all.byteLength, usage: STOR() });
-    device.queue.writeBuffer(g.img, 0, all);
+    if (bad.length) { const e = new Error(`Gaussian splats: ${bad.join('; ')}`); e.fatal = !device.isLost; throw e; }
     const maxPix = Math.max(...views.map((v) => v.cam.w * v.cam.h)), maxTiles = Math.max(...views.map((v) => Math.ceil(v.cam.w / TILE) * Math.ceil(v.cam.h / TILE)));
-    if (maxTiles >= 16383) throw new Error('splat photos too large');
+    if (maxTiles >= 16383) { const e = new Error('Gaussian splats: the photos are too large'); e.fatal = true; throw e; }
+    // one photo on the GPU at a time (each step puts its own there): little GPU memory on a phone
+    g.img = device.createBuffer({ size: Math.max(16, maxPix * 4), usage: STOR() });
+    g.imgView = -1;
     g.px = device.createBuffer({ size: maxPix * 32, usage: STOR() });
     g.rg = device.createBuffer({ size: maxTiles * 8, usage: STOR() });
     g.cnt = device.createBuffer({ size: 16, usage: STOR() });
@@ -648,7 +645,7 @@ export class SplatGPU {
   writeUniform(v, { t = 1, lr = null, mode = 0, total = 0, size = 0 }) {
     const { cam } = this.views[v], R = cam.R, b = new ArrayBuffer(128), f = new Float32Array(b), u = new Uint32Array(b);
     f.set([R[0], R[1], R[2], cam.f, R[3], R[4], R[5], cam.cx, R[6], R[7], R[8], cam.cy, cam.C[0], cam.C[1], cam.C[2], this.bg]);
-    u.set([cam.w, cam.h, Math.ceil(cam.w / TILE), Math.ceil(cam.h / TILE), this.n, total, size, this.offsets[v]], 16);
+    u.set([cam.w, cam.h, Math.ceil(cam.w / TILE), Math.ceil(cam.h / TILE), this.n, total, size, 0], 16);
     const L = lr || new Float32Array(SF);
     f.set([L[0], L[3], L[4], L[8], L[12], 1 - 0.9 ** t, 1 - 0.999 ** t, mode], 24);
     this.device.queue.writeBuffer(this.u, 0, b);
@@ -659,7 +656,8 @@ export class SplatGPU {
    * mode 1: keep the gradients (GR) instead; 2: also keep the picture (in PX: rgb, T).
    */
   async step(v, { t = 1, lr = null, mode = 0 } = {}) {
-    const d = this.device, { cam } = this.views[v], n = this.n;
+    const d = this.device, { cam, img } = this.views[v], n = this.n;
+    if (this.imgView !== v) { d.queue.writeBuffer(this.img, 0, img.buffer, img.byteOffset, cam.w * cam.h * 4); this.imgView = v; }
     this.writeUniform(v, { t, lr, mode });
     let enc = d.createCommandEncoder();
     enc.clearBuffer(this.cnt, 0, 4);
@@ -766,42 +764,64 @@ class MiniCache {
  * 60% of the way (at most maxN splats), opacities lowered every 1000 steps (so clutter fades and
  * goes). extent: the scene's size (metres, for the centre's learning rate and what counts as small
  * and big); box: [x0, y0, z0, x1, y1, z1] splats must stay in. onProgress(fraction, { loss, n }).
- * Returns { S, n, loss }.
+ * The splats are read back every 100 steps: when the GPU stops (on a phone: the screen locked or the
+ * app went to the background), training waits, takes the GPU again and goes on from there (three
+ * times at most). Returns { S, n, loss, backward }.
  */
-export async function trainSplats(views, S0, n0, { steps = 3000, extent = 10, maxN = 1e6, box = null, onProgress = () => {}, rnd = Math.random, bg = 0 } = {}) {
-  const g = await SplatGPU.create(views, { bg });
-  try {
-    return await guarded(g.device, async () => {
-      g.setSplats(S0, n0);
-      const lr0 = learningRates(extent), lr = Float32Array.from(lr0), until = Math.floor(0.6 * steps);
-      let order = [], loss = 0, lossN = 0, last = { loss: 0, n: n0 };
-      for (let t = 1; t <= steps; t++) {
-        if (!order.length) { order = views.map((_, i) => i); for (let i = order.length - 1; i > 0; i--) { const j = Math.floor(rnd() * (i + 1)); [order[i], order[j]] = [order[j], order[i]]; } }
-        // the centre's rate falls a hundredfold over the run
-        lr[0] = lr[1] = lr[2] = lr0[0] * 0.01 ** (t / steps);
-        await g.step(order.pop(), { t, lr });
-        if (t % 25 === 0 || t === steps) {
-          loss += await g.takeLoss(); lossN++;
-          last = { loss: loss / lossN, n: g.n };
-          loss = 0; lossN = 0;
-          onProgress(t / steps, last);
-        }
-        const grow = t >= 300 && t <= until && t % 100 === 0, reset = t % 1000 === 0 && t <= until;
-        if (grow || reset) {
-          const s = await g.splats();
-          let { S, A, n } = s;
-          if (grow) {
-            const mean = new Float32Array(n);
-            for (let i = 0; i < n; i++) mean[i] = s.st[2 * i + 1] ? s.st[2 * i] / s.st[2 * i + 1] : 0;
-            const D = densify(S, A, n, mean, { grow: Math.max(1000, Math.floor(0.15 * n)), small: 0.01 * extent, big: 0.1 * extent, box, maxN, rnd });
-            ({ S, A, n } = D);
+export async function trainSplats(views, S0, n0, { steps = 3000, extent = 10, maxN = 1e6, box = null, onProgress = () => {}, rnd = Math.random, bg = 0, waits = [3000, 10000, 30000] } = {}) {
+  const lr0 = learningRates(extent), lr = Float32Array.from(lr0), until = Math.floor(0.6 * steps);
+  let saved = { S: S0, A: null, n: n0, t: 0 }, last = { loss: 0, n: n0 }, tries = 0;
+  for (;;) {
+    let g = null, at = 'the start';
+    try {
+      g = await SplatGPU.create(views, { bg });
+      const backward = g.backwardKind;
+      return await guarded(g.device, async () => {
+        g.setSplats(saved.S, saved.n, saved.A);
+        let order = [], loss = 0, lossN = 0;
+        for (let t = saved.t + 1; t <= steps; t++) {
+          at = `step ${t} of ${steps}`;
+          if (!order.length) { order = views.map((_, i) => i); for (let i = order.length - 1; i > 0; i--) { const j = Math.floor(rnd() * (i + 1)); [order[i], order[j]] = [order[j], order[i]]; } }
+          // the centre's rate falls a hundredfold over the run
+          lr[0] = lr[1] = lr[2] = lr0[0] * 0.01 ** (t / steps);
+          await g.step(order.pop(), { t, lr });
+          if (t % 25 === 0 || t === steps) {
+            loss += await g.takeLoss(); lossN++;
+            last = { loss: loss / lossN, n: g.n };
+            loss = 0; lossN = 0;
+            onProgress(t / steps, last);
           }
-          if (reset) { const lo = logit(0.01); for (let i = 0; i < n; i++) if (S[i * SF + 3] > lo) S[i * SF + 3] = lo; }
-          g.setSplats(S, n, A);
+          const grow = t >= 300 && t <= until && t % 100 === 0, reset = t % 1000 === 0 && t <= until;
+          if (grow || reset || t % 100 === 0) {
+            const s = await g.splats();
+            let { S, A, n } = s;
+            if (grow) {
+              const mean = new Float32Array(n);
+              for (let i = 0; i < n; i++) mean[i] = s.st[2 * i + 1] ? s.st[2 * i] / s.st[2 * i + 1] : 0;
+              const D = densify(S, A, n, mean, { grow: Math.max(1000, Math.floor(0.15 * n)), small: 0.01 * extent, big: 0.1 * extent, box, maxN, rnd });
+              ({ S, A, n } = D);
+            }
+            if (reset) { const lo = logit(0.01); for (let i = 0; i < n; i++) if (S[i * SF + 3] > lo) S[i * SF + 3] = lo; }
+            if (grow || reset) g.setSplats(S, n, A);
+            saved = { S, A, n, t };
+            tries = 0;
+          }
         }
+        at = 'the end';
+        const s = await g.splats();
+        return { S: s.S, n: s.n, loss: last.loss, backward };
+      });
+    } catch (e) {
+      if (e.fatal) throw e;
+      // only a stopped GPU or a failed read-back is worth waiting out; anything else would fail again
+      const lost = gpuLoss(), stopped = g?.device?.isLost || /map ?async|lost|destroyed|stopped/i.test(e.message);
+      if (!stopped) throw e;
+      if (tries >= waits.length) {
+        const why = (m) => m.replace(/^the GPU stopped \((.*)\)$/s, '$1'), list = [why(e.message)];
+        if (lost && !list.includes(why(lost.message))) list.push(why(lost.message));
+        throw new Error(`Gaussian splats: the GPU stopped at ${at} (${list.join('; ')}). On a phone, keep the screen on and the app in front while it trains.`);
       }
-      const s = await g.splats();
-      return { S: s.S, n: s.n, loss: last.loss, backward: g.backwardKind };
-    });
-  } finally { g.destroy(); }
+      await new Promise((r) => setTimeout(r, waits[tries++]));
+    } finally { g?.destroy(); }
+  }
 }

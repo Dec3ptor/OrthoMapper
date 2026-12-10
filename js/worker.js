@@ -13,7 +13,7 @@ import { searchBatchGPU } from './gpumatch.js';
 import { denseSteps, denseLevel, denseTile } from './dense.js';
 import { denseLevelGPU } from './gpudense.js';
 import { sweepGPU } from './gpumvs.js';
-import { gpuStatus } from './gpu.js';
+import { gpuStatus, freeGPUCaches } from './gpu.js';
 import { LocalFrame, pxToLonLat, insideFn } from './geo.js';
 import { project, validR2 } from './camera.js';
 import { seamSamples, solveSeams } from './seams.js';
@@ -110,6 +110,7 @@ async function splat({ views, pts, init, side, steps, maxN, extent, box }, progr
   }
   const { S, n } = initSplats(init, init.n);
   let last = 0;
+  freeGPUCaches(); // (what earlier jobs here kept on the GPU)
   const r = await trainSplats(prepared, S, n, { steps, maxN, extent, box, onProgress: (f) => { if (f - last >= 0.01 || f === 1) { last = f; progress(0.03 + 0.97 * f); } } });
   return { result: r, transfer: [r.S.buffer] };
 }

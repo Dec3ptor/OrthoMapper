@@ -2,14 +2,18 @@
 // iPhone, iPad and Mac). One device per worker, made when first needed. Everything that uses it has
 // a CPU version: when the GPU is missing, fails or is lost, the work goes on there.
 
-let devP = null, lostWith = null;
+let devP = null, lostWith = null, losses = 0;
 
 /** Whether this browser offers WebGPU at all (an adapter can still be refused). */
 export function hasWebGPU() { return !!globalThis.navigator?.gpu; }
 
-/** The GPU device, made once (throws when there is none or it was lost). */
+/**
+ * The GPU device, made once (throws when there is none). A lost device (on a phone: the screen
+ * locked or the app went to the background mid-job) is made again when next asked for; after
+ * three losses with nothing read back between them the GPU is left alone.
+ */
 export function gpuDevice() {
-  if (lostWith) return Promise.reject(lostWith);
+  if (lostWith && losses >= 3) return Promise.reject(lostWith);
   devP ||= (async () => {
     const adapter = await navigator.gpu?.requestAdapter({ powerPreference: 'high-performance' });
     if (!adapter) throw new Error('no GPU adapter');
@@ -20,13 +24,19 @@ export function gpuDevice() {
         maxBufferSize: Math.min(A.maxBufferSize, 1 << 30),
       },
     });
-    device.lost.then((info) => { lostWith = new Error(`the GPU stopped (${info.reason || info.message || 'lost'})`); devP = null; });
+    device.lost.then((info) => {
+      device.isLost = true;
+      lostWith = new Error(`the GPU stopped (${info.message || info.reason || 'lost'})`); losses++; devP = null;
+    });
     device.info = adapter.info || {};
     return device;
   })();
   devP.catch(() => { devP = null; });
   return devP;
 }
+
+/** Why the GPU last stopped (an Error), or null. */
+export function gpuLoss() { return lostWith; }
 
 /** What GPU there is, for the options: { ok, name } or { ok: false, why }. */
 export async function gpuStatus() {
@@ -92,8 +102,12 @@ export async function pipelineChecked(device, code, entry) {
  * Buffers kept between jobs of the same size (a worker draws block after block of the same
  * size): get(name, bytes, usage) gives a buffer at least that big, made again only when it grows.
  */
+const allCaches = new Set();
+/** Give back the GPU memory every BufferCache holds (between jobs: they make buffers again as needed). */
+export function freeGPUCaches() { for (const c of allCaches) { c.clear(); if (c.d.isLost) allCaches.delete(c); } }
+
 export class BufferCache {
-  constructor(device) { this.d = device; this.m = new Map(); }
+  constructor(device) { this.d = device; this.m = new Map(); allCaches.add(this); }
   get(name, bytes, usage) {
     bytes = Math.max(16, Math.ceil(bytes / 16) * 16);
     let b = this.m.get(name);
@@ -113,6 +127,7 @@ export async function readBack(device, src, bytes, cache, name = 'read') {
   enc.copyBufferToBuffer(src, 0, rb, 0, Math.ceil(bytes / 4) * 4);
   device.queue.submit([enc.finish()]);
   await rb.mapAsync(GPUMapMode.READ, 0, Math.ceil(bytes / 4) * 4);
+  losses = 0; // the GPU works: a later loss starts the count again
   const out = rb.getMappedRange(0, Math.ceil(bytes / 4) * 4).slice(0);
   rb.unmap();
   return out;
@@ -124,7 +139,9 @@ export async function guarded(device, fn) {
   device.pushErrorScope('validation');
   let res, err = null;
   try { res = await fn(); } catch (e) { err = e; }
-  const v = await device.popErrorScope(), m = await device.popErrorScope();
+  const v = await device.popErrorScope().catch(() => null), m = await device.popErrorScope().catch(() => null);
+  // (a failed read-back says little: what the GPU said first is the cause)
+  if (err && (v || m)) err.message += ` — ${(v || m).message.split('\n')[0]}`;
   if (err) throw err;
   if (v || m) throw new Error((v || m).message.split('\n')[0] || 'GPU error');
   return res;

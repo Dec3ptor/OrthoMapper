@@ -13,7 +13,7 @@ import { initAreaDraw } from './areadraw.js';
 import { geojsonArea } from './aoi.js';
 import { readAreaFile } from './mission/wpml.js';
 import { initViewer3d } from './viewer3d.js';
-import { dropModel, resolveMethod, fullCloud } from './model3d.js';
+import { dropModel, resolveMethod, fullCloud, stayAwake } from './model3d.js';
 
 const L = window.L;
 const $ = (id) => document.getElementById(id);
@@ -34,7 +34,7 @@ L.control.scale({ imperial: false, maxWidth: 160 }).addTo(map);
 const logLines = [];
 const CRUMB = 'om.buildRunning', LOWMEM = 'om.lowMem', PROC = 'om.processing'; // see crumbCheck
 // shown in each build's log and in the report after a crash, to tell which version of the app ran
-const APP_VERSION = '2026-12-10d';
+const APP_VERSION = '2026-12-10e';
 let project = newProject();
 let viewer3d = null; // the 3D view (set up further down)
 let preset = localStorage.getItem('om.preset') || 'high';
@@ -695,7 +695,7 @@ async function build() {
   crumbStart('build');
   addLog(`${PRESETS[preset].label} build, app version ${APP_VERSION}${project.lowMem ? ', low-memory mode' : ''}.`);
   let ok = false;
-  const t0 = performance.now();
+  const t0 = performance.now(), awake = stayAwake(); // (a phone that locks itself stops the GPU work)
   try {
     const P = PRESETS[preset];
     const needPrep = enabledImages(project.ds).some((im) => project.prep.get(im.id)?.matchSize !== P.matchSize);
@@ -720,7 +720,7 @@ async function build() {
     addLog(`Done in ${fmt((performance.now() - t0) / 1000)} s.`, 'ok');
     toast('Map ready. Zoom in to check the detail.');
     ok = true;
-  } catch (e) { report(e); } finally { crumbEnd(ok); setBusy(false); }
+  } catch (e) { report(e); } finally { awake(); crumbEnd(ok); setBusy(false); }
 }
 
 // While a map is drawn only its three finest zoom levels exist (the overviews come at the end).

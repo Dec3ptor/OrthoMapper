@@ -302,6 +302,11 @@ not a surface, and nothing new is seen (the side no photo saw stays empty or blu
 - It needs WebGPU (Chrome and Edge, Safari 26 on iPhone, iPad and Mac) and a real GPU: it takes a
   few minutes on a computer's GPU, longer on a phone. A software GPU is far too slow (it can be
   tried by setting *Processing* to *GPU*).
+- On a phone, keep the screen on and the app in front while it trains: the browser stops a page's
+  GPU work when it goes to the background or the phone locks. The app asks the phone to keep the
+  screen on while it builds and trains, keeps a copy of the splats every 100 steps, and if the GPU
+  stops anyway it waits, takes the GPU again and carries on from that copy (up to three tries in a
+  row); after that the message says at which step it stopped and why.
 - The splats are made once and kept (as the model) until the map or the area changes. The 3D view
   sorts them furthest first each time it turns, which a phone does for a few hundred thousand.
 - *Gaussian splats* under the exports downloads them as the standard splat `.ply` (as the original

@@ -401,8 +401,31 @@ async function trainModel(project, detail, onProgress) {
   onProgress('Training the Gaussian splats', 0);
   const t0 = performance.now();
   const mem = (init.n * 60 + maxN * SF_BYTES * 4 + views.length * side * side * 1.5) / MB + 100;
-  const res = await project.pool.run('splat', { views, pts: init, init, side, steps, maxN, extent, box }, [], frac((p) => onProgress('Training the Gaussian splats', p)), mem);
+  // (the screen kept on: a phone that locks itself stops the page's GPU work)
+  const awake = stayAwake();
+  let res;
+  try {
+    res = await project.pool.run('splat', { views, pts: init, init, side, steps, maxN, extent, box }, [], frac((p) => onProgress('Training the Gaussian splats', p)), mem);
+  } finally { awake(); }
   project.log?.(`Gaussian splats: ${res.n.toLocaleString('en-GB')} from ${ims.length} photos, ${steps} steps, mean difference ${(res.loss * 100).toFixed(1)}%, in ${((performance.now() - t0) / 1000).toFixed(0)} s${res.backward === 'reduce' ? ' (by the slower way: this GPU refused the quicker one)' : ''}.`);
   return res;
 }
 const SF_BYTES = 64;
+
+/**
+ * Keep the screen on (the Screen Wake Lock) until the function returned is called; taken again when
+ * the page comes back to the front (the browser lets it go when the page is hidden). Where there is
+ * no wake lock, or it is refused (low battery), nothing happens.
+ */
+export function stayAwake() {
+  if (typeof navigator === 'undefined' || !navigator.wakeLock || typeof document === 'undefined') return () => {};
+  let lock = null, done = false;
+  const take = async () => {
+    if (done || document.hidden || (lock && !lock.released)) return;
+    try { lock = await navigator.wakeLock.request('screen'); if (done) lock.release().catch(() => {}); } catch { /* (refused) */ }
+  };
+  const onShow = () => { if (!document.hidden) take(); };
+  document.addEventListener('visibilitychange', onShow);
+  take();
+  return () => { done = true; document.removeEventListener('visibilitychange', onShow); lock?.release().catch(() => {}); };
+}
