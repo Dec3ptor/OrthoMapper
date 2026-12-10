@@ -667,12 +667,12 @@ const groups = (n) => { const g = Math.max(1, Math.ceil(n / 256)); return g <= 6
  * img: Uint32Array (RGBA8 per pixel, alpha 255 where the scene is, 0 elsewhere) }].
  */
 export class SplatGPU {
-  static async create(views, { bg = 0, backward = null, raster = 'shared', sort = 'gpu' } = {}) {
+  static async create(views, { bg = 0, backward = null, raster = 'shared', sort = 'gpu', maxN = Infinity } = {}) {
     const device = await gpuDevice();
     const g = new SplatGPU();
     g.device = device; g.views = views; g.bg = bg;
     // the programs first, one at a time (each checked: a refusal names the step and the reason)
-    g.raster = raster; g.sortMode = sort;
+    g.raster = raster; g.sortMode = sort; g.maxN = maxN;
     const want = [['project', PROJECT], ['emit', EMIT], ['pad', EMIT], ['sortLocal', SORT], ['sortStep', SORT], ['sortMerge', SORT], ['ranges', RANGES], ['forward', raster === 'simple' ? RASTER3 : RASTER], ['update', UPDATE]];
     g.p = {};
     const bad = [];
@@ -705,7 +705,8 @@ export class SplatGPU {
     const d = this.device;
     if (n > this.ncap) {
       for (const b of [this.S, this.M, this.PJ, this.TL, this.G, this.ST, this.GR]) b?.destroy();
-      const c = Math.ceil(n * 1.3) + 1024;
+      // (room to grow, but never past the most there can be)
+      const c = Math.min(Math.ceil(n * 1.3), Math.max(n, this.maxN || Infinity)) + 1024;
       this.ncap = c;
       this.S = d.createBuffer({ size: c * SF * 4, usage: STOR() });
       this.M = d.createBuffer({ size: c * SF * 8, usage: STOR() });
@@ -713,7 +714,7 @@ export class SplatGPU {
       this.TL = d.createBuffer({ size: c * 16, usage: STOR() });
       this.G = d.createBuffer({ size: c * 80, usage: STOR() });
       this.ST = d.createBuffer({ size: c * 8, usage: STOR() });
-      this.GR = d.createBuffer({ size: c * SF * 4, usage: STOR() });
+      this.GR = null; // (the gradients kept: only when a step asks, mode 1)
       this.binds = null;
     }
     this.n = n;
@@ -748,7 +749,7 @@ export class SplatGPU {
       ranges: this.K && B(p.ranges, [this.u, this.K, this.rg]),
       forward: this.K && B(p.forward, [this.u, this.PJ, this.V, this.rg, this.img, this.px, this.cnt]),
       backward: this.K && B(p.backward, { 0: this.u, 1: this.PJ, 2: this.V, 3: this.rg, 5: this.px, 7: this.G }),
-      update: B(p.update, [this.u, this.S, this.M, this.PJ, this.G, this.ST, this.GR]),
+      update: B(p.update, [this.u, this.S, this.M, this.PJ, this.G, this.ST, this.GR || (this.noGR ||= d.createBuffer({ size: 64, usage: STOR() }))]),
     };
     return this.binds;
   }
@@ -782,6 +783,7 @@ export class SplatGPU {
    */
   async step(v, { t = 1, lr = null, mode = 0 } = {}) {
     const d = this.device, { cam, img } = this.views[v], n = this.n;
+    if (mode === 1 && !this.GR) { this.GR = d.createBuffer({ size: this.ncap * SF * 4, usage: STOR() }); this.binds = null; }
     if (this.imgView !== v) { d.queue.writeBuffer(this.img, 0, img.buffer, img.byteOffset, cam.w * cam.h * 4); this.imgView = v; }
     this.writeUniform(v, { t, lr, mode });
     // watched steps (each try's first; a careful try's first three): each part waited for, so a
@@ -918,7 +920,7 @@ export class SplatGPU {
   }
 
   destroy() {
-    for (const b of [this.S, this.M, this.PJ, this.TL, this.G, this.ST, this.GR, this.K, this.V, this.img, this.px, this.rg, this.cnt, this.u]) b?.destroy();
+    for (const b of [this.S, this.M, this.PJ, this.TL, this.G, this.ST, this.GR, this.noGR, this.K, this.V, this.img, this.px, this.rg, this.cnt, this.u]) b?.destroy();
     for (const e of this.sortU.values()) e.buf.destroy();
     this.rb?.clear();
   }
@@ -941,7 +943,8 @@ class MiniCache {
 
 /**
  * Train: steps over the views in random order, growing and pruning every 100 steps from step 300 to
- * 60% of the way (at most maxN splats), opacities lowered every 1000 steps (so clutter fades and
+ * 60% of the way (at most maxN splats), opacities lowered every 1000 steps (3000 in runs of 6000
+ * or more, as the paper; so clutter fades and
  * goes). extent: the scene's size (metres, for the centre's learning rate and what counts as small
  * and big); box: [x0, y0, z0, x1, y1, z1] splats must stay in. onProgress(fraction, { loss, n }).
  * The splats are read back every 100 steps: when the GPU stops (on a phone: the screen locked or the
@@ -963,7 +966,7 @@ export async function trainSplats(views, S0, n0, { steps = 3000, extent = 10, ma
     let g = null, at = 'the start';
     const from = saved.t;
     try {
-      g = await SplatGPU.create(views, { bg, backward: how.backward, raster: how.raster, sort: how.sort });
+      g = await SplatGPU.create(views, { bg, backward: how.backward, raster: how.raster, sort: how.sort, maxN });
       g.careful = how.careful; g.watch = how.careful ? 3 : 1;
       const backward = g.backwardKind;
       return await guarded(g.device, async () => {
@@ -974,14 +977,18 @@ export async function trainSplats(views, S0, n0, { steps = 3000, extent = 10, ma
           if (!order.length) { order = views.map((_, i) => i); for (let i = order.length - 1; i > 0; i--) { const j = Math.floor(rnd() * (i + 1)); [order[i], order[j]] = [order[j], order[i]]; } }
           // the centre's rate falls a hundredfold over the run
           lr[0] = lr[1] = lr[2] = lr0[0] * 0.01 ** (t / steps);
-          await g.step(order.pop(), { t, lr });
+          const v = order.pop(), next = order.length ? order[order.length - 1] : -1;
+          // (photos kept as JPEGs: this one made whole, and the next one while the GPU works)
+          if (views[v].load) await views[v].load();
+          if (next >= 0 && views[next].load) views[next].load().catch(() => {});
+          await g.step(v, { t, lr });
           if (t % 25 === 0 || t === steps) {
             loss += await g.takeLoss(); lossN++;
             last = { loss: loss / lossN, n: g.n };
             loss = 0; lossN = 0;
             onProgress(t / steps, last);
           }
-          const grow = t >= 300 && t <= until && t % 100 === 0, reset = t % 1000 === 0 && t <= until;
+          const grow = t >= 300 && t <= until && t % 100 === 0, reset = t % (steps >= 6000 ? 3000 : 1000) === 0 && t <= until;
           if (grow || reset || t % 100 === 0) {
             const s = await g.splats();
             let { S, A, n } = s;

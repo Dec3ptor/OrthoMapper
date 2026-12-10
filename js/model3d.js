@@ -350,12 +350,17 @@ export function modelPoints(project, origin, maxN = 3e6, cloud = null) {
   return { pos, col, n, dense: false, cell: 0.5 };
 }
 
-/** Gaussian splats' settings by detail: photo size (long side), training steps, most splats. */
+/**
+ * Gaussian splats' quality: the photos' size to learn from (long side, px), training steps and most
+ * splats; `phone` the same on a phone or in low-memory mode. Finer: sharper close up, but slower.
+ */
 export const SPLATS = {
-  low: { side: 640, steps: 1500, maxN: 2.5e5 },
-  medium: { side: 960, steps: 3000, maxN: 7.5e5 },
-  high: { side: 1280, steps: 6000, maxN: 2e6 },
+  standard: { label: 'Standard', side: 1280, steps: 3000, maxN: 7.5e5, phone: { side: 960, steps: 3000, maxN: 3e5 } },
+  fine: { label: 'Fine', side: 2000, steps: 7000, maxN: 2e6, phone: { side: 1440, steps: 6000, maxN: 5e5 } },
+  finest: { label: 'Finest', side: 2800, steps: 12000, maxN: 3.5e6, phone: { side: 1800, steps: 10000, maxN: 8e5 } },
 };
+// (the photos kept as they are in memory up to this; past it, as JPEGs, made whole when used)
+const PHOTO_BUDGET = { phone: 160 * MB, other: 1024 * MB };
 
 /**
  * Gaussian splats of the scene (splat.js, trained on the GPU in a worker, gpusplat.js): from full
@@ -363,24 +368,30 @@ export const SPLATS = {
  * the processing option asks for the GPU: it is very slow). Returns { S (SF floats a splat, local
  * metres), n, loss }. onProgress(what, fraction).
  */
-export function splatModel(project, detail = 'medium', onProgress = () => {}) {
+export function splatModel(project, quality = 'standard', onProgress = () => {}) {
+  if (!SPLATS[quality]) quality = 'standard';
   // (one training at a time: a second ask, from the view or a download, waits for the first)
   const c = project.cache3d?.splatRun;
-  if (c && c.r === project.recon && c.detail === detail) { c.listeners.add(onProgress); return c.p; }
-  const run = { r: project.recon, detail, listeners: new Set([onProgress]) };
-  run.p = trainModel(project, detail, (what, f) => { for (const fn of run.listeners) fn(what, f); });
+  if (c && c.r === project.recon && c.quality === quality) { c.listeners.add(onProgress); return c.p; }
+  const run = { r: project.recon, quality, listeners: new Set([onProgress]) };
+  // (another quality asked for while one trains: after it, never two at once)
+  const before = c?.p ? c.p.catch(() => {}) : Promise.resolve();
+  run.p = before.then(() => trainModel(project, quality, (what, f) => { for (const fn of run.listeners) fn(what, f); }));
   (project.cache3d ||= {}).splatRun = run;
   run.p.catch(() => { if (project.cache3d?.splatRun === run) project.cache3d.splatRun = null; });
   return run.p;
 }
 
-async function trainModel(project, detail, onProgress) {
+async function trainModel(project, quality, onProgress) {
   const st = await project.gpuStatus();
   if (!st.ok) throw new Error(`Gaussian splats need a graphics processor through WebGPU (${st.why}); it is in Chrome and Edge, and Safari 26 on iPhone, iPad and Mac`);
   if (st.software && project.processing !== 'gpu') throw new Error('Gaussian splats need a graphics processor, and this browser offers only a software one (too slow); set Processing to GPU in the options to try anyway');
-  const cloud = await fullCloud(project, detail, onProgress);
-  const small = project.mobile || project.lowMem, D = SPLATS[detail] || SPLATS.medium;
-  const side = small ? Math.min(720, D.side) : D.side, steps = project.splatSteps || (small ? Math.min(2000, D.steps) : D.steps), maxN = small ? Math.min(3e5, D.maxN) : D.maxN;
+  const small = project.mobile || project.lowMem, Q = SPLATS[quality] || SPLATS.standard, D = small ? Q.phone : Q;
+  // (the first splats come from full 3D's points: those made already, else a medium cloud; the
+  // training adds the rest)
+  const cc = project.cache3d?.cloud, ak = '|' + areaKey(project.areaENU?.() || null);
+  const cloud = cc && cc.r === project.recon && cc.key.endsWith(ak) ? cc.cloud : await fullCloud(project, 'medium', onProgress);
+  const side = D.side, steps = project.splatSteps || D.steps, maxN = D.maxN, budget = project.splatBudget ?? (small ? PHOTO_BUDGET.phone : PHOTO_BUDGET.other);
   const ims = photos3D(project), ds = project.ds;
   const views = ims.map((im) => ({ file: project.files.get(im.id), K: ds.cameras[im.cam].K, R: im.R, C: im.C }));
   // the scene's size: how far the cameras are spread (or the points, for one spot)
@@ -394,20 +405,21 @@ async function trainModel(project, detail, onProgress) {
   const box = [b[0] - m, b[1] - m, b[2] - m, b[3] + m, b[4] + m, b[5] + m];
   const extent = Math.max(1.1 * spread, diag / 2, 1);
   // the first splats: an even share of the points
-  const first = Math.min(cloud.n, Math.floor(maxN / 3), small ? 1.5e5 : 4e5), init = shareOf(cloud, first);
+  const first = Math.min(cloud.n, Math.floor(maxN / 3)), init = shareOf(cloud, first);
   const step = cloud.n / init.n, rgb = new Uint8Array(3 * init.n);
   for (let k = 0; k < init.n; k++) rgb.set(cloud.rgb.subarray(3 * Math.floor(k * step), 3 * Math.floor(k * step) + 3), 3 * k);
   init.rgb = rgb; init.spacing = cloud.spacing;
   onProgress('Training the Gaussian splats', 0);
   const t0 = performance.now();
-  const mem = (init.n * 60 + maxN * SF_BYTES * 4 + views.length * side * side * 1.5) / MB + 100;
+  const photos = views.length * side * side * 0.75 * 4;
+  const mem = (init.n * 60 + maxN * SF_BYTES * 4 + Math.min(photos, budget) + views.length * side * side * 0.15) / MB + 100;
   // (the screen kept on: a phone that locks itself stops the page's GPU work)
   const awake = stayAwake();
   let res;
   try {
-    res = await project.pool.run('splat', { views, pts: init, init, side, steps, maxN, extent, box }, [], frac((p) => onProgress('Training the Gaussian splats', p)), mem);
+    res = await project.pool.run('splat', { views, pts: init, init, side, steps, maxN, extent, box, budget }, [], frac((p) => onProgress(`Training the Gaussian splats (${Q.label.toLowerCase()})`, p)), mem);
   } finally { awake(); }
-  project.log?.(`Gaussian splats: ${res.n.toLocaleString('en-GB')} from ${ims.length} photos, ${steps} steps, mean difference ${(res.loss * 100).toFixed(1)}%, in ${((performance.now() - t0) / 1000).toFixed(0)} s${res.note ? ` (${res.note})` : res.backward === 'reduce' ? ' (by the slower way: this GPU refused the quicker one)' : ''}.`);
+  project.log?.(`Gaussian splats (${Q.label.toLowerCase()}): ${res.n.toLocaleString('en-GB')} from ${ims.length} photos at ${res.side || side} px, ${steps} steps, mean difference ${(res.loss * 100).toFixed(1)}%, in ${((performance.now() - t0) / 1000).toFixed(0)} s${res.note ? ` (${res.note})` : res.backward === 'reduce' ? ' (by the slower way: this GPU refused the quicker one)' : ''}.`);
   return res;
 }
 const SF_BYTES = 64;

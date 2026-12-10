@@ -95,24 +95,73 @@ async function depth3d({ ref, nbs, halve = 0, dmin, dmax, zlo, zhi, minScore, ma
  * Gaussian splats (splat.js, gpusplat.js): each photo scaled to at most `side` pixels, undistorted
  * and masked to where the points are, the first splats from the points, then training on the GPU.
  */
-async function splat({ views, pts, init, side, steps, maxN, extent, box }, progress) {
+async function splat({ views, pts, init, side, steps, maxN, extent, box, budget = Infinity }, progress) {
+  // the photos as they are while all fit the budget; else each kept as a JPEG and its mask, made
+  // whole when its turn comes (the last ones used kept, up to the budget)
+  const Ks = views.map((v) => scaleIntrinsics(v.K, Math.min(1, side / Math.max(v.K.w, v.K.h))));
+  const store = Ks.reduce((a, K) => a + K.w * K.h * 4, 0) > budget ? new PhotoStore(budget) : null;
   const prepared = [];
-  for (const v of views) {
-    const s = Math.min(1, side / Math.max(v.K.w, v.K.h)), K = scaleIntrinsics(v.K, s), w = K.w, h = K.h;
+  for (let i = 0; i < views.length; i++) {
+    const v = views[i], K = Ks[i], w = K.w, h = K.h;
     const bmp = await createImageBitmap(v.file, { resizeWidth: w, resizeHeight: h, resizeQuality: 'high', colorSpaceConversion: 'none', premultiplyAlpha: 'none' });
     const [c, ctx] = canvas2d(w, h);
     ctx.drawImage(bmp, 0, 0);
     bmp.close();
     const rgba = ctx.getImageData(0, 0, w, h).data;
     freeCanvas(c);
-    prepared.push({ cam: { f: K.f, cx: K.cx, cy: K.cy, w, h, R: v.R, C: v.C }, img: prepareView(rgba, w, h, K, v.R, v.C, pts) });
+    const view = { cam: { f: K.f, cx: K.cx, cy: K.cy, w, h, R: v.R, C: v.C }, img: prepareView(rgba, w, h, K, v.R, v.C, pts) };
+    if (store) await store.pack(view);
+    prepared.push(view);
     progress((0.03 * prepared.length) / views.length);
   }
   const { S, n } = initSplats(init, init.n);
   let last = 0;
   freeGPUCaches(); // (what earlier jobs here kept on the GPU)
   const r = await trainSplats(prepared, S, n, { steps, maxN, extent, box, onProgress: (f) => { if (f - last >= 0.01 || f === 1) { last = f; progress(0.03 + 0.97 * f); } } });
+  r.side = Math.max(...Ks.map((K) => Math.max(K.w, K.h)));
   return { result: r, transfer: [r.S.buffer] };
+}
+
+/**
+ * Photos for the splats kept small: each as a JPEG (the colour) and a bit a pixel (where the scene
+ * is), made whole (view.img) by view.load(), the last ones used kept up to `budget` bytes.
+ */
+class PhotoStore {
+  constructor(budget) { this.budget = budget; this.used = 0; this.live = []; }
+
+  async pack(view) {
+    const { w, h } = view.cam, img = view.img, N = w * h, mask = new Uint8Array((N + 7) >> 3);
+    for (let q = 0; q < N; q++) { if (img[q] >>> 24) mask[q >> 3] |= 1 << (q & 7); img[q] |= 0xff000000; }
+    const [c, ctx] = canvas2d(w, h);
+    try {
+      ctx.putImageData(new ImageData(new Uint8ClampedArray(img.buffer, img.byteOffset, N * 4), w, h), 0, 0);
+      view.jpeg = await c.convertToBlob({ type: 'image/jpeg', quality: 0.92 });
+    } catch {
+      // (no JPEG here: kept as it is)
+      for (let q = 0; q < N; q++) if (!(mask[q >> 3] & (1 << (q & 7)))) img[q] &= 0x00ffffff;
+      return;
+    } finally { freeCanvas(c); }
+    view.mask = mask; view.img = null;
+    view.load = () => this.load(view);
+  }
+
+  async load(view) {
+    if (view.img) { const i = this.live.indexOf(view); if (i >= 0) { this.live.splice(i, 1); this.live.push(view); } return; }
+    view.loading ||= (async () => {
+      const { w, h } = view.cam, N = w * h, m = view.mask;
+      const bmp = await createImageBitmap(view.jpeg, { colorSpaceConversion: 'none', premultiplyAlpha: 'none' });
+      const [c, ctx] = canvas2d(w, h);
+      ctx.drawImage(bmp, 0, 0);
+      bmp.close();
+      const img = new Uint32Array(ctx.getImageData(0, 0, w, h).data.buffer);
+      freeCanvas(c);
+      for (let q = 0; q < N; q++) if (!(m[q >> 3] & (1 << (q & 7)))) img[q] &= 0x00ffffff;
+      view.img = img; this.used += N * 4; this.live.push(view);
+      // (the oldest let go; never the last two, one of which may be on its way to the GPU)
+      while (this.used > this.budget && this.live.length > 2) { const o = this.live.shift(); this.used -= o.cam.w * o.cam.h * 4; o.img = null; }
+    })().finally(() => { view.loading = null; });
+    return view.loading;
+  }
 }
 
 self.onmessage = async (e) => {

@@ -179,7 +179,7 @@ function mul(a, b) {
  * project; detail: { get(), set(v) } the shared mesh detail setting; onDownload(): the 3D model
  * download (the panel's format and detail).
  */
-export function initViewer3d({ els, getProject, detail, method, onDownload, report, fmt }) {
+export function initViewer3d({ els, getProject, detail, method, splatQuality = { get: () => 'standard', set() {} }, onDownload, report, fmt }) {
   const $ = (id) => els.root.querySelector('#' + id);
   const canvas = $('v3Canvas'), status = $('v3Status'), msg = $('v3Msg');
   // the copy-mode canvas, under the WebGPU one (which still takes the touches)
@@ -365,11 +365,11 @@ export function initViewer3d({ els, getProject, detail, method, onDownload, repo
   let splatting = null;
   function loadSplats() {
     if (!model || G?.splats || splatting) return;
-    const project = getProject(), g = G, origin = model.origin;
+    const project = getProject(), g = G, origin = model.origin, quality = splatQuality.get();
     setStatus('Training the Gaussian splats…');
-    splatting = splatModel(project, detail.get(), (what, p) => { if (view.show === 'splats') setStatus(`${what}… ${Math.round(p * 100)}%`); })
+    splatting = splatModel(project, quality, (what, p) => { if (view.show === 'splats') setStatus(`${what}… ${Math.round(p * 100)}%`); })
       .then((sp) => {
-        if (!dev || G !== g || model?.origin !== origin) return;
+        if (!dev || G !== g || model?.origin !== origin || quality !== splatQuality.get()) return;
         const D = splatData(sp.S, sp.n, origin), ord = new Uint32Array(Math.max(4, sp.n));
         const sb = buffer(D, GPUBufferUsage.STORAGE), ob = buffer(ord, GPUBufferUsage.STORAGE);
         G.splats = { sb, ob, n: sp.n, D, ord, key: '', loss: sp.loss, bind: dev.createBindGroup({ layout: pipes.sLayout, entries: [{ binding: 0, resource: { buffer: sbuf } }, { binding: 1, resource: { buffer: sb } }, { binding: 2, resource: { buffer: ob } }] }) };
@@ -379,7 +379,11 @@ export function initViewer3d({ els, getProject, detail, method, onDownload, repo
         if (view.show === 'splats') { showBtns.forEach((x) => x.classList.toggle('on', x.dataset.v3show === 'mesh')); view.show = 'mesh'; describe(); draw(); }
         report(e);
       })
-      .finally(() => { splatting = null; });
+      .finally(() => {
+        splatting = null;
+        // (the quality changed while it trained: now the one asked for)
+        if (open && view.show === 'splats' && G === g && !G?.splats && quality !== splatQuality.get()) loadSplats();
+      });
   }
 
   function describe() {
@@ -597,6 +601,11 @@ export function initViewer3d({ els, getProject, detail, method, onDownload, repo
   $('v3Colour').addEventListener('change', (e) => { view.colour = e.target.value; draw(); });
   $('v3Exag').addEventListener('input', (e) => { view.exag = +e.target.value; $('v3ExagVal').textContent = `×${view.exag}`; draw(); });
   $('v3Detail').addEventListener('change', (e) => { detail.set(e.target.value); if (open && dev) load(); });
+  $('v3Splat').addEventListener('change', (e) => {
+    splatQuality.set(e.target.value);
+    if (G?.splats) { G.splats.sb.destroy(); G.splats.ob.destroy(); G.splats = null; }
+    if (open && dev && view.show === 'splats' && model && G) { loadSplats(); describe(); draw(); }
+  });
   $('v3Method').addEventListener('change', (e) => {
     method.set(e.target.value);
     const p = getProject(), many = !!p?.recon?.dense || resolveMethod(p, e.target.value) === 'full';
@@ -618,6 +627,7 @@ export function initViewer3d({ els, getProject, detail, method, onDownload, repo
     $('v3Close').focus({ preventScroll: true });
     showMsg('');
     $('v3Detail').value = detail.get();
+    $('v3Splat').value = splatQuality.get();
     $('v3Method').value = method.get();
     const hasDense = !!project.recon.dense || resolveMethod(project, method.get()) === 'full';
     showBtns.forEach((b) => { if (b.dataset.v3show === 'points') b.textContent = hasDense ? 'Points' : 'Tie points'; });

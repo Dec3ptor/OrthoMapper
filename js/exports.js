@@ -366,11 +366,11 @@ export async function exportMesh(project, { format = 'glb', detail = 'medium', m
  * UTM metres less a whole-metre offset (as the 3D model), z up: the splats turned and scaled with the
  * grid there. onProgress(what, fraction).
  */
-export async function exportSplats(project, { detail = 'medium' } = {}, onProgress = () => {}) {
+export async function exportSplats(project, { quality = 'standard' } = {}, onProgress = () => {}) {
   const r = project.recon, ds = project.ds;
   const frame = new LocalFrame(ds.frame.lat0, ds.frame.lon0, ds.frame.h0);
   const zone = utmZone(frame.lat0, frame.lon0), south = frame.lat0 < 0, abs = !!r.gcp?.transform, epsg = utmEpsg(zone, south);
-  const { S, n } = await splatModel(project, detail, onProgress);
+  const { S, n } = await splatModel(project, quality, onProgress);
   onProgress('Writing the file', 0);
   let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
   for (let i = 0; i < n; i++) { const x = S[i * SF], y = S[i * SF + 1]; if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }

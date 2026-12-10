@@ -34,7 +34,7 @@ L.control.scale({ imperial: false, maxWidth: 160 }).addTo(map);
 const logLines = [];
 const CRUMB = 'om.buildRunning', LOWMEM = 'om.lowMem', PROC = 'om.processing'; // see crumbCheck
 // shown in each build's log and in the report after a crash, to tell which version of the app ran
-const APP_VERSION = '2026-12-10h';
+const APP_VERSION = '2026-12-10i';
 let project = newProject();
 let viewer3d = null; // the 3D view (set up further down)
 let preset = localStorage.getItem('om.preset') || 'high';
@@ -1348,7 +1348,7 @@ async function runExport(kind, say) {
     msg = `3D model (${FORMAT3D[r.format]}${r.format === 'obj' ? ', zip' : ''}, ${r.kind === 'full' ? 'full 3D' : 'height map'}): ${fmt(r.nt)} triangles ${r.kind === 'full' ? 'from' : 'on'} a ${fmt(r.step * 100)} cm ${r.kind === 'full' ? 'voxel grid' : 'grid'}, ${fmt(r.size / 1048576, 1)} MB${r.tex ? `, texture ${fmt(r.tex[0])} × ${fmt(r.tex[1])} px` : ''}${r.base != null ? `, a closed solid on a base at ${fmt(r.base, 1)} m` : ''}. Coordinates: UTM zone ${r.zone}${r.south ? 'S' : 'N'} (EPSG:${r.epsg}) less ${r.offset[0]} E, ${r.offset[1]} N, noted in the file; ${r.abs ? 'heights in the height system of your control points' : 'heights relative to take-off'}.`;
   }
   if (kind === 'splats') {
-    const r = await X.exportSplats(project, { detail: $('meshDetail').value }, (what, f) => say(`${what}… ${Math.round(f * 100)}%`));
+    const r = await X.exportSplats(project, { quality: $('splatQuality').value }, (what, f) => say(`${what}… ${Math.round(f * 100)}%`));
     msg = `Gaussian splats (.ply, for splat viewers and editors): ${fmt(r.n)} splats, ${fmt(r.size / 1048576, 1)} MB. Coordinates: UTM zone ${r.zone}${r.south ? 'S' : 'N'} (EPSG:${r.epsg}) less ${r.offset[0]} E, ${r.offset[1]} N, noted in the file, z up.`;
   }
   if (kind === 'tiles') { const r = await X.exportTiles(project); msg = `${fmt(r.count)} tiles, ${fmt(r.size / 1048576, 1)} MB.`; }
@@ -1369,15 +1369,17 @@ document.querySelectorAll('[data-export]').forEach((btn) => btn.addEventListener
 
 // the 3D model and point cloud choices, kept between visits
 const EXPORT3D = 'om.export3d';
-try { const o = JSON.parse(localStorage.getItem(EXPORT3D) || '{}'); for (const id of ['meshFormat', 'meshMethod', 'meshDetail', 'cloudFormat']) if (o[id] && [...$(id).options].some((op) => op.value === o[id])) $(id).value = o[id]; } catch {}
-const save3d = () => { try { localStorage.setItem(EXPORT3D, JSON.stringify({ meshFormat: $('meshFormat').value, meshMethod: $('meshMethod').value, meshDetail: $('meshDetail').value, cloudFormat: $('cloudFormat').value })); } catch {} };
-for (const id of ['meshFormat', 'meshMethod', 'meshDetail', 'cloudFormat']) $(id).addEventListener('change', save3d);
+const KEPT3D = ['meshFormat', 'meshMethod', 'meshDetail', 'splatQuality', 'cloudFormat'];
+try { const o = JSON.parse(localStorage.getItem(EXPORT3D) || '{}'); for (const id of KEPT3D) if (o[id] && [...$(id).options].some((op) => op.value === o[id])) $(id).value = o[id]; } catch {}
+const save3d = () => { try { localStorage.setItem(EXPORT3D, JSON.stringify(Object.fromEntries(KEPT3D.map((id) => [id, $(id).value])))); } catch {} };
+for (const id of KEPT3D) $(id).addEventListener('change', save3d);
 
 // ---------------- 3D view ----------------
 viewer3d = initViewer3d({
   els: { root: $('view3d') }, getProject: () => project, fmt, report,
   detail: { get: () => $('meshDetail').value, set: (v) => { $('meshDetail').value = v; save3d(); } },
   method: { get: () => $('meshMethod').value, set: (v) => { $('meshMethod').value = v; save3d(); } },
+  splatQuality: { get: () => $('splatQuality').value, set: (v) => { $('splatQuality').value = v; save3d(); } },
   onDownload: async (say) => {
     if (busy) return;
     setBusy(true);

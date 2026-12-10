@@ -297,8 +297,16 @@ not a surface, and nothing new is seen (the side no photo saw stays empty or blu
   the splats drawn from its camera, and every splat is moved, resized, turned, faded and recoloured
   a little to make the difference smaller. Every 100 steps the splats the photos pull at most are
   copied (small ones) or split in two (big ones), and nearly clear ones go; every 1000 steps all are
-  faded, so that clutter fades away. *Low* 1500 steps and up to 250,000 splats, *Medium* 3000 and
-  750,000, *High* 6000 and 2 million; on a phone at most 720 px, 2000 steps and 300,000 splats.
+  faded (every 3000 in long runs), so that clutter fades away.
+- *Splats* in the 3D view (and *Gaussian splats quality* by the downloads) sets how sharp they are
+  close up: a splat can be no sharper than the photos it learns from, and fine detail needs many
+  splats. On a computer *Standard* learns from the photos at 1280 px with 3000 steps and up to
+  750,000 splats, *Fine* 2000 px, 7000 steps and 2 million, *Finest* 2800 px, 12,000 steps and 3.5
+  million; on a phone 960 px, 3000 and 300,000, 1440 px, 6000 and 500,000, and 1800 px, 10,000 and
+  800,000. Fine takes about 5 times as long as Standard, Finest 10 to 20 times. For the most detail
+  in one place, draw the area to map first: the same splats then cover less ground. The photos are
+  kept in memory as they are when they fit (160 MB on a phone, 1 GB otherwise); past that, each is
+  kept as a JPEG and made whole when its turn comes.
 - It needs WebGPU (Chrome and Edge, Safari 26 on iPhone, iPad and Mac) and a real GPU: it takes a
   few minutes on a computer's GPU, longer on a phone. A software GPU is far too slow (it can be
   tried by setting *Processing* to *GPU*).
