@@ -239,6 +239,20 @@ export async function fullSolid(project, detail = 'medium', onProgress = () => {
 }
 
 /**
+ * drawImage of part of an image, with the part cut back to the image (and the place it goes cut in
+ * the same proportion), as the canvas standard says. Safari draws nothing at all when the part
+ * reaches past an ImageBitmap's edge, as a piece of the atlas near a photo's edge (with its margin)
+ * can.
+ */
+export function drawClipped(g, img, sx, sy, sw, sh, dx, dy, dw, dh) {
+  if (!(sw > 0 && sh > 0 && dw > 0 && dh > 0)) return;
+  const kx = dw / sw, ky = dh / sh;
+  const x0 = Math.max(0, sx), y0 = Math.max(0, sy), x1 = Math.min(img.width, sx + sw), y1 = Math.min(img.height, sy + sh);
+  if (x1 <= x0 || y1 <= y0) return;
+  g.drawImage(img, x0, y0, x1 - x0, y1 - y0, dx + (x0 - sx) * kx, dy + (y0 - sy) * ky, (x1 - x0) * kx, (y1 - y0) * ky);
+}
+
+/**
  * Full 3D's texture: which photos see each triangle (the workers share the photos), the atlas plan
  * (a worker), then the atlas drawn from the photos here. Returns { mesh (with uv: its vertices are
  * copied where pieces meet), canvas, w, h }.
@@ -272,7 +286,7 @@ export async function fullTexture(project, mesh, { side }, onProgress = () => {}
     const opt = { colorSpaceConversion: 'none', premultiplyAlpha: 'none' };
     const bmp = await createImageBitmap(project.files.get(im.id), f < 0.95 ? { ...opt, resizeWidth: Math.max(1, Math.round(K.w * f)), resizeHeight: Math.max(1, Math.round(K.h * f)), resizeQuality: 'high' } : opt);
     const fx = bmp.width / K.w, fy = bmp.height / K.h;
-    for (const d of list) g.drawImage(bmp, d.sx * fx, d.sy * fy, d.sw * fx, d.sh * fy, d.dx, d.dy, d.dw, d.dh);
+    for (const d of list) drawClipped(g, bmp, d.sx * fx, d.sy * fy, d.sw * fx, d.sh * fy, d.dx, d.dy, d.dw, d.dh);
     bmp.close();
     onProgress('Texturing from the photos', ++n / A.draws.length);
   }

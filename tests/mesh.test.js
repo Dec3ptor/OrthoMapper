@@ -158,3 +158,18 @@ test('obj, ply, stl and xyz read back', async () => {
   const xyz = await writeXYZ({ x: [699000.12345], y: [5710000.5], z: [3.25], rgb: [1, 2, 3], n: 1 }).text();
   assert.equal(xyz, '699000.123 5710000.500 3.250 1 2 3\n');
 });
+
+test('drawClipped: a part reaching past the image is cut back, and its place in proportion', async () => {
+  const { drawClipped } = await import('../js/model3d.js');
+  const calls = [], g = { drawImage: (...a) => calls.push(a) };
+  const img = { width: 100, height: 50 };
+  // inside: as given
+  drawClipped(g, img, 10, 10, 20, 20, 0, 0, 40, 40);
+  assert.deepEqual(calls.pop(), [img, 10, 10, 20, 20, 0, 0, 40, 40]);
+  // 10 px past the left and 5 past the bottom, drawn at twice the size
+  drawClipped(g, img, -10, 35, 40, 20, 100, 200, 80, 40);
+  assert.deepEqual(calls.pop(), [img, 0, 35, 30, 15, 120, 200, 60, 30]);
+  // wholly outside: nothing
+  drawClipped(g, img, 120, 0, 10, 10, 0, 0, 10, 10);
+  assert.equal(calls.length, 0);
+});

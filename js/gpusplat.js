@@ -15,7 +15,7 @@
 //            projectBackward), then Adam; and the 2D gradient's size, for growing
 // Growing and pruning happen in JavaScript (splat.js densify) every so many steps.
 
-import { gpuDevice, pipeline, readBack, guarded } from './gpu.js';
+import { gpuDevice, pipelineChecked, readBack, guarded } from './gpu.js';
 import { SF, densify, logit, learningRates } from './splat.js';
 
 const TILE = 16, CHUNK = 512;
@@ -232,7 +232,6 @@ var<workgroup> sA: array<vec4<f32>, 256>; // u, v, A, B
 var<workgroup> sB: array<vec4<f32>, 256>; // Cc, opacity, red, green
 var<workgroup> sb: array<f32, 256>;       // blue
 var<workgroup> sE: array<u32, 256>;
-var<workgroup> wr: vec2<u32>;
 const BB = 128u; // the backward pass's batch
 var<workgroup> acc: array<atomic<i32>, 1152>; // 9 per splat of its batch
 
@@ -249,8 +248,8 @@ fn load(e: u32, end: u32, li: u32) {
 @compute @workgroup_size(16, 16)
 fn forward(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) l: vec3<u32>, @builtin(local_invocation_index) li: u32) {
   let tile = wg.y * u.dim.z + wg.x;
-  if (li == 0u) { wr = RG[tile]; }
-  let r = workgroupUniformLoad(&wr);
+  // (read-only storage at the tile's index: the same for the whole workgroup)
+  let r = RG[tile];
   let px = wg.x * 16u + l.x; let py = wg.y * 16u + l.y;
   let inside = px < u.dim.x && py < u.dim.y;
   let pf = vec2<f32>(f32(px), f32(py));
@@ -287,7 +286,7 @@ fn forward(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) l
     atomicAdd(&CNT[1], u32(round((abs(dd.x) + abs(dd.y) + abs(dd.z)) * 64.0)));
     atomicAdd(&CNT[2], 1u);
   }
-  PX[2u * q] = vec4<f32>(T, bitcast<f32>(last), 0.0, 0.0);
+  PX[2u * q] = vec4<f32>(T, f32(last), 0.0, 0.0);
   PX[2u * q + 1u] = vec4<f32>(g, 0.0);
   if (u.lr1.w > 1.5) { PX[2u * q] = vec4<f32>(out, T); }
 }
@@ -305,8 +304,8 @@ fn addF(i: u32, v: f32) {
 @compute @workgroup_size(16, 16)
 fn backward(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) l: vec3<u32>, @builtin(local_invocation_index) li: u32) {
   let tile = wg.y * u.dim.z + wg.x;
-  if (li == 0u) { wr = RG[tile]; }
-  let r = workgroupUniformLoad(&wr);
+  // (read-only storage at the tile's index: the same for the whole workgroup)
+  let r = RG[tile];
   let px = wg.x * 16u + l.x; let py = wg.y * 16u + l.y;
   let inside = px < u.dim.x && py < u.dim.y;
   let pf = vec2<f32>(f32(px), f32(py));
@@ -314,7 +313,7 @@ fn backward(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) 
   if (inside) {
     let q = py * u.dim.x + px;
     let a = PX[2u * q];
-    T = a.x; last = bitcast<u32>(a.y); g = PX[2u * q + 1u].xyz;
+    T = a.x; last = u32(a.y); g = PX[2u * q + 1u].xyz;
   }
   var behind = vec3<f32>(T * u.c.w);
   let nb = (r.y - r.x + BB - 1u) / BB;
@@ -441,6 +440,9 @@ fn update(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 `;
 
+/** The shaders (for checking them with other compilers). */
+export const WGSL = { PROJECT, EMIT, SORT, RANGES, RASTER, UPDATE };
+
 const STOR = () => GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC;
 const pow2 = (n) => 2 ** Math.ceil(Math.log2(Math.max(CHUNK, n)));
 // workgroups for n threads of 256 (two dimensions past 65535)
@@ -455,6 +457,14 @@ export class SplatGPU {
     const device = await gpuDevice();
     const g = new SplatGPU();
     g.device = device; g.views = views; g.bg = bg;
+    // the programs first, one at a time (each checked: a refusal names the step and the reason)
+    const want = [['project', PROJECT], ['emit', EMIT], ['pad', EMIT], ['sortLocal', SORT], ['sortStep', SORT], ['sortMerge', SORT], ['ranges', RANGES], ['forward', RASTER], ['backward', RASTER], ['update', UPDATE]];
+    g.p = {};
+    const bad = [];
+    for (const [entry, code] of want) {
+      try { g.p[entry] = await pipelineChecked(device, code, entry); } catch (e) { bad.push(e.message); }
+    }
+    if (bad.length) throw new Error(`Gaussian splats: ${bad.join('; ')}`);
     let off = 0;
     g.offsets = views.map((v) => { const o = off; off += v.cam.w * v.cam.h; return o; });
     const all = new Uint32Array(Math.max(4, off));
@@ -468,11 +478,6 @@ export class SplatGPU {
     g.cnt = device.createBuffer({ size: 16, usage: STOR() });
     g.u = device.createBuffer({ size: 128, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     g.cap = 0; g.n = 0; g.ncap = 0; g.sortU = new Map();
-    g.p = {
-      project: pipeline(device, PROJECT, 'project'), emit: pipeline(device, EMIT, 'emit'), pad: pipeline(device, EMIT, 'pad'),
-      sortLocal: pipeline(device, SORT, 'sortLocal'), sortStep: pipeline(device, SORT, 'sortStep'), sortMerge: pipeline(device, SORT, 'sortMerge'),
-      ranges: pipeline(device, RANGES, 'ranges'), forward: pipeline(device, RASTER, 'forward'), backward: pipeline(device, RASTER, 'backward'), update: pipeline(device, UPDATE, 'update'),
-    };
     return g;
   }
 

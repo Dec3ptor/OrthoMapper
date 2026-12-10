@@ -59,6 +59,36 @@ export function pipeline(device, code, entry) {
 }
 
 /**
+ * The same, built asynchronously and checked: a program the GPU's compiler refuses throws an
+ * error naming the entry point and the compiler's own words (some browsers, Safari among them,
+ * otherwise only say later that the pipeline "is invalid"). Kept for pipeline() to hand out.
+ */
+export async function pipelineChecked(device, code, entry) {
+  let m = pipes.get(device);
+  if (!m) { m = new Map(); pipes.set(device, m); }
+  const k = entry + '\n' + code;
+  if (m.has(k)) return m.get(k);
+  device.pushErrorScope('validation');
+  const module = device.createShaderModule({ code });
+  let p = null, why = '';
+  try {
+    p = await device.createComputePipelineAsync({ layout: 'auto', compute: { module, entryPoint: entry } });
+  } catch (e) { why = String(e?.message || e); }
+  const v = await device.popErrorScope();
+  if (!p || v) {
+    let said = '';
+    try {
+      const info = await module.getCompilationInfo?.();
+      said = (info?.messages || []).filter((x) => x.type === 'error').map((x) => `line ${x.lineNum}: ${x.message}`).join('; ');
+    } catch { /* (no compiler messages) */ }
+    const msg = [said, why, v?.message].filter(Boolean).join(' — ').split('\n')[0].slice(0, 300) || 'no reason given';
+    throw new Error(`the GPU would not build the program "${entry}" (${msg})`);
+  }
+  m.set(k, p);
+  return p;
+}
+
+/**
  * Buffers kept between jobs of the same size (a worker draws block after block of the same
  * size): get(name, bytes, usage) gives a buffer at least that big, made again only when it grows.
  */
