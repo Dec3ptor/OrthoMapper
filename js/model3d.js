@@ -407,7 +407,7 @@ async function trainModel(project, detail, onProgress) {
   try {
     res = await project.pool.run('splat', { views, pts: init, init, side, steps, maxN, extent, box }, [], frac((p) => onProgress('Training the Gaussian splats', p)), mem);
   } finally { awake(); }
-  project.log?.(`Gaussian splats: ${res.n.toLocaleString('en-GB')} from ${ims.length} photos, ${steps} steps, mean difference ${(res.loss * 100).toFixed(1)}%, in ${((performance.now() - t0) / 1000).toFixed(0)} s${res.backward === 'reduce' ? ' (by the slower way: this GPU refused the quicker one)' : ''}.`);
+  project.log?.(`Gaussian splats: ${res.n.toLocaleString('en-GB')} from ${ims.length} photos, ${steps} steps, mean difference ${(res.loss * 100).toFixed(1)}%, in ${((performance.now() - t0) / 1000).toFixed(0)} s${res.note ? ` (${res.note})` : res.backward === 'reduce' ? ' (by the slower way: this GPU refused the quicker one)' : ''}.`);
   return res;
 }
 const SF_BYTES = 64;

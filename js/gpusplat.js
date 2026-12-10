@@ -59,6 +59,8 @@ fn depthKey(z: f32) -> u32 {
   let t = (log(max(z, NEAR)) - log(NEAR)) / (log(20000.0) - log(NEAR));
   return u32(clamp(floor(t * 262143.0), 0.0, 262143.0));
 }
+// not infinite or NaN (by the bits: a compiler may assume a float never is, and drop x != x)
+fn finite(x: f32) -> bool { return (bitcast<u32>(x) & 0x7f800000u) != 0x7f800000u; }
 `;
 
 const PROJECT = PRELUDE + /* wgsl */ `
@@ -94,6 +96,7 @@ fn project(@builtin(global_invocation_id) gid: vec3<u32>) {
   let lam = mid + sqrt(max(0.1, mid * mid - det));
   let r = ceil(3.0 * sqrt(lam));
   let uu = f * (X / Z) + cx; let vv = f * (Y / Z) + cy;
+  if (!(finite(uu) && finite(vv) && finite(r) && finite(det) && finite(a) && finite(cc) && finite(p.w))) { return; }
   let tx = f32(u.dim.z); let ty = f32(u.dim.w);
   let x0 = clamp(floor((uu - r) / 16.0), 0.0, tx); let x1 = clamp(floor((uu + r) / 16.0) + 1.0, 0.0, tx);
   let y0 = clamp(floor((vv - r) / 16.0), 0.0, ty); let y1 = clamp(floor((vv + r) / 16.0) + 1.0, 0.0, ty);
@@ -128,9 +131,10 @@ fn emit(@builtin(global_invocation_id) gid: vec3<u32>) {
   if (t.y == 0u) { return; }
   let dk = depthKey(PJ[3u * i + 1u].z);
   let x0 = t.z & 0xffffu; let y0 = t.z >> 16u; let x1 = t.w & 0xffffu; let y1 = t.w >> 16u;
-  var o = t.x;
+  var o = t.x; let end = t.x + t.y;
   for (var y = y0; y < y1; y++) {
     for (var x = x0; x < x1; x++) {
+      if (o >= end) { return; } // (never past its own share)
       K[o] = ((y * u.dim.z + x) << 18u) | dk;
       V[o] = i;
       o++;
@@ -659,39 +663,68 @@ export class SplatGPU {
     const d = this.device, { cam, img } = this.views[v], n = this.n;
     if (this.imgView !== v) { d.queue.writeBuffer(this.img, 0, img.buffer, img.byteOffset, cam.w * cam.h * 4); this.imgView = v; }
     this.writeUniform(v, { t, lr, mode });
+    // careful: each part a GPU job of its own (no long ones), the first steps' each waited for
+    // (so a part the GPU fails on is named)
+    const watch = this.careful && this.watch > 0;
+    if (watch) this.watch--;
     let enc = d.createCommandEncoder();
+    const part = async (name, fn) => {
+      this.doing = name;
+      const pass = enc.beginComputePass(); fn(pass); pass.end();
+      if (!this.careful) return;
+      d.queue.submit([enc.finish()]);
+      enc = d.createCommandEncoder();
+      if (watch) await this.probe(name);
+    };
+    const run = (pass, p, b, g) => { pass.setPipeline(p); pass.setBindGroup(0, b); pass.dispatchWorkgroups(...g); };
     enc.clearBuffer(this.cnt, 0, 4);
-    let pass = enc.beginComputePass();
-    pass.setPipeline(this.p.project); pass.setBindGroup(0, this.bindings().project); pass.dispatchWorkgroups(...groups(n));
+    this.doing = 'placing the splats';
+    const pass = enc.beginComputePass();
+    run(pass, this.p.project, this.bindings().project, groups(n));
     pass.end();
     d.queue.submit([enc.finish()]);
-    const total = new Uint32Array(await readBack(d, this.cnt, 4, this.rb || (this.rb = new MiniCache(d)), 'total'))[0];
+    const total = new Uint32Array(await this.probe(watch ? 'placing the splats' : null, 'total'))[0];
+    this.lastTotal = total;
     this.ensureEntries(total);
     const size = pow2(total), B = this.bindings(), tiles = Math.ceil(cam.w / TILE) * Math.ceil(cam.h / TILE);
     this.writeUniform(v, { t, lr, mode, total, size });
     enc = d.createCommandEncoder();
     enc.clearBuffer(this.rg, 0, tiles * 8);
     enc.clearBuffer(this.G, 0, n * 80);
-    pass = enc.beginComputePass();
-    pass.setPipeline(this.p.emit); pass.setBindGroup(0, B.emit); pass.dispatchWorkgroups(...groups(n));
-    pass.setPipeline(this.p.pad); pass.setBindGroup(0, B.pad); pass.dispatchWorkgroups(...groups(size - total));
+    await part('listing the splats by tile', (p) => { run(p, this.p.emit, B.emit, groups(n)); run(p, this.p.pad, B.pad, groups(size - total)); });
     // the sort
     const chunks = size / CHUNK, cg = chunks <= 65535 ? [chunks, 1] : [65535, Math.ceil(chunks / 65535)];
-    pass.setPipeline(this.p.sortLocal); pass.setBindGroup(0, this.sortBind('sortLocal', 0, 0)); pass.dispatchWorkgroups(...cg);
+    await part('sorting', (p) => run(p, this.p.sortLocal, this.sortBind('sortLocal', 0, 0), cg));
     for (let k = 2 * CHUNK; k <= size; k *= 2) {
-      for (let j = k / 2; j >= CHUNK; j /= 2) { pass.setPipeline(this.p.sortStep); pass.setBindGroup(0, this.sortBind('sortStep', k, j)); pass.dispatchWorkgroups(...groups(size / 2)); }
-      pass.setPipeline(this.p.sortMerge); pass.setBindGroup(0, this.sortBind('sortMerge', k, 0)); pass.dispatchWorkgroups(...cg);
+      await part('sorting', (p) => {
+        for (let j = k / 2; j >= CHUNK; j /= 2) run(p, this.p.sortStep, this.sortBind('sortStep', k, j), groups(size / 2));
+        run(p, this.p.sortMerge, this.sortBind('sortMerge', k, 0), cg);
+      });
     }
-    pass.setPipeline(this.p.ranges); pass.setBindGroup(0, B.ranges); pass.dispatchWorkgroups(...groups(total));
+    await part('finding the tiles\' lists', (p) => run(p, this.p.ranges, B.ranges, groups(total)));
     const tx = Math.ceil(cam.w / TILE), ty = Math.ceil(cam.h / TILE);
-    pass.setPipeline(this.p.forward); pass.setBindGroup(0, B.forward); pass.dispatchWorkgroups(tx, ty);
+    await part('drawing', (p) => run(p, this.p.forward, B.forward, [tx, ty]));
     if (mode < 2) {
-      pass.setPipeline(this.p.backward); pass.setBindGroup(0, B.backward); pass.dispatchWorkgroups(tx, ty);
-      pass.setPipeline(this.p.update); pass.setBindGroup(0, B.update); pass.dispatchWorkgroups(...groups(n));
+      await part(`the gradients (${this.backwardKind === 'atomic' ? 'quicker' : 'slower'} way)`, (p) => run(p, this.p.backward, B.backward, [tx, ty]));
+      await part('the update', (p) => run(p, this.p.update, B.update, groups(n)));
     }
-    pass.end();
-    d.queue.submit([enc.finish()]);
+    if (!this.careful) d.queue.submit([enc.finish()]);
     return total;
+  }
+
+  /**
+   * Wait for the GPU's work so far (a read-back of the counts): when the GPU stopped, the error
+   * names the part last sent (`stage`: name, when all before it was waited for). Returns the counts
+   * read (an ArrayBuffer).
+   */
+  async probe(name, as = 'probe') {
+    try { return await readBack(this.device, this.cnt, 4, this.rb || (this.rb = new MiniCache(this.device)), as); }
+    catch (e) { if (!name) throw e; const err = new Error(e.message); err.stage = name; throw err; }
+  }
+
+  /** GPU memory held (bytes). */
+  get bytes() {
+    return [this.S, this.M, this.PJ, this.TL, this.G, this.ST, this.GR, this.K, this.V, this.img, this.px, this.rg].reduce((a, b) => a + (b ? b.size : 0), 0);
   }
 
   /** The loss since the last call: mean |difference| per colour value over the masked pixels. */
@@ -766,15 +799,22 @@ class MiniCache {
  * and big); box: [x0, y0, z0, x1, y1, z1] splats must stay in. onProgress(fraction, { loss, n }).
  * The splats are read back every 100 steps: when the GPU stops (on a phone: the screen locked or the
  * app went to the background), training waits, takes the GPU again and goes on from there (three
- * times at most). Returns { S, n, loss, backward }.
+ * times in a row at most). When it stopped before any was kept, the next try sends each part of a
+ * step as a GPU job of its own (the first steps' each waited for, to name the part it fails on), and
+ * the one after that the gradients the slower way. Returns { S, n, loss, backward, note } (note: how
+ * it went on after the GPU stopped, or '').
  */
-export async function trainSplats(views, S0, n0, { steps = 3000, extent = 10, maxN = 1e6, box = null, onProgress = () => {}, rnd = Math.random, bg = 0, waits = [3000, 10000, 30000] } = {}) {
+export async function trainSplats(views, S0, n0, { steps = 3000, extent = 10, maxN = 1e6, box = null, onProgress = () => {}, rnd = Math.random, bg = 0, waits = [2000, 5000, 10000], careful = false, backward = null } = {}) {
   const lr0 = learningRates(extent), lr = Float32Array.from(lr0), until = Math.floor(0.6 * steps);
   let saved = { S: S0, A: null, n: n0, t: 0 }, last = { loss: 0, n: n0 }, tries = 0;
+  const how = { careful, backward }, history = []; // (careful, backward: to start another way)
+  const way = (h) => `${h.careful ? 'part by part' : 'all at once'}, ${h.kind === 'reduce' ? 'slower' : 'quicker'} gradients`;
   for (;;) {
     let g = null, at = 'the start';
+    const from = saved.t;
     try {
-      g = await SplatGPU.create(views, { bg });
+      g = await SplatGPU.create(views, { bg, backward: how.backward });
+      g.careful = how.careful; g.watch = how.careful ? 3 : 0;
       const backward = g.backwardKind;
       return await guarded(g.device, async () => {
         g.setSplats(saved.S, saved.n, saved.A);
@@ -809,17 +849,26 @@ export async function trainSplats(views, S0, n0, { steps = 3000, extent = 10, ma
         }
         at = 'the end';
         const s = await g.splats();
-        return { S: s.S, n: s.n, loss: last.loss, backward };
+        const note = history.length ? `the GPU stopped ${history.length === 1 ? 'once' : `${history.length} times`}; went on ${way({ careful: how.careful, kind: backward })}` : '';
+        return { S: s.S, n: s.n, loss: last.loss, backward, note };
       });
     } catch (e) {
       if (e.fatal) throw e;
       // only a stopped GPU or a failed read-back is worth waiting out; anything else would fail again
       const lost = gpuLoss(), stopped = g?.device?.isLost || /map ?async|lost|destroyed|stopped/i.test(e.message);
       if (!stopped) throw e;
+      const why = (m) => m.replace(/^the GPU stopped \((.*)\)$/s, '$1'), list = [why(e.message)];
+      if (lost && !list.includes(why(lost.message))) list.push(why(lost.message));
+      history.push({ at, stage: e.stage, careful: how.careful, kind: g?.backwardKind, total: g?.lastTotal, mb: g?.bytes / 1048576, why: list.join('; ') });
+      // stopped before any was kept: another way next time (part by part; then slower gradients)
+      if (saved.t === from) {
+        if (!how.careful) how.careful = true;
+        else if (g?.backwardKind !== 'reduce') how.backward = 'reduce';
+      }
       if (tries >= waits.length) {
-        const why = (m) => m.replace(/^the GPU stopped \((.*)\)$/s, '$1'), list = [why(e.message)];
-        if (lost && !list.includes(why(lost.message))) list.push(why(lost.message));
-        throw new Error(`Gaussian splats: the GPU stopped at ${at} (${list.join('; ')}). On a phone, keep the screen on and the app in front while it trains.`);
+        const h = history[history.length - 1], size = views[0] ? `${views[0].cam.w} × ${views[0].cam.h}` : '?';
+        const tried = history.map((x, i) => `${i + 1}. ${x.at}${x.stage ? `, ${x.stage}` : ''} (${way(x)}${x.why !== h.why ? `; ${x.why}` : ''})`).join(' ');
+        throw new Error(`Gaussian splats: the GPU stopped (${h.why}). Tries: ${tried}. Sizes: ${(h.total ?? 0).toLocaleString('en-GB')} splat-tile pairs, ${saved.n.toLocaleString('en-GB')} splats, ${Math.round(h.mb || 0)} MB on the GPU, photos ${size}. On a phone, keep the app in front while it trains.`);
       }
       await new Promise((r) => setTimeout(r, waits[tries++]));
     } finally { g?.destroy(); }
