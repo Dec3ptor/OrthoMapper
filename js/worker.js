@@ -27,6 +27,7 @@ import { faceViews, mergeViews, faceNeighbours, chooseLabels, atlasPlan } from '
 import { scaleIntrinsics } from './camera.js';
 import { initSplats, prepareView } from './splat.js';
 import { trainSplats } from './gpusplat.js';
+import { mapLimit } from './pool.js';
 
 const handlers = {
   gpuStatus: async () => ({ result: await gpuStatus() }),
@@ -100,9 +101,11 @@ async function splat({ views, pts, init, side, steps, maxN, extent, box, budget 
   // whole when its turn comes (the last ones used kept, up to the budget)
   const Ks = views.map((v) => scaleIntrinsics(v.K, Math.min(1, side / Math.max(v.K.w, v.K.h))));
   const store = Ks.reduce((a, K) => a + K.w * K.h * 4, 0) > budget ? new PhotoStore(budget) : null;
-  const prepared = [];
-  for (let i = 0; i < views.length; i++) {
-    const v = views[i], K = Ks[i], w = K.w, h = K.h;
+  // (three photos decoded at a time where memory allows: a drone photo takes a while to decode)
+  const t0 = performance.now();
+  let ready = 0;
+  const prepared = await mapLimit(views, budget >= 512e6 ? 3 : 1, async (v, i) => {
+    const K = Ks[i], w = K.w, h = K.h;
     const bmp = await createImageBitmap(v.file, { resizeWidth: w, resizeHeight: h, resizeQuality: 'high', colorSpaceConversion: 'none', premultiplyAlpha: 'none' });
     const [c, ctx] = canvas2d(w, h);
     ctx.drawImage(bmp, 0, 0);
@@ -111,14 +114,16 @@ async function splat({ views, pts, init, side, steps, maxN, extent, box, budget 
     freeCanvas(c);
     const view = { cam: { f: K.f, cx: K.cx, cy: K.cy, w, h, R: v.R, C: v.C }, img: prepareView(rgba, w, h, K, v.R, v.C, pts) };
     if (store) await store.pack(view);
-    prepared.push(view);
-    progress((0.03 * prepared.length) / views.length);
-  }
+    progress((0.03 * ++ready) / views.length);
+    return view;
+  });
   const { S, n } = initSplats(init, init.n);
+  const prep = performance.now() - t0;
   let last = 0;
   freeGPUCaches(); // (what earlier jobs here kept on the GPU)
   const r = await trainSplats(prepared, S, n, { steps, maxN, extent, box, onProgress: (f) => { if (f - last >= 0.01 || f === 1) { last = f; progress(0.03 + 0.97 * f); } } });
   r.side = Math.max(...Ks.map((K) => Math.max(K.w, K.h)));
+  if (r.timing) r.timing.prep = prep;
   return { result: r, transfer: [r.S.buffer] };
 }
 

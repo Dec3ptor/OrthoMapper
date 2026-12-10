@@ -689,6 +689,74 @@ ${BACK_START}
 }
 `;
 
+// backward, quickest (where the GPU has subgroups: Chrome and Edge 134 on): as the first choice,
+// but each pixel's shares summed across its subgroup (32 pixels on most PC GPUs) first, and added
+// in shared memory once a subgroup, not once a pixel: a tile's pixels add to the same splat's sums
+// at the same moment, and atomic adds to one place wait for each other. Splats a subgroup's pixels
+// do not touch (most, in most tiles) cost no adds at all
+const BACKWARD_SUBGROUP = /* wgsl */ `
+var<workgroup> acc: array<atomic<i32>, 1280>; // 10 per splat of its batch
+fn put(o: u32, x: f32) { atomicAdd(&acc[o], i32(round(x * SC))); }
+@compute @workgroup_size(16, 16)
+fn backward(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) l: vec3<u32>, @builtin(local_invocation_index) li: u32, @builtin(subgroup_invocation_id) sl: u32) {
+${BACK_START}
+  for (var bi = 0u; bi < nb; bi++) {
+    let b = nb - 1u - bi;
+    workgroupBarrier();
+    if (li < BB) {
+      load(r.x + b * BB + li, r.y, li);
+      for (var k = 0u; k < 10u; k++) { atomicStore(&acc[10u * li + k], 0); }
+    }
+    workgroupBarrier();
+    let m = min(BB, r.y - r.x - b * BB);
+    for (var jj = 0u; jj < m; jj++) {
+      let j = m - 1u - jj;
+      var dc = vec3<f32>(0.0); var s01 = vec2<f32>(0.0); var s234 = vec3<f32>(0.0); var s59 = vec2<f32>(0.0);
+      var hit = false; var shape = false;
+      let A = sA[j]; let d = A.xy - pf; let Cc = sB[j].x; let a0 = sB[j].y;
+      let power = -0.5 * (A.z * d.x * d.x + Cc * d.y * d.y) - A.w * d.x * d.y;
+      if (b * BB + j < last && power <= 0.0) {
+        let G0 = exp(power); let raw = a0 * G0; let al = min(ALPHA_MAX, raw);
+        if (al >= ALPHA_MIN) {
+          hit = true;
+          let Tb = T / (1.0 - al);
+          let c = vec3<f32>(sB[j].z, sB[j].w, sb[j]);
+          let dAl = dot(g, c * Tb - behind / (1.0 - al));
+          dc = g * (al * Tb);
+          behind += c * (al * Tb);
+          T = Tb;
+          if (raw <= ALPHA_MAX) {
+            shape = true;
+            let dP = dAl * a0 * G0;
+            s01 = vec2<f32>(dP * -(A.z * d.x + A.w * d.y), dP * -(Cc * d.y + A.w * d.x));
+            s234 = vec3<f32>(dP * -0.5 * d.x * d.x * A.z, dP * -d.x * d.y * sqrt(A.z * Cc), dP * -0.5 * d.y * d.y * Cc);
+            s59 = vec2<f32>(dAl * G0 * a0 * (1.0 - a0), length(s01));
+          }
+        }
+      }
+      // (the subgroup agrees on these branches: all its pixels go the same way)
+      if (subgroupAny(hit)) {
+        let tc = subgroupAdd(dc);
+        if (sl == 0u) { put(10u * j + 6u, tc.x); put(10u * j + 7u, tc.y); put(10u * j + 8u, tc.z); }
+        if (subgroupAny(shape)) {
+          let t01 = subgroupAdd(s01); let t234 = subgroupAdd(s234); let t59 = subgroupAdd(s59);
+          if (sl == 0u) {
+            put(10u * j, t01.x); put(10u * j + 1u, t01.y);
+            put(10u * j + 2u, t234.x); put(10u * j + 3u, t234.y); put(10u * j + 4u, t234.z);
+            put(10u * j + 5u, t59.x); put(10u * j + 9u, t59.y);
+          }
+        }
+      }
+    }
+    workgroupBarrier();
+    if (li < BB && r.x + b * BB + li < r.y) {
+      let s = sE[li];
+      for (var k = 0u; k < 10u; k++) { addI(20u * s + 2u * k, atomicLoad(&acc[10u * li + k])); }
+    }
+  }
+}
+`;
+
 // the simple kind (a fallback): no shared memory and no barriers, each pixel reading its tile's
 // splats itself and adding its share of each gradient straight to the sums
 const FORWARD_SIMPLE = /* wgsl */ `
@@ -755,8 +823,13 @@ ${BACK_START}
 `;
 
 const RASTER = rasterHead(256) + FORWARD + BACKWARD_ATOMIC;
-const RASTER2 = rasterHead(128) + BACKWARD_REDUCE;
+const BB_N = 128;
+const RASTER2 = rasterHead(BB_N) + BACKWARD_REDUCE;
 const RASTER3 = rasterBase + FORWARD_SIMPLE + BACKWARD_SIMPLE;
+// (subgroups switched on, and the check that their calls are where all a subgroup's pixels make
+// them switched off: the branches they are in are the same for a whole subgroup, which the check
+// cannot see)
+const RASTER4 = 'enable subgroups;\ndiagnostic(off, subgroup_uniformity);\n' + rasterHead(BB_N) + BACKWARD_SUBGROUP;
 
 /**
  * D-SSIM's part of the loss, after the forward pass (which keeps each pixel's colour): SSIM per
@@ -968,7 +1041,7 @@ fn update(@builtin(global_invocation_id) gid: vec3<u32>) {
 `;
 
 /** The shaders (for checking them with other compilers). */
-export const WGSL = { PROJECT, LIST, RADIX, SCAN, RANGES, SHRINK, RASTER, RASTER2, RASTER3, SSIM, EXPO, UPDATE };
+export const WGSL = { PROJECT, LIST, RADIX, SCAN, RANGES, SHRINK, RASTER, RASTER2, RASTER3, RASTER4, SSIM, EXPO, UPDATE };
 
 const STOR = () => GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC;
 
@@ -1034,11 +1107,12 @@ export class SplatGPU {
     for (const [entry, code] of want) {
       try { g.p[entry] = await pipelineChecked(device, code, entry); } catch (e) { bad.push(e.message); }
     }
-    // the backward pass: with atomic sums in shared memory, else (that refused) without; the
-    // simple kind with the simple forward pass
-    const kinds = raster === 'simple' ? ['simple'] : backward ? [backward] : ['atomic', 'reduce'], why = [];
+    // the backward pass: summed by subgroups (where the GPU has them), else with atomic sums in
+    // shared memory, else (those refused) without; the simple kind with the simple forward pass
+    const sg = device.features?.has('subgroups') ? ['subgroup'] : [];
+    const kinds = raster === 'simple' ? ['simple'] : backward ? [backward] : [...sg, 'atomic', 'reduce'], why = [];
     for (const kind of kinds) {
-      try { g.p.backward = await pipelineChecked(device, { atomic: RASTER, reduce: RASTER2, simple: RASTER3 }[kind], 'backward'); g.backwardKind = kind; break; } catch (e) { why.push(e.message); }
+      try { g.p.backward = await pipelineChecked(device, { subgroup: RASTER4, atomic: RASTER, reduce: RASTER2, simple: RASTER3 }[kind], 'backward'); g.backwardKind = kind; break; } catch (e) { why.push(e.message); }
     }
     if (!g.p.backward) bad.push(...why);
     if (bad.length) { const e = new Error(`Gaussian splats: ${bad.join('; ')}`); e.fatal = !device.isLost; throw e; }
@@ -1064,7 +1138,7 @@ export class SplatGPU {
       return b;
     });
     g.shU = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-    g.cap = 0; g.n = 0; g.ncap = 0; g.inflight = []; g.over = 0; g.lastTotal = 0; g.cams = new Map();
+    g.cap = 0; g.n = 0; g.ncap = 0; g.inflight = []; g.over = 0; g.lastTotal = 0; g.cams = new Map(); g.ratio = {};
     // (timed steps: each pass's time on the GPU, where it offers timestamps)
     if (device.features?.has('timestamp-query')) {
       try { g.qs = device.createQuerySet({ type: 'timestamp', count: 2 * QPAIRS }); g.qsBuf = device.createBuffer({ size: 16 * QPAIRS, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC }); } catch { g.qs = null; }
@@ -1268,7 +1342,10 @@ export class SplatGPU {
       if (!parted) send();
       const total = new Uint32Array(await this.probe(watch ? 'listing the splats by tile' : null, 'total'))[0];
       this.lastTotal = total;
-      if (!this.sized && this.ensureEntries(Math.ceil(total * 1.3))) {
+      this.noteLength(total, ks);
+      // (room for this photo's list and a third more, and for the longest list a splat has had at
+      // this size: the photo that sees the most of the scene has the longest)
+      if (!this.sized && this.ensureEntries(Math.ceil(Math.max(total * 1.3, (this.ratio[ks] || 0) * n * 1.1)))) {
         this.writeUniform(v, { t, lr, mode, k: ks });
         B = this.bindings();
         enc.clearBuffer(this.cnt, 12, 8);
@@ -1327,6 +1404,9 @@ export class SplatGPU {
     return this.lastTotal;
   }
 
+  /** The longest list for a splat yet at photo scale k (entries per splat). */
+  noteLength(total, k) { if (this.n) this.ratio[k] = Math.max(this.ratio[k] || 0, total / this.n); }
+
   /** When the GPU has done all sent so far (an error when it stops first). */
   idle() {
     const d = this.device;
@@ -1365,6 +1445,7 @@ export class SplatGPU {
       const c = new Uint32Array(rb.getMappedRange().slice(0));
       rb.destroy();
       this.lastTotal = c[0]; this.over += c[4];
+      this.noteLength(c[3], this.lastScale || 1);
       if (c[3] > 0.85 * this.cap) this.wantCap = Math.ceil(c[3] * 1.4);
       return c[2] ? c[1] / 64 / (3 * c[2]) : 0;
     }, (e) => { rb.destroy(); throw e; });
@@ -1460,7 +1541,7 @@ export async function trainSplats(views, S0, n0, { steps = 3000, extent = 10, ma
   const scaleAt = (t) => { let k = !coarse ? 1 : t <= 0.1 * steps ? 4 : t <= 0.35 * steps ? 2 : 1; while (k > 1 && side / k < coarseMin) k /= 2; return k; };
   let saved = { S: S0, A: null, n: n0, t: 0 }, last = { loss: 0, n: n0 }, tries = 0, savedAt = performance.now();
   // where the time goes (see timingText): GPU stages on sampled steps, waits, the work every 100 steps
-  const timing = { how: '', sampled: 0, gpu: {}, steps: 0, ms: 0, photo: 0, back: [0, 0], grow: [0, 0], send: [0, 0] }, t00 = performance.now();
+  const timing = { how: '', sampled: 0, gpu: {}, steps: 0, ms: 0, setup: 0, photo: 0, back: [0, 0], grow: [0, 0], send: [0, 0] }, t00 = performance.now();
   const how = { careful, backward, raster, sort }, history = []; // (careful … sort: to start another way)
   const way = (h) => [h.careful ? 'part by part' : 'all at once',
     h.raster === 'simple' ? 'simple drawing' : `${h.kind === 'reduce' ? 'slower' : 'quicker'} gradients`,
@@ -1469,11 +1550,13 @@ export async function trainSplats(views, S0, n0, { steps = 3000, extent = 10, ma
     let g = null, at = 'the start';
     const from = saved.t;
     try {
+      const c00 = performance.now();
       g = await SplatGPU.create(views, { bg, backward: how.backward, raster: how.raster, sort: how.sort, maxN, ssim, absgs, exposure });
       g.careful = how.careful; g.watch = how.careful ? 3 : 1;
       const backward = g.backwardKind;
       return await guarded(g.device, async () => {
         g.setSplats(saved.S, saved.n, saved.A);
+        timing.setup += performance.now() - c00;
         let order = [], lossP = null;
         for (let t = saved.t + 1; t <= steps; t++) {
           at = `step ${t} of ${steps}`;
@@ -1497,9 +1580,9 @@ export async function trainSplats(views, S0, n0, { steps = 3000, extent = 10, ma
             lossP.catch(() => {});
           }
           const grow = t >= 300 && t <= until && t % 100 === 0, reset = t % (steps >= 6000 ? 3000 : 1000) === 0 && t <= until;
-          // (kept to go on from when the GPU stops: at each growth, else every 100 steps once 8 s
+          // (kept to go on from when the GPU stops: at each growth, else every 100 steps once 20 s
           // have gone by since the last; a read-back of all the splats is slow on a big run)
-          if (grow || reset || (t % 100 === 0 && performance.now() - savedAt > 8000)) {
+          if (grow || reset || (t % 100 === 0 && performance.now() - savedAt > 20000)) {
             // (the GPU's steps sent so far finished first: the read-back's own time counted)
             await g.idle();
             c0 = performance.now();
@@ -1547,7 +1630,7 @@ export async function trainSplats(views, S0, n0, { steps = 3000, extent = 10, ma
       history.push({ ...rec, why: list.join('; ') });
       // stopped before any was kept: round what failed next time, part by part from now on
       if (saved.t === from) {
-        const st = e.stage || '', other = () => { if (kind === 'atomic') how.backward = 'reduce'; else how.raster = 'simple'; };
+        const st = e.stage || '', other = () => { if (kind === 'subgroup') how.backward = 'atomic'; else if (kind === 'atomic') how.backward = 'reduce'; else how.raster = 'simple'; };
         if (/^drawing/.test(st) && how.raster !== 'simple') how.raster = 'simple';
         else if (/^the gradients/.test(st) && how.raster !== 'simple') other();
         else if (/^sorting/.test(st) && how.sort !== 'cpu') how.sort = how.sort === 'gpu' ? 'split' : 'cpu';

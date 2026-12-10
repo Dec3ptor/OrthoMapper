@@ -264,12 +264,14 @@ export function initSplats(cloud, maxN) {
  * 0). Returns { S, A, n, cloned, split, pruned }.
  */
 export function densify(S, A, n, grad, { grow, small, big, minOpacity = 0.005, minGrad = 0, box = null, maxN = Infinity, rnd = Math.random } = {}) {
-  const g = [];
-  for (let i = 0; i < n; i++) if (grad[i] > minGrad) g.push(grad[i]);
-  g.sort((a, b) => b - a);
+  // (typed arrays throughout: a million splats grow in a fraction of a second)
+  let cnt = 0;
+  for (let i = 0; i < n; i++) if (grad[i] > minGrad) cnt++;
+  const g = new Float64Array(cnt);
+  for (let i = 0, k = 0; i < n; i++) if (grad[i] > minGrad) g[k++] = grad[i];
+  g.sort();
   // the `room` most pulled at (over minGrad)
-  const room = Math.max(0, Math.min(grow, maxN - n)), thr = !room ? Infinity : room >= g.length ? minGrad : g[room];
-  const out = [], outA = [];
+  const room = Math.max(0, Math.min(grow, maxN - n)), thr = !room ? Infinity : room >= cnt ? minGrad : g[cnt - 1 - room];
   let cloned = 0, split = 0, pruned = 0;
   const keep = (i) => {
     const o = i * SF, mx = Math.exp(Math.max(S[o + 4], S[o + 5], S[o + 6]));
@@ -277,29 +279,34 @@ export function densify(S, A, n, grad, { grow, small, big, minOpacity = 0.005, m
     if (box && (S[o] < box[0] || S[o + 1] < box[1] || S[o + 2] < box[2] || S[o] > box[3] || S[o + 1] > box[4] || S[o + 2] > box[5])) return false;
     return true;
   };
-  const Rq = new Float64Array(9);
+  // what becomes of each: 0 goes, 1 stays, 2 copied, 3 split
+  const act = new Uint8Array(n);
+  let m = 0;
   for (let i = 0; i < n; i++) {
     const o = i * SF;
     if (!keep(i)) { pruned++; continue; }
-    const s = S.subarray(o, o + SF), a = A.subarray(2 * o, 2 * o + 2 * SF);
-    if (!(grad[i] > thr)) { out.push(s); outA.push(a); continue; }
+    if (!(grad[i] > thr)) { act[i] = 1; m++; continue; }
     const mx = Math.exp(Math.max(S[o + 4], S[o + 5], S[o + 6]));
-    if (mx <= small) {
-      out.push(s, s); outA.push(a, new Float32Array(2 * SF)); cloned++;
-      continue;
-    }
-    // split: two, at random points of this one, 1.6 times smaller
-    quatRot(S[o + 8], S[o + 9], S[o + 10], S[o + 11], Rq);
-    for (let c = 0; c < 2; c++) {
-      const t = Float32Array.from(s), z = [gauss(rnd) * Math.exp(S[o + 4]), gauss(rnd) * Math.exp(S[o + 5]), gauss(rnd) * Math.exp(S[o + 6])];
-      for (let r = 0; r < 3; r++) t[r] += Rq[3 * r] * z[0] + Rq[3 * r + 1] * z[1] + Rq[3 * r + 2] * z[2];
-      for (let k = 4; k < 7; k++) t[k] -= Math.log(1.6);
-      out.push(t); outA.push(new Float32Array(2 * SF));
-    }
-    split++;
+    if (mx <= small) { act[i] = 2; cloned++; } else { act[i] = 3; split++; }
+    m += 2;
   }
-  const m = out.length, S2 = new Float32Array(SF * m), A2 = new Float32Array(2 * SF * m);
-  for (let i = 0; i < m; i++) { S2.set(out[i], SF * i); A2.set(outA[i], 2 * SF * i); }
+  const S2 = new Float32Array(SF * m), A2 = new Float32Array(2 * SF * m), Rq = new Float64Array(9), z = [0, 0, 0], l16 = Math.log(1.6);
+  for (let i = 0, j = 0; i < n; i++) {
+    const a = act[i], o = i * SF;
+    if (!a) continue;
+    S2.set(S.subarray(o, o + SF), SF * j);
+    if (a === 1) { A2.set(A.subarray(2 * o, 2 * o + 2 * SF), 2 * SF * j); j++; continue; }
+    if (a === 2) { A2.set(A.subarray(2 * o, 2 * o + 2 * SF), 2 * SF * j); S2.set(S.subarray(o, o + SF), SF * (j + 1)); j += 2; continue; }
+    // split: two, at random points of this one, 1.6 times smaller (Adam's state from nothing)
+    quatRot(S[o + 8], S[o + 9], S[o + 10], S[o + 11], Rq);
+    S2.set(S.subarray(o, o + SF), SF * (j + 1));
+    for (let c = 0; c < 2; c++, j++) {
+      const t = SF * j;
+      z[0] = gauss(rnd) * Math.exp(S[o + 4]); z[1] = gauss(rnd) * Math.exp(S[o + 5]); z[2] = gauss(rnd) * Math.exp(S[o + 6]);
+      for (let r = 0; r < 3; r++) S2[t + r] += Rq[3 * r] * z[0] + Rq[3 * r + 1] * z[1] + Rq[3 * r + 2] * z[2];
+      for (let k = 4; k < 7; k++) S2[t + k] -= l16;
+    }
+  }
   return { S: S2, A: A2, n: m, cloned, split, pruned };
 }
 const gauss = (rnd) => Math.sqrt(-2 * Math.log(1 - rnd())) * Math.cos(2 * Math.PI * rnd());
@@ -521,19 +528,23 @@ export function prepareView(rgba, w, h, K, R, C, pts, { cell = 8 } = {}) {
 
 /**
  * Where a training's time went (trainSplats' timing), in a line for the log: the time a step, the
- * GPU's stages on the steps timed (by its timestamps, else each part waited for: a little more), the
- * waits a step for the splat count and the photos, and the work every so many steps.
+ * photos' preparation and the GPU's set-up, the GPU's stages on the steps timed (by its timestamps,
+ * else each part waited for: a little more), the waits a step for the photos, and the work every so
+ * many steps.
  */
 export function timingText(T) {
   if (!T || !T.steps) return '';
   const ms = (x) => (x >= 100 ? Math.round(x).toLocaleString('en-GB') : x >= 1 ? x.toFixed(1) : x.toFixed(2));
-  const parts = [`${ms(T.ms / T.steps)} ms a step (${T.steps.toLocaleString('en-GB')} steps in ${Math.round(T.ms / 1000)} s)`];
+  // (a step's time without the work every so many steps, listed after)
+  const every0 = (T.back?.[0] || 0) + (T.grow?.[0] || 0) + (T.send?.[0] || 0), step = Math.max(0, T.ms - (T.setup || 0) - every0) / T.steps;
+  const parts = [`${ms(step)} ms a step (${T.steps.toLocaleString('en-GB')} steps; ${Math.round(T.ms / 1000)} s in all)`];
+  if (T.prep || T.setup) parts.push([T.prep ? `photos made ready in ${(T.prep / 1000).toFixed(1)} s` : '', T.setup ? `the GPU set up in ${(T.setup / 1000).toFixed(1)} s` : ''].filter(Boolean).join(', '));
   if (T.sampled) {
     const st = Object.entries(T.gpu).sort((a, b) => b[1] - a[1]).map(([k, v], i) => `${k} ${ms(v / T.sampled)}${i ? '' : ' ms'}`);
     const sum = Object.values(T.gpu).reduce((a, b) => a + b, 0) / T.sampled;
     parts.push(`on the GPU, ${ms(sum)} ms a step: ${st.join(', ')} (${T.how === 'timestamps' ? 'its timestamps' : 'each part waited for'}, ${T.sampled} steps)`);
     // (the rest of a step: the GPU waiting on the page, for the splat count and what the CPU does)
-    if (T.how === 'timestamps') parts.push(`the GPU idle about ${ms(Math.max(0, T.ms / T.steps - sum))} ms a step`);
+    if (T.how === 'timestamps') parts.push(`the GPU idle about ${ms(Math.max(0, step - sum))} ms a step`);
   }
   parts.push(`waiting for photos ${ms(T.photo / T.steps)} ms a step`);
   const every = [['splats read back', T.back], ['growing', T.grow], ['sent back', T.send]].filter(([, v]) => v[1]).map(([k, v]) => `${k} ${ms(v[0] / v[1])} ms × ${v[1]}`);

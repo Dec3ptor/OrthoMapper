@@ -331,18 +331,23 @@ not a surface, and nothing new is seen (the side no photo saw stays empty or blu
   (their exact depths), lists each one's 16 px tiles nearest first, and sorts that list by tile
   (radix sorts, 8 bits a pass; the second keeps each tile's splats in depth order). The list's
   length stays on the GPU, which sizes its own later work from it, so the page never waits for it:
-  each step is sent while the GPU works on the one before.
-- The log notes where the training's time went: the time a step, each part's share on the GPU
-  (from the GPU's timestamps where it offers them, every 20th step), how long the GPU sat idle, the
-  waits for photos, and the work every 100 steps (reading the splats back, growing them). Train
-  once on the computer you use and the line says what to make faster.
+  each step is sent while the GPU works on the one before. Where the GPU has subgroups (Chrome
+  and Edge 134 on), the gradients are summed across each subgroup's pixels (32 on most PC GPUs)
+  before they are added up, instead of each pixel adding its own: a tile's pixels add to the same
+  splat at the same moment, and such adds wait for each other.
+- The log notes where the training's time went: the time a step, how long the photos took to make
+  ready and the GPU to set up, each part's share on the GPU (from the GPU's timestamps where it
+  offers them, every 20th step), how long the GPU sat idle, the waits for photos, and the work
+  every 100 steps (reading the splats back, growing them). Train once on the computer you use and
+  the line says what to make faster. On an RTX laptop GPU, *Standard* (750,000 splats, 20 photos)
+  took about 100 ms a step, 6 minutes in all, before the subgroup sums.
 - It needs WebGPU (Chrome and Edge, Safari 26 on iPhone, iPad and Mac) and a real GPU: it takes a
   few minutes on a computer's GPU, longer on a phone. A software GPU is far too slow (it can be
   tried by setting *Processing* to *GPU*).
 - On a phone, keep the screen on and the app in front while it trains: the browser stops a page's
   GPU work when it goes to the background or the phone locks. The app asks the phone to keep the
   screen on while it builds and trains, and keeps a copy of the splats at each growth and otherwise
-  every 100 steps once 8 s have passed (a million splats are about 200 MB to read back). If the GPU
+  every 100 steps once 20 s have passed (a million splats are about 200 MB to read back). If the GPU
   stops anyway it waits, takes the GPU again and carries on from that copy (up to four times in a
   row). Each try's first step waits for each part of the GPU work in turn, to see which part the
   GPU fails on, and checks the GPU's sort on the CPU. When the GPU stopped before the first copy,
