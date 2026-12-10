@@ -46,8 +46,30 @@ export async function gpuStatus() {
     if (!a) return { ok: false, why: 'the browser offers no GPU' };
     const i = a.info || {};
     const name = [i.vendor, i.architecture || i.device, i.description].filter(Boolean).join(' ').trim() || 'GPU';
-    return { ok: true, name, software: /swiftshader|llvmpipe|software/i.test(name) };
+    return { ok: true, name, software: /swiftshader|llvmpipe|software/i.test(name), ...builtIn(i) };
   } catch (e) { return { ok: false, why: String(e.message || e) }; }
+}
+
+/**
+ * Whether the GPU the browser gave is the graphics built into the processor (Intel UHD / Iris Xe,
+ * AMD Radeon Graphics in a Ryzen), and what to change when the computer also has a graphics card:
+ * Chrome and Edge on Windows ignore the page's request for the high-performance GPU and use the one
+ * Windows gives the browser (https://developer.chrome.com/docs/web-platform/webgpu/troubleshooting-tips).
+ * Returns { integrated, fix } (fix: '' when there is nothing the app can suggest).
+ */
+export function builtIn(info = {}, ua = (typeof navigator !== 'undefined' && navigator.userAgent) || '') {
+  const t = [info.vendor, info.architecture, info.device, info.description].filter(Boolean).join(' ');
+  // (Intel's graphics cards: Arc A- and B-series, the xe-hpg family; Core Ultra's built-in "Arc Graphics" is xe-lpg)
+  const intel = /intel/i.test(t) && !/hpg|hpc|arc(\(tm\))? [ab]\d{3}/i.test(t);
+  const amdApu = /\bamd\b|ati|radeon/i.test(t) && /radeon\(tm\) graphics|radeon graphics|vega \d+ graphics|rdna-?[23].*apu|\b(680m|760m|780m|880m|890m)\b/i.test(t);
+  const integrated = intel || amdApu || /uhd graphics|iris|hd graphics/i.test(t);
+  const windows = /Windows/i.test(ua), edge = /Edg\//.test(ua), chrome = /Chrome\//.test(ua);
+  let fix = '';
+  if (integrated && windows && (edge || chrome)) {
+    const flags = edge ? 'edge://flags/#force-high-performance-gpu' : 'chrome://flags/#force-high-performance-gpu';
+    fix = `If this computer also has a graphics card (NVIDIA or AMD), ${edge ? 'Edge' : 'Chrome'} on Windows won't pick it by itself: open ${flags}, set it to Enabled and restart the browser. Or in Windows Settings › System › Display › Graphics, give ${edge ? 'Microsoft Edge' : 'Google Chrome'} the "High performance" GPU, then restart it.`;
+  }
+  return { integrated, fix };
 }
 
 // ---------------- small helpers for the GPU code ----------------

@@ -331,3 +331,5 @@ body.v3-open { overscroll-behavior: none; }
   .v3-bar > * { flex: none; }
   .v3-bar input[type=range] { width: 80px; }
 }
+.gpu-fix { border-left: 3px solid var(--warn); background: var(--panel); border-radius: 8px; padding: 6px 10px; margin: 4px 0 8px; }
+.gpu-fix p { margin: 0 0 6px; }

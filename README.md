@@ -191,6 +191,15 @@ GPU can't take a piece of work (too many photos reach a block, out of GPU memory
 that piece and the rest of that step go on the CPU and the log says so. Auto stays on the CPU in
 low-memory mode and when the only "GPU" is a software stand-in, which is slower than the CPU code.
 
+**A computer with two GPUs (built-in graphics and a graphics card).** The app asks the browser for
+the high-performance GPU, but Chrome and Edge on Windows ignore that and use the GPU Windows gives
+the browser, often the processor's built-in graphics ([Chrome's WebGPU notes](https://developer.chrome.com/docs/web-platform/webgpu/troubleshooting-tips)).
+When the GPU found is built-in graphics (Intel UHD, Iris Xe or Core Ultra "Arc Graphics", AMD Radeon
+Graphics in a Ryzen), the note under *Processing* and the build log say how to switch: open
+`chrome://flags/#force-high-performance-gpu` (Edge: `edge://flags/#force-high-performance-gpu`), set
+it to *Enabled* and restart the browser; or in Windows *Settings › System › Display › Graphics* give
+the browser the *High performance* GPU and restart it. The note then names the graphics card.
+
 **3D view and 3D models.** After a build, *View in 3D* (under the layers) opens the map as a 3D
 surface with the map as its texture, drawn on the graphics processor (WebGPU; the same browsers as
 above). Drag with one finger or the left mouse button to turn it, use two fingers or the right

@@ -34,7 +34,7 @@ L.control.scale({ imperial: false, maxWidth: 160 }).addTo(map);
 const logLines = [];
 const CRUMB = 'om.buildRunning', LOWMEM = 'om.lowMem', PROC = 'om.processing'; // see crumbCheck
 // shown in each build's log and in the report after a crash, to tell which version of the app ran
-const APP_VERSION = '2026-12-10i';
+const APP_VERSION = '2026-12-10j';
 let project = newProject();
 let viewer3d = null; // the 3D view (set up further down)
 let preset = localStorage.getItem('om.preset') || 'high';
@@ -678,7 +678,17 @@ async function procNote() {
     : v === 'cpu' ? `Everything runs on the CPU. GPU found: ${st.name}.`
       : st.software && v === 'auto' ? `Only a software GPU (${st.name}), which is slower than the CPU code: Auto uses the CPU.`
         : `The map is drawn on the GPU (${st.name}), with the CPU taking over if the GPU can't. The result is the same.${v === 'auto' && project.lowMem ? ' In low-memory mode Auto uses the CPU.' : ''}`;
+  // the built-in graphics: say how to use the graphics card instead
+  const fix = st.ok && v !== 'cpu' ? st.fix || '' : '';
+  $('procFix').hidden = !fix;
+  $('procFixText').textContent = fix ? `This is the processor's built-in graphics. ${fix}` : '';
+  $('procFixCopy').dataset.link = /edge:\/\//.test(fix) ? 'edge://flags/#force-high-performance-gpu' : 'chrome://flags/#force-high-performance-gpu';
+  if (fix) $('optProc').closest('details')?.setAttribute('open', '');
 }
+$('procFixCopy').addEventListener('click', async (e) => {
+  const link = e.currentTarget.dataset.link;
+  try { await navigator.clipboard.writeText(link); toast('Copied: paste it into the address bar.'); } catch { toast(link); }
+});
 $('optProc').addEventListener('input', () => {
   project.processing = $('optProc').value;
   try { localStorage.setItem(PROC, project.processing); } catch { /* ignore */ }

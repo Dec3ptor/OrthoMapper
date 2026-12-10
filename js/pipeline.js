@@ -503,6 +503,8 @@ export class Project {
     // a software stand-in for a GPU is slower than the CPU code: only when asked for
     if (st.software && this.processing === 'auto') return null;
     this.gpu = { name: st.name, draw: true, match: true, dense: true };
+    // (once a build: the built-in graphics, when the computer may have a faster card)
+    if (st.fix && !this.gpuWarned) { this.gpuWarned = true; this.log(`Using the processor's built-in graphics (${st.name}). ${st.fix}`, 'warn'); }
     return this.gpu;
   }
 
