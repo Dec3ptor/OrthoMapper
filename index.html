@@ -199,6 +199,13 @@
               <option value="stl">STL solid, no colour: 3D printing</option>
             </select>
           </label>
+          <label class="field">3D model method
+            <select id="meshMethod">
+              <option value="auto" selected>Auto: full 3D for angled photos</option>
+              <option value="height">Height map: quick, best for straight-down photos</option>
+              <option value="full">Full 3D: walls and sides, slower</option>
+            </select>
+          </label>
           <label class="field">3D model detail
             <select id="meshDetail">
               <option value="low">Low (250,000 triangles)</option>
@@ -400,6 +407,7 @@
     <div class="seg" role="group" aria-label="Show"><button data-v3show="mesh" class="on">Surface</button><button data-v3show="points">Points</button></div>
     <label>Colour <select id="v3Colour"><option value="photo">Photo</option><option value="plain">Plain</option><option value="height">Height</option></select></label>
     <label>Height <input type="range" id="v3Exag" min="1" max="5" step="0.5" value="1"> <span id="v3ExagVal">×1</span></label>
+    <label>Model <select id="v3Method"><option value="auto">Auto</option><option value="height">Height map</option><option value="full">Full 3D</option></select></label>
     <label>Detail <select id="v3Detail"><option value="low">Low</option><option value="medium">Medium</option><option value="high">High</option></select></label>
     <button id="v3Top" class="btn small">Top</button>
     <button id="v3Reset" class="btn small">Reset</button>

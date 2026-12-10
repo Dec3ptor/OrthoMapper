@@ -9,7 +9,7 @@ import { yprFromRotation } from './camera.js';
 import { decodeTile } from './tiles.js';
 import { writeLAS } from './las.js';
 import { writeGLB, writeOBJ, writeMTL, writePLY, writeSTL, writeXYZ } from './meshio.js';
-import { modelMesh, modelTexture, texSize } from './model3d.js';
+import { model3D } from './model3d.js';
 import { closeSolid } from './mesh.js';
 
 export const WKT_3857 = 'PROJCS["WGS 84 / Pseudo-Mercator",GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],PROJECTION["Mercator_1SP"],PARAMETER["central_meridian",0],PARAMETER["scale_factor",1],PARAMETER["false_easting",0],PARAMETER["false_northing",0],UNIT["metre",1],AXIS["Easting",EAST],AXIS["Northing",NORTH],EXTENSION["PROJ4","+proj=merc +a=6378137 +b=6378137 +lat_ts=0 +lon_0=0 +x_0=0 +y_0=0 +k=1 +units=m +nadgrids=@null +wktext +no_defs"]]';
@@ -231,14 +231,19 @@ function enuToUTM(frame, zone, south, abs, [e0, n0, e1, n1]) {
  * elevation model. Cut to the area to map, when one is drawn. format: 'las' (LAS 1.2), 'ply'
  * (binary, coordinates less a whole-metre offset, given in the file) or 'xyz' (text).
  */
-export async function exportLAS(project, format = 'las') {
+export async function exportLAS(project, format = 'las', cloud = null) {
   const r = project.recon, ds = project.ds;
   const frame = new LocalFrame(ds.frame.lat0, ds.frame.lon0, ds.frame.h0);
   const zone = utmZone(frame.lat0, frame.lon0), south = frame.lat0 < 0, abs = !!r.gcp?.transform;
   const area = project.areaENU?.() || null, inArea = area ? insideFn(area) : () => true;
-  const D = r.dense;
+  const D = cloud ? null : r.dense;
   let n = 0, E, N, Z, rgb = null, user = null;
-  if (D) {
+  if (cloud) {
+    // full 3D's points (already cut to the area); user data: how many photos agreed on each
+    n = cloud.n;
+    E = new Float64Array(n); N = new Float64Array(n); Z = new Float32Array(n); rgb = cloud.rgb; user = new Uint8Array(n);
+    for (let i = 0; i < n; i++) { E[i] = cloud.xyz[3 * i]; N[i] = cloud.xyz[3 * i + 1]; Z[i] = cloud.xyz[3 * i + 2]; user[i] = Math.min(255, cloud.views[i]); }
+  } else if (D) {
     const S = D.surface, { w, h, cell, x0, y0 } = S;
     for (let k = 0; k < w * h; k++) if (D.score[k] && inArea(x0 + (k % w) * cell, y0 + Math.floor(k / w) * cell)) n++;
     E = new Float64Array(n); N = new Float64Array(n); Z = new Float32Array(n); rgb = new Uint8Array(3 * n); user = new Uint8Array(n);
@@ -272,8 +277,8 @@ export async function exportLAS(project, format = 'las') {
     blob = writePLY({ pos, rgb, comments: coordNotes(zone, south, abs, offset) });
   } else if (format === 'xyz') blob = writeXYZ({ x, y, z, rgb, n });
   else blob = writeLAS({ n, x, y, z, rgb, user }, epsg);
-  download(blob, `${baseName(project)}_${D ? 'dense_cloud' : 'tie_points'}_utm${zone}${south ? 'S' : 'N'}_${abs ? 'gcp_heights' : 'rel_takeoff'}.${format === 'ply' ? 'ply' : format === 'xyz' ? 'xyz' : 'las'}`);
-  return { size: blob.size, n, dense: !!D, zone, south, abs, format, offset };
+  download(blob, `${baseName(project)}_${cloud ? '3d_points' : D ? 'dense_cloud' : 'tie_points'}_utm${zone}${south ? 'S' : 'N'}_${abs ? 'gcp_heights' : 'rel_takeoff'}.${format === 'ply' ? 'ply' : format === 'xyz' ? 'xyz' : 'las'}`);
+  return { size: blob.size, n, dense: !!D, full: !!cloud, zone, south, abs, format, offset };
 }
 
 /** What a 3D file's coordinates are, for its comments and notes. */
@@ -289,18 +294,19 @@ function coordNotes(zone, south, abs, [E0, N0]) {
 const encodeCanvas = (c, type, quality) => (c.convertToBlob ? c.convertToBlob({ type, quality }) : new Promise((res) => c.toBlob(res, type, quality)));
 
 /**
- * The 3D model (see model3d.js): the surface as a mesh with the map as its texture, in UTM metres
+ * The 3D model (see model3d.js: the height map with the map as its texture, or full 3D textured
+ * from the photos; method 'auto', 'height' or 'full'), in UTM metres
  * less a whole-metre offset (kept in the file), so apps that hold coordinates in single precision
  * keep millimetres. format: 'glb' (glTF, Y up), 'obj' (zip of OBJ, material, JPEG texture, offset;
  * Z up), 'ply' (vertex colours, Z up) or 'stl' (no colour, Z up; a closed solid on a flat base, for
  * 3D printing). onProgress(what, fraction).
  */
-export async function exportMesh(project, { format = 'glb', detail = 'medium' } = {}, onProgress = () => {}) {
+export async function exportMesh(project, { format = 'glb', detail = 'medium', method = 'auto' } = {}, onProgress = () => {}) {
   const r = project.recon, ds = project.ds;
   const frame = new LocalFrame(ds.frame.lat0, ds.frame.lon0, ds.frame.h0);
   const zone = utmZone(frame.lat0, frame.lon0), south = frame.lat0 < 0, abs = !!r.gcp?.transform, epsg = utmEpsg(zone, south);
-  const mesh = await modelMesh(project, detail, (p) => onProgress('Making the mesh', p));
-  const tex = format === 'stl' ? null : await modelTexture(project, mesh.bounds, texSize(project, format !== 'ply'), (p) => onProgress('Drawing the map onto it', p));
+  const M = await model3D(project, { detail, method, forFile: format !== 'ply', texture: format !== 'stl' }, onProgress);
+  const { mesh, tex } = M;
   onProgress('Writing the file', 0);
   const B = mesh.bounds, f = enuToUTM(frame, zone, south, abs, B), o = new Float64Array(3);
   f((B[0] + B[2]) / 2, (B[1] + B[3]) / 2, 0, o);
@@ -310,7 +316,7 @@ export async function exportMesh(project, { format = 'glb', detail = 'medium' } 
     const x = mesh.pos[3 * i] + ox, y = mesh.pos[3 * i + 1] + oy;
     f(x, y, mesh.pos[3 * i + 2], o);
     P[3 * i] = o[0] - E0; P[3 * i + 1] = o[1] - N0; P[3 * i + 2] = o[2];
-    if (uv) { uv[2 * i] = (x - tex.x0) / (tex.w * tex.res); uv[2 * i + 1] = (tex.y1 - y) / (tex.h * tex.res); }
+    if (uv) { uv[2 * i] = mesh.uv[2 * i]; uv[2 * i + 1] = mesh.uv[2 * i + 1]; }
   }
   const notes = coordNotes(zone, south, abs, [E0, N0]);
   const base = `${baseName(project)}_3d_model_utm${zone}${south ? 'S' : 'N'}`;
@@ -325,7 +331,7 @@ export async function exportMesh(project, { format = 'glb', detail = 'medium' } 
     const vt = new Float32Array(uv.length);
     for (let i = 0; i < n; i++) { vt[2 * i] = uv[2 * i]; vt[2 * i + 1] = 1 - uv[2 * i + 1]; }
     const obj = new Uint8Array(await writeOBJ({ pos: P, idx: mesh.idx, uv: vt, mtl: 'model.mtl', comments: [...notes, 'axes: x east, y north, z up'] }).arrayBuffer());
-    const readme = [`3D model from OrthoMapper: ${fmtInt(mesh.nt)} triangles, texture ${tex.w} × ${tex.h} px.`, '', ...notes.map((t) => '- ' + t), '- axes: x east, y north, z up (in Blender choose Z as the up axis when importing)', '', 'Files: model.obj (the mesh), model.mtl (its material), model.jpg (the texture), offset.xyz (the offset to add, as in Pix4D).', ''].join('\n');
+    const readme = [`3D model from OrthoMapper (${M.kind === 'full' ? 'full 3D, textured from the photos' : 'height map, textured with the map'}): ${fmtInt(mesh.nt)} triangles, texture ${tex.w} × ${tex.h} px.`, '', ...notes.map((t) => '- ' + t), '- axes: x east, y north, z up (in Blender choose Z as the up axis when importing)', '', 'Files: model.obj (the mesh), model.mtl (its material), model.jpg (the texture), offset.xyz (the offset to add, as in Pix4D).', ''].join('\n');
     blob = await writeZip([
       { name: 'model.obj', data: obj }, { name: 'model.mtl', data: writeMTL('model.jpg') }, { name: 'model.jpg', data: jpeg },
       { name: 'offset.xyz', data: `${E0} ${N0} 0\n` }, { name: 'readme.txt', data: readme },
@@ -348,7 +354,7 @@ export async function exportMesh(project, { format = 'glb', detail = 'medium' } 
     blob = writeSTL({ pos: C.pos, idx: C.idx, header: `OrthoMapper UTM${zone}${south ? 'S' : 'N'} less ${E0} E ${N0} N, metres, z up, solid` });
   }
   download(blob, `${base}.${ext}`);
-  return { format, nt: mesh.nt, nv: n, size: blob.size, zone, south, epsg, offset: [E0, N0], abs, tex: tex ? [tex.w, tex.h] : null, step: mesh.step, tolerance: mesh.tolerance, base: floor };
+  return { format, kind: M.kind, nt: mesh.nt, nv: n, size: blob.size, zone, south, epsg, offset: [E0, N0], abs, tex: tex ? [tex.w, tex.h] : null, step: mesh.step, tolerance: mesh.tolerance, base: floor };
 }
 
 const fmtInt = (v) => Math.round(v).toLocaleString('en-GB');

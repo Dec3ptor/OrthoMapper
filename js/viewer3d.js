@@ -1,12 +1,12 @@
-// The 3D view: the map's surface as a mesh with the map as its texture, or the point cloud,
-// drawn with WebGPU. One finger or the left mouse button turns it, two fingers or the right button
+// The 3D view: the 3D model (model3d.js: the height-map mesh with the map as its texture, or the
+// full 3D mesh textured from the photos) or the point cloud, drawn with WebGPU. One finger or the left mouse button turns it, two fingers or the right button
 // (or shift) move it, pinching or the wheel zooms, and a double tap centres on that spot. It draws
 // only when the view changes, to spare the battery. If the browser loses the GPU while showing the
 // picture (some set-ups can draw with WebGPU but not show it on the page), the view starts again
 // drawing off-screen and copying each picture to an ordinary canvas: slower, but it works. A
 // software GPU (Chrome with graphics acceleration off, or a headless browser) starts that way.
 import { hasWebGPU } from './gpu.js';
-import { modelMesh, modelTexture, modelPoints, modelSurface, texSize, DETAIL } from './model3d.js';
+import { model3D, modelPoints, modelSurface, resolveMethod, DETAIL } from './model3d.js';
 import { heightFn, quantile } from './surface.js';
 import { RAMPS } from './measure.js';
 
@@ -28,7 +28,7 @@ struct U {
   vp: mat4x4f,
   eye: vec4f,   // xyz: camera, w: height exaggeration
   light: vec4f, // xyz: towards the sun, w: how much shading
-  tex: vec4f,   // texture's top left (x, y), 1 / its width and height (metres)
+  tex: vec4f,   // (unused)
   hz: vec4f,    // base height (exaggeration), colour ramp low, 1 / ramp span, colour (0 photo, 1 plain, 2 height)
   pt: vec4f,    // point size (metres × focal pixels), smallest point (px), viewport w, h
 };
@@ -39,18 +39,19 @@ ${rampWGSL()}
 
 fn lift(p: vec3f) -> vec3f { return vec3f(p.xy, u.hz.x + (p.z - u.hz.x) * u.eye.w); }
 
-struct VO { @builtin(position) p: vec4f, @location(0) w: vec3f, @location(1) z: f32 };
-@vertex fn vsMesh(@location(0) pos: vec3f) -> VO {
+struct VO { @builtin(position) p: vec4f, @location(0) w: vec3f, @location(1) z: f32, @location(2) t: vec2f };
+@vertex fn vsMesh(@location(0) pos: vec3f, @location(1) uv: vec2f) -> VO {
   var o: VO;
   o.w = lift(pos);
   o.p = u.vp * vec4f(o.w, 1.0);
   o.z = pos.z;
+  o.t = uv;
   return o;
 }
 @fragment fn fsMesh(i: VO) -> @location(0) vec4f {
   var n = normalize(cross(dpdx(i.w), dpdy(i.w)));
   if (n.z < 0.0) { n = -n; }
-  let photo = textureSample(tx, sm, vec2f((i.w.x - u.tex.x) * u.tex.z, (u.tex.y - i.w.y) * u.tex.w)).rgb;
+  let photo = textureSample(tx, sm, i.t).rgb;
   var c = photo;
   if (u.hz.w > 1.5) { c = ramp((i.z - u.hz.y) * u.hz.z); } else if (u.hz.w > 0.5) { c = vec3f(0.80, 0.79, 0.75); }
   let lam = max(dot(n, u.light.xyz), 0.0);
@@ -109,7 +110,7 @@ function mul(a, b) {
  * project; detail: { get(), set(v) } the shared mesh detail setting; onDownload(): the 3D model
  * download (the panel's format and detail).
  */
-export function initViewer3d({ els, getProject, detail, onDownload, report, fmt }) {
+export function initViewer3d({ els, getProject, detail, method, onDownload, report, fmt }) {
   const $ = (id) => els.root.querySelector('#' + id);
   const canvas = $('v3Canvas'), status = $('v3Status'), msg = $('v3Msg');
   // the copy-mode canvas, under the WebGPU one (which still takes the touches)
@@ -120,7 +121,7 @@ export function initViewer3d({ els, getProject, detail, onDownload, report, fmt 
   let msaa = null, depth = null, size = [0, 0];
   let copyMode = false, out = null, rb = null, bpr = 0, copying = false, again = false, drawn = 0;
   let G = null; // what is on the GPU: { mesh: { vb, ib, count }, tex, bind, points: { pb, cb, n } }
-  let model = null; // { mesh, tex, points, hf, zBase, zLo, zHi, span, origin }
+  let model = null; // { kind, mesh, tex, cloud, points, hf, zBase, zLo, zHi, span, origin }
   const view = { target: [0, 0, 0], dist: 100, yaw: 0, pitch: 0.9, exag: 1, show: 'mesh', colour: 'photo' };
   let open = false, pending = false, loading = 0;
 
@@ -177,7 +178,7 @@ export function initViewer3d({ els, getProject, detail, onDownload, report, fmt 
       layout, pLayout,
       mesh: dev.createRenderPipeline({
         ...common, layout: pl,
-        vertex: { module, entryPoint: 'vsMesh', buffers: [{ arrayStride: 12, attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }] }] },
+        vertex: { module, entryPoint: 'vsMesh', buffers: [{ arrayStride: 12, attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }] }, { arrayStride: 8, attributes: [{ shaderLocation: 1, offset: 0, format: 'float32x2' }] }] },
         fragment: { module, entryPoint: 'fsMesh', targets: [{ format }] },
         primitive: { topology: 'triangle-list', cullMode: 'none' },
       }),
@@ -226,7 +227,7 @@ export function initViewer3d({ els, getProject, detail, onDownload, report, fmt 
 
   function freeGPU() {
     if (!G) return;
-    G.mesh?.vb.destroy(); G.mesh?.ib.destroy(); G.tex?.destroy(); G.points?.pb.destroy(); G.points?.cb.destroy();
+    G.mesh?.vb.destroy(); G.mesh?.ub.destroy(); G.mesh?.ib.destroy(); G.tex?.destroy(); G.points?.pb.destroy(); G.points?.cb.destroy();
     G = null;
   }
 
@@ -236,11 +237,10 @@ export function initViewer3d({ els, getProject, detail, onDownload, report, fmt 
     const tick = (what) => (p) => { if (my === loading) setStatus(`${what}… ${Math.round(p * 100)}%`); };
     try {
       setStatus('Making the 3D model…');
-      const mesh = await modelMesh(project, detail.get(), tick('Making the 3D model'));
+      const M = await model3D(project, { detail: detail.get(), method: method.get() }, (what, p) => tick(what)(p));
       if (my !== loading || !open) return;
-      const tex = await modelTexture(project, mesh.bounds, texSize(project, false), tick('Drawing the map onto it'));
-      if (my !== loading || !open) return;
-      if (G && model?.mesh === mesh && model?.tex === tex) { describe(); draw(); return; }
+      const { mesh, tex } = M;
+      if (G && model?.mesh === mesh && model?.tex?.canvas === tex.canvas) { describe(); draw(); return; }
       freeGPU();
       // heights: the ground (2%) for exaggeration, and the colour ramp's span
       const zs = new Float32Array(Math.min(mesh.nv, 20000));
@@ -248,10 +248,10 @@ export function initViewer3d({ els, getProject, detail, onDownload, report, fmt 
       const zLo = quantile(zs, 0.02), zHi = Math.max(zLo + 0.5, quantile(zs, 0.98));
       const [bx0, by0, bx1, by1] = mesh.bounds, span = Math.max(bx1 - bx0, by1 - by0);
       const S = modelSurface(r), hf = heightFn(S);
-      const first = !model || model.span !== span;
-      model = { mesh, tex, points: model?.mesh === mesh ? model.points : null, hf, zBase: zLo, zLo, zHi, span, origin: mesh.origin, cell: S.cell || mesh.step };
+      const first = !model; // (a new map clears the model: switching method or detail keeps the view)
+      model = { kind: M.kind, mesh, tex, cloud: M.cloud, points: model?.mesh === mesh ? model.points : null, hf, zBase: zLo, zLo, zHi, span, origin: mesh.origin, cell: S.cell || mesh.step };
       G = {
-        mesh: { vb: buffer(mesh.pos, GPUBufferUsage.VERTEX), ib: buffer(mesh.idx, GPUBufferUsage.INDEX), count: mesh.idx.length },
+        mesh: { vb: buffer(mesh.pos, GPUBufferUsage.VERTEX), ub: buffer(mesh.uv, GPUBufferUsage.VERTEX), ib: buffer(mesh.idx, GPUBufferUsage.INDEX), count: mesh.idx.length },
         tex: uploadTexture(tex.canvas),
       };
       G.bind = dev.createBindGroup({ layout: pipes.layout, entries: [{ binding: 0, resource: { buffer: ubuf } }, { binding: 1, resource: G.tex.createView() }, { binding: 2, resource: sampler }] });
@@ -265,7 +265,7 @@ export function initViewer3d({ els, getProject, detail, onDownload, report, fmt 
   function loadPoints() {
     if (!model || G?.points) return;
     const project = getProject();
-    model.points ||= modelPoints(project, model.origin, project.mobile || project.lowMem ? 2e6 : 6e6);
+    model.points ||= modelPoints(project, model.origin, project.mobile || project.lowMem ? 2e6 : 6e6, model.cloud);
     const P = model.points;
     const pb = buffer(P.pos, GPUBufferUsage.STORAGE), cb = buffer(P.col, GPUBufferUsage.STORAGE);
     G.points = { pb, cb, n: P.n, bind: dev.createBindGroup({ layout: pipes.pLayout, entries: [{ binding: 0, resource: { buffer: pb } }, { binding: 1, resource: { buffer: cb } }] }) };
@@ -275,8 +275,9 @@ export function initViewer3d({ els, getProject, detail, onDownload, report, fmt 
     if (!model) return;
     const m = model.mesh, P = model.points;
     const what = view.show === 'points' && P
-      ? `${fmt(P.n)} ${P.dense ? 'dense points' : 'tie points (build with a dense point cloud for more)'}`
-      : `${fmt(m.nt)} triangles, ${fmt(m.step * 100)} cm grid, within ${fmt(Math.max(m.tolerance, 0.005) * 100, m.tolerance < 0.1 ? 1 : 0)} cm`;
+      ? `${fmt(P.n)} ${P.full ? '3D points' : P.dense ? 'dense points' : 'tie points (build with a dense point cloud for more)'}`
+      : model.kind === 'full' ? `Full 3D: ${fmt(m.nt)} triangles, ${fmt(m.step * 100)} cm voxels, textured from the photos`
+        : `${fmt(m.nt)} triangles, ${fmt(m.step * 100)} cm grid, within ${fmt(Math.max(m.tolerance, 0.005) * 100, m.tolerance < 0.1 ? 1 : 0)} cm`;
     const touch = window.matchMedia?.('(pointer: coarse)').matches;
     setStatus(`${what}. ${touch ? 'Drag to turn · two fingers to move · pinch to zoom · double-tap to centre.' : 'Drag to turn · right-drag or shift-drag to move · scroll to zoom · double-click to centre.'}`);
   }
@@ -329,14 +330,12 @@ export function initViewer3d({ els, getProject, detail, onDownload, report, fmt 
     const [w, h] = size, e = eye(), span = model.span;
     const near = Math.max(0.05, view.dist * 0.02), far = view.dist * 4 + span * 3 * view.exag;
     const vp = mul(perspective(FOV, w / h, near, far), lookAt(e, view.target, [0, 0, 1]));
-    const T = model.tex, [ox, oy] = model.origin;
     const focal = h / 2 / Math.tan(FOV / 2), dpr = Math.min(2, window.devicePixelRatio || 1);
     const colour = view.colour === 'photo' ? 0 : view.colour === 'plain' ? 1 : 2;
     const u = new Float32Array(36);
     u.set(vp, 0);
     u.set([e[0], e[1], e[2], view.exag], 16);
     u.set([SUN[0], SUN[1], SUN[2], colour === 0 ? 0.35 : 1], 20);
-    u.set([T.x0 - ox, T.y1 - oy, 1 / (T.w * T.res), 1 / (T.h * T.res)], 24);
     u.set([model.zBase, model.zLo, 1 / (model.zHi - model.zLo), colour], 28);
     // points: as wide as their spacing (and at least a pixel or two) for the dense cloud; tie points 3 px
     const P = model.points, dense = P?.dense;
@@ -354,7 +353,7 @@ export function initViewer3d({ els, getProject, detail, onDownload, report, fmt 
       pass.draw(6 * G.points.n);
     } else {
       pass.setPipeline(pipes.mesh);
-      pass.setVertexBuffer(0, G.mesh.vb); pass.setIndexBuffer(G.mesh.ib, 'uint32');
+      pass.setVertexBuffer(0, G.mesh.vb); pass.setVertexBuffer(1, G.mesh.ub); pass.setIndexBuffer(G.mesh.ib, 'uint32');
       pass.drawIndexed(G.mesh.count);
     }
     pass.end();
@@ -474,6 +473,12 @@ export function initViewer3d({ els, getProject, detail, onDownload, report, fmt 
   $('v3Colour').addEventListener('change', (e) => { view.colour = e.target.value; draw(); });
   $('v3Exag').addEventListener('input', (e) => { view.exag = +e.target.value; $('v3ExagVal').textContent = `×${view.exag}`; draw(); });
   $('v3Detail').addEventListener('change', (e) => { detail.set(e.target.value); if (open && dev) load(); });
+  $('v3Method').addEventListener('change', (e) => {
+    method.set(e.target.value);
+    const p = getProject(), many = !!p?.recon?.dense || resolveMethod(p, e.target.value) === 'full';
+    showBtns.forEach((b) => { if (b.dataset.v3show === 'points') b.textContent = many ? 'Points' : 'Tie points'; });
+    if (open && dev) load();
+  });
   $('v3Top').addEventListener('click', () => { view.pitch = Math.PI / 2; clampView(); draw(); });
   $('v3Reset').addEventListener('click', reset);
   $('v3Compass').addEventListener('click', () => { view.yaw = 0; draw(); });
@@ -489,7 +494,8 @@ export function initViewer3d({ els, getProject, detail, onDownload, report, fmt 
     $('v3Close').focus({ preventScroll: true });
     showMsg('');
     $('v3Detail').value = detail.get();
-    const hasDense = !!project.recon.dense;
+    $('v3Method').value = method.get();
+    const hasDense = !!project.recon.dense || resolveMethod(project, method.get()) === 'full';
     showBtns.forEach((b) => { if (b.dataset.v3show === 'points') b.textContent = hasDense ? 'Points' : 'Tie points'; });
     if (!(await setupGPU())) return;
     load();

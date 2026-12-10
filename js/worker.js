@@ -12,6 +12,7 @@ import { renderGPU } from './gpurender.js';
 import { searchBatchGPU } from './gpumatch.js';
 import { denseSteps, denseLevel, denseTile } from './dense.js';
 import { denseLevelGPU } from './gpudense.js';
+import { sweepGPU } from './gpumvs.js';
 import { gpuStatus } from './gpu.js';
 import { LocalFrame, pxToLonLat, insideFn } from './geo.js';
 import { project, validR2 } from './camera.js';
@@ -20,6 +21,10 @@ import { downsampleRGBA, encodeTile, decodeTile, freeCanvas } from './tiles.js';
 import { deflateTile } from './tiff.js';
 import { writeScratch, readScratch, fileScratch } from './scratch.js';
 import { surfaceMesh } from './mesh.js';
+import { depthMap, half } from './mvs.js';
+import { pointsMesh } from './mesh3d.js';
+import { faceViews, mergeViews, faceNeighbours, chooseLabels, atlasPlan } from './texture3d.js';
+import { scaleIntrinsics } from './camera.js';
 
 const handlers = {
   gpuStatus: async () => ({ result: await gpuStatus() }),
@@ -38,7 +43,50 @@ const handlers = {
     const M = surfaceMesh(S, { bounds, inside, maxCells, maxTris, onProgress: (p) => { if (p - last >= 0.02 || p === 1) { last = p; progress(p); } } });
     return { result: M, transfer: [M.pos.buffer, M.idx.buffer] };
   },
+  // full 3D (see model3d.js): a photo's depth map, the mesh of the fused points, which photos see
+  // each triangle (a share of the photos), and the texture atlas's plan
+  depth3d,
+  mesh3d: ({ P, voxel, maxTris }, progress) => {
+    const M = pointsMesh(P, { voxel, maxTris, onProgress: throttle(progress) });
+    return { result: M, transfer: [M.pos.buffer, M.idx.buffer] };
+  },
+  faceViews: ({ M, cams, raster }) => { const V = faceViews(M, cams, { raster }); return { result: V, transfer: [V.cam.buffer, V.score.buffer] }; },
+  atlas3d: ({ M, parts, cams, side }) => {
+    const nt = M.idx.length / 3, V = mergeViews(parts, nt), nb = faceNeighbours(M.idx), lab = chooseLabels(V, nb, nt);
+    const A = atlasPlan(M, lab, nb, cams, { side });
+    A.draws = [...A.draws];
+    return { result: A, transfer: [A.pos.buffer, A.idx.buffer, A.uv.buffer, A.labels.buffer] };
+  },
 };
+
+/** progress(p), at most every 2% (and at the end). */
+function throttle(progress) {
+  let last = 0;
+  return (p) => { if (p - last >= 0.02 || p === 1) { last = p; progress(p); } };
+}
+
+/**
+ * A photo's depth map (mvs.js) from the match-size grey copies (halved halve times), with the
+ * photo's colours at the map's size. ref, nbs: { grey (greyArg), K (full size), R, C }, ref.file.
+ */
+async function depth3d({ ref, nbs, halve = 0, dmin, dmax, zlo, zhi, minScore, maxDepths, gpu = false }, progress) {
+  const load = async (v) => {
+    let img = await greyOf(v.grey), w = v.grey.w, h = v.grey.h, K = { ...scaleIntrinsics(v.K, w / v.K.w), w, h };
+    for (let k = 0; k < halve; k++) { img = half(img, w, h); w >>= 1; h >>= 1; K = { ...scaleIntrinsics(K, 0.5), w, h }; }
+    return { img, w, h, K, R: v.R, C: v.C };
+  };
+  const R0 = await load(ref), N = [];
+  for (const v of nbs) N.push(await load(v));
+  const r = await depthMap({ ref: R0, nbs: N, dmin, dmax, zlo, zhi, minScore, maxDepths }, throttle(progress), gpu ? sweepGPU : null);
+  const bmp = await createImageBitmap(ref.file, { resizeWidth: r.w, resizeHeight: r.h, resizeQuality: 'high', colorSpaceConversion: 'none', premultiplyAlpha: 'none' });
+  const [c, ctx] = canvas2d(r.w, r.h);
+  ctx.drawImage(bmp, 0, 0);
+  bmp.close();
+  const px = ctx.getImageData(0, 0, r.w, r.h).data, rgb = new Uint8Array(3 * r.w * r.h);
+  freeCanvas(c);
+  for (let p = 0; p < r.w * r.h; p++) { rgb[3 * p] = px[4 * p]; rgb[3 * p + 1] = px[4 * p + 1]; rgb[3 * p + 2] = px[4 * p + 2]; }
+  return { result: { depth: r.depth, rgb, w: r.w, h: r.h, K: R0.K, gpu: r.gpu, gpuError: r.gpuError }, transfer: [r.depth.buffer, rgb.buffer] };
+}
 
 self.onmessage = async (e) => {
   const { seq, type, payload } = e.data;

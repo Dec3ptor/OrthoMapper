@@ -1,18 +1,44 @@
-// The 3D model of a finished map, for the 3D view and the 3D model files: the surface as a
-// simplified triangle mesh trimmed to the mapped ground (made in a worker), the map drawn as its
-// texture, and the point cloud. Kept for the next use until the map or the area changes.
+// The 3D model of a finished map, for the 3D view and the 3D model files, made one of two ways:
+// - height map: the surface seen from above (the dense or tie-point surface) as a simplified triangle
+//   mesh trimmed to the mapped ground (made in a worker), with the map drawn as its texture. Quick,
+//   and right for straight-down photos, but walls and the sides of things are only slopes.
+// - full 3D: a depth map for every photo (mvs.js), fused into a 3D point cloud, meshed (mesh3d.js)
+//   and textured from the photos themselves (texture3d.js): walls, vehicles and overhangs where the
+//   photos saw them (angled photos, orbits). Slower.
+// Kept for the next use until the alignment, the map or the area changes.
 import { modelBounds } from './mesh.js';
 import { renderOrtho, nativeRes } from './gridmap.js';
 import { LocalFrame, insideFn } from './geo.js';
 import { heightFn, quantile } from './surface.js';
 import { RAMPS, rampLUT } from './measure.js';
+import { planViews, Fusion } from './mvs.js';
+import { enabledImages } from './dataset.js';
+import { mapLimit } from './pool.js';
 
-/** Mesh detail: the triangle budget. */
+/** Mesh detail: the triangle budget, and for full 3D the depth maps' size (long side, pixels). */
 export const DETAIL = {
-  low: { label: 'Low', tris: 250e3 },
-  medium: { label: 'Medium', tris: 1e6 },
-  high: { label: 'High', tris: 3e6 },
+  low: { label: 'Low', tris: 250e3, depth: 640 },
+  medium: { label: 'Medium', tris: 1e6, depth: 960 },
+  high: { label: 'High', tris: 3e6, depth: 1280 },
 };
+
+/** How the model is made: 'auto' picks full 3D when at least a quarter of the photos are tilted. */
+export const METHODS = {
+  auto: 'Auto',
+  height: 'Height map',
+  full: 'Full 3D',
+};
+const MB = 1024 * 1024;
+/** A worker job's progress (fractions only: the pool also says when a job starts). */
+const frac = (fn) => (fn ? (p) => { if (typeof p === 'number') fn(p); } : null);
+
+/** 'height' or 'full' for a method setting (see METHODS). */
+export function resolveMethod(project, method = 'auto') {
+  if (method === 'height' || method === 'full') return method;
+  const ims = enabledImages(project.ds).filter((im) => im.aligned);
+  const tilted = ims.filter((im) => im.ypr0 && im.ypr0.pitch > -70).length;
+  return ims.length && tilted >= 0.25 * ims.length ? 'full' : 'height';
+}
 
 /** The surface the model is made of: the dense surface when there is one, else the map's. */
 export const modelSurface = (r) => r.dense?.surface || r.surface;
@@ -32,7 +58,7 @@ export async function modelMesh(project, detail = 'medium', onProgress) {
   const small = project.mobile || project.lowMem;
   const plain = S.plane ? { plane: S.plane } : { x0: S.x0, y0: S.y0, cell: S.cell, w: S.w, h: S.h, z: S.z };
   const cov = r.coverage ? { x0: r.coverage.x0, y0: r.coverage.y0, cell: r.coverage.cell, w: r.coverage.w, h: r.coverage.h, z: r.coverage.z } : null;
-  const mesh = await project.pool.run('mesh', { S: plain, cov, area, bounds, maxCells: S.plane ? 1e6 : small ? 3e6 : 9e6, maxTris: (DETAIL[detail] || DETAIL.medium).tris }, [], onProgress);
+  const mesh = await project.pool.run('mesh', { S: plain, cov, area, bounds, maxCells: S.plane ? 1e6 : small ? 3e6 : 9e6, maxTris: (DETAIL[detail] || DETAIL.medium).tris }, [], frac(onProgress));
   mesh.bounds = bounds;
   (project.cache3d ||= {}).mesh = { S, key, mesh };
   return mesh;
@@ -66,18 +92,192 @@ export async function modelTexture(project, bounds, { side, pixels }, onProgress
 
 /** Forget the model (a new map, or memory needed). */
 export function dropModel(project) {
-  const t = project.cache3d?.tex?.tex;
-  if (t) t.canvas.width = t.canvas.height = 0;
+  const c = project.cache3d;
+  for (const t of [c?.tex?.tex, c?.fullTex?.tex]) if (t) t.canvas.width = t.canvas.height = 0;
   project.cache3d = null;
 }
 
 /**
- * The point cloud for the 3D view, relative to origin: the dense points with their colours, else
- * the tie points coloured by height. At most maxN (an even spread). { pos, col (RGBA), n, dense, cell }.
+ * The model for the 3D view or a file, either way (see the top): { kind ('height' | 'full'), mesh:
+ * { pos (x, y relative to origin, z), idx, uv (texture, 0..1 from its top left), nv, nt, origin,
+ * bounds, step, tolerance }, tex: { canvas, w, h }, cloud (full 3D: the fused points) }.
+ * onProgress(what, fraction).
  */
-export function modelPoints(project, origin, maxN = 3e6) {
+export async function model3D(project, { detail = 'medium', method = 'auto', forFile = false, texture = true } = {}, onProgress = () => {}) {
+  if (resolveMethod(project, method) === 'full') {
+    const { mesh, cloud } = await fullMesh(project, detail, onProgress);
+    const tex = texture ? await fullTexture(project, mesh, texSize(project, forFile), onProgress) : null;
+    return { kind: 'full', mesh: tex ? tex.mesh : mesh, tex: tex && { canvas: tex.canvas, w: tex.w, h: tex.h }, cloud };
+  }
+  const mesh = await modelMesh(project, detail, (p) => onProgress('Making the 3D model', p));
+  if (!texture) return { kind: 'height', mesh, tex: null };
+  const tex = await modelTexture(project, mesh.bounds, texSize(project, forFile), (p) => onProgress('Drawing the map onto it', p));
+  // the texture's place for each corner: the map's box
+  if (mesh.uvFor !== tex) {
+    const [ox, oy] = mesh.origin, uv = new Float32Array(2 * mesh.nv);
+    for (let i = 0; i < mesh.nv; i++) { uv[2 * i] = (mesh.pos[3 * i] + ox - tex.x0) / (tex.w * tex.res); uv[2 * i + 1] = (tex.y1 - mesh.pos[3 * i + 1] - oy) / (tex.h * tex.res); }
+    mesh.uv = uv; mesh.uvFor = tex;
+  }
+  return { kind: 'height', mesh, tex: { canvas: tex.canvas, w: tex.w, h: tex.h } };
+}
+
+/** The photos full 3D uses: aligned, with their grey copies. */
+const photos3D = (project) => enabledImages(project.ds).filter((im) => im.aligned && project.prep.has(im.id));
+
+/**
+ * Full 3D's point cloud: a depth map per photo (in the workers), fused as each map and its
+ * neighbours are in (see mvs.js Fusion). Points beyond 1.6 times a photo's median tie-point
+ * distance (the far background of an angled photo) are left out, as is everything outside the area
+ * to map. Returns { xyz, rgb, nrm, views, n, spacing }.
+ */
+export async function fullCloud(project, detail = 'medium', onProgress = () => {}) {
+  const r = project.recon, ds = project.ds, area = project.areaENU?.() || null;
+  const small = project.mobile || project.lowMem;
+  const target = Math.min((DETAIL[detail] || DETAIL.medium).depth, small ? 720 : Infinity);
+  const key = target + '|' + areaKey(area), c = project.cache3d?.cloud;
+  if (c && c.r === r && c.key === key) return c.cloud;
+  const ims = photos3D(project);
+  if (ims.length < 2) throw new Error('full 3D needs at least two aligned photos');
+  const cams = ims.map((im) => ({ K: ds.cameras[im.cam].K, R: im.R, C: im.C }));
+  const plan = planViews(cams, r.points.xyz, r.points.n, { maxN: small ? 4 : 5 });
+  const inA = area ? insideFn(area) : null;
+  const F = new Fusion(plan.map((p) => p.nb), { minViews: 2, tol: 0.01, inside: inA ? (x, y) => inA(x, y) : null });
+  const N = ims.length, part = new Float64Array(N);
+  let fused = 0, gpuMaps = 0;
+  const t0 = performance.now();
+  const tell = () => onProgress(`Depth maps (${fused} of ${N} joined)`, part.reduce((a, b) => a + b, 0) / N);
+  // one fusing run at a time, each until nothing more is ready
+  let chain = Promise.resolve();
+  const fuseReady = () => (chain = chain.then(async () => {
+    for (let list = F.ready(); list.length; list = F.ready()) {
+      for (const i of list) {
+        if (F.fused[i]) continue;
+        F.fuse(i); fused++; tell();
+        await new Promise((res) => setTimeout(res, 0)); // (the page stays responsive)
+      }
+    }
+    F.release();
+  }));
+  await mapLimit(ims.map((_, i) => i), project.poolSize, async (i) => {
+    const P = plan[i], im = ims[i];
+    if (!P.nb.length || !(P.dmax > P.dmin)) { F.add(i, { K: cams[i].K, R: im.R, C: im.C, w: 1, h: 1, depth: new Float32Array(1), rgb: null }); part[i] = 1; await fuseReady(); return; }
+    const g = project.greyArg(im.id), G = Math.max(g.w, g.h);
+    const halve = G > 1.3 * target ? (G > 2.6 * target ? 2 : 1) : 0, px = (g.w * g.h) / 4 ** halve;
+    // (an angled photo looks far past the subject: keep its depths to a little past the tie points')
+    const cap = Math.min(P.dmax, 1.6 * P.dmed);
+    const job = {
+      ref: { grey: g, K: cams[i].K, R: im.R, C: im.C, file: project.files.get(im.id) },
+      nbs: P.nb.map((j) => ({ grey: project.greyArg(ims[j].id), K: cams[j].K, R: ims[j].R, C: ims[j].C })),
+      halve, dmin: P.dmin, dmax: cap * 1.1, zlo: P.zlo, zhi: P.zhi, gpu: !!project.gpu?.dense,
+    };
+    const mem = ((P.nb.length + 1) * g.w * g.h * 6 + px * 110) / MB + 30;
+    const res = await project.pool.run('depth3d', job, [], frac((f) => { part[i] = f; tell(); }), mem);
+    part[i] = 1;
+    if (res.gpuError && project.gpu) project.gpuFailed('full 3D depth maps', res.gpuError);
+    if (res.gpu) gpuMaps++;
+    F.add(i, { K: res.K, R: im.R, C: im.C, w: res.w, h: res.h, depth: res.depth, rgb: res.rgb, maxDepth: cap });
+    await fuseReady();
+  });
+  await fuseReady();
+  const cloud = F.result();
+  project.log?.(`Full 3D: ${N} depth maps (${gpuMaps ? (gpuMaps === N ? 'on the GPU' : `${gpuMaps} on the GPU`) : 'on the CPU'}), ${cloud.n.toLocaleString('en-GB')} points, in ${((performance.now() - t0) / 1000).toFixed(0)} s.`);
+  if (cloud.n < 200) throw new Error('the photos gave too few 3D points for a full 3D model (they may not overlap enough, or see too little texture); try the height map');
+  (project.cache3d ||= {}).cloud = { r, key, cloud };
+  return cloud;
+}
+
+/**
+ * Full 3D's mesh (in a worker): the voxel about one and a half times the points' spacing, or
+ * coarser so that the mesh before simplifying is at most about three times the triangle budget.
+ */
+export async function fullMesh(project, detail = 'medium', onProgress = () => {}) {
+  const cloud = await fullCloud(project, detail, onProgress);
+  const maxTris = (DETAIL[detail] || DETAIL.medium).tris, c = project.cache3d?.fullMesh;
+  if (c && c.cloud === cloud && c.maxTris === maxTris) return { mesh: c.mesh, cloud };
+  const spacing = cloud.spacing || 0.05, area = cloud.n * spacing * spacing;
+  const voxel = Math.max(1.5 * spacing, Math.sqrt((2 * area) / (3 * maxTris)));
+  onProgress('Making the mesh', 0);
+  // the mesh needs only a few points per voxel face: an even share of a large cloud (less memory)
+  const most = Math.min(project.mobile || project.lowMem ? 2.5e6 : 10e6, Math.max(1e6, (8 * area) / (voxel * voxel)));
+  let P = { xyz: cloud.xyz, nrm: cloud.nrm, n: cloud.n };
+  if (cloud.n > most) {
+    const keep = Math.floor(most), xyz = new Float32Array(3 * keep), nrm = new Int8Array(3 * keep);
+    for (let k = 0; k < keep; k++) { const i = Math.floor((k * cloud.n) / keep); xyz.set(cloud.xyz.subarray(3 * i, 3 * i + 3), 3 * k); nrm.set(cloud.nrm.subarray(3 * i, 3 * i + 3), 3 * k); }
+    P = { xyz, nrm, n: keep };
+  }
+  const mesh = await project.pool.run('mesh3d', { P, voxel, maxTris }, [], frac((p) => onProgress('Making the mesh', p)), (P.n * 160 + 3 * maxTris * 120) / MB + 80);
+  if (!mesh.nt) throw new Error('the 3D points gave no surface');
+  mesh.tolerance = 0;
+  (project.cache3d ||= {}).fullMesh = { cloud, maxTris, mesh };
+  return { mesh, cloud };
+}
+
+/**
+ * Full 3D's texture: which photos see each triangle (the workers share the photos), the atlas plan
+ * (a worker), then the atlas drawn from the photos here. Returns { mesh (with uv: its vertices are
+ * copied where pieces meet), canvas, w, h }.
+ */
+export async function fullTexture(project, mesh, { side }, onProgress = () => {}) {
+  const c = project.cache3d?.fullTex;
+  if (c && c.mesh === mesh && c.side === side) return c.tex;
+  const ds = project.ds, ims = photos3D(project), small = project.mobile || project.lowMem;
+  const cams = ims.map((im, i) => ({ i, K: ds.cameras[im.cam].K, R: im.R, C: im.C }));
+  const M = { pos: mesh.pos, idx: mesh.idx, origin: mesh.origin };
+  const k = Math.max(1, Math.min(project.poolSize, Math.ceil(cams.length / 4))), shares = Array.from({ length: k }, () => []);
+  cams.forEach((cm, i) => shares[i % k].push(cm));
+  let got = 0;
+  onProgress('Choosing a photo for each triangle', 0);
+  const meshMB = (mesh.pos.byteLength + mesh.idx.byteLength) / MB;
+  const parts = await Promise.all(shares.map(async (cs) => {
+    const V = await project.pool.run('faceViews', { M, cams: cs, raster: small ? 512 : 800 }, [], null, meshMB * 3 + 40);
+    onProgress('Choosing a photo for each triangle', ++got / (k + 1));
+    return V;
+  }));
+  const A = await project.pool.run('atlas3d', { M, parts, cams, side }, [], null, meshMB * 8 + 80);
+  // the atlas: each photo decoded once (at the atlas's scale) and its pieces copied in
+  const canvas = document.createElement('canvas');
+  canvas.width = A.W; canvas.height = A.H;
+  const g = canvas.getContext('2d');
+  g.fillStyle = '#808080'; g.fillRect(0, 0, A.W, A.H);
+  g.imageSmoothingEnabled = true; g.imageSmoothingQuality = 'high';
+  let n = 0;
+  for (const [ci, list] of A.draws) {
+    const im = ims[ci], K = cams[ci].K, f = Math.min(1, A.scale * 1.25);
+    const opt = { colorSpaceConversion: 'none', premultiplyAlpha: 'none' };
+    const bmp = await createImageBitmap(project.files.get(im.id), f < 0.95 ? { ...opt, resizeWidth: Math.max(1, Math.round(K.w * f)), resizeHeight: Math.max(1, Math.round(K.h * f)), resizeQuality: 'high' } : opt);
+    const fx = bmp.width / K.w, fy = bmp.height / K.h;
+    for (const d of list) g.drawImage(bmp, d.sx * fx, d.sy * fy, d.sw * fx, d.sh * fy, d.dx, d.dy, d.dw, d.dh);
+    bmp.close();
+    onProgress('Texturing from the photos', ++n / A.draws.length);
+  }
+  const tex = { mesh: { ...mesh, pos: A.pos, idx: A.idx, uv: A.uv, nv: A.nv, nt: A.nt, pieces: A.pieces }, canvas, w: A.W, h: A.H };
+  if (c) c.tex.canvas.width = c.tex.canvas.height = 0;
+  (project.cache3d ||= {}).fullTex = { mesh, side, tex };
+  return tex;
+}
+
+/**
+ * The point cloud for the 3D view, relative to origin: full 3D's points (cloud), or the dense points
+ * with their colours, else the tie points coloured by height. At most maxN (an even spread).
+ * { pos, col (RGBA), n, dense, full, cell }.
+ */
+export function modelPoints(project, origin, maxN = 3e6, cloud = null) {
   const r = project.recon, D = r.dense, area = project.areaENU?.() || null, inA = area ? insideFn(area) : () => true;
   const [ox, oy] = origin;
+  if (cloud) {
+    // full 3D's fused points (already cut to the area)
+    const n = cloud.n, keep = Math.min(n, Math.floor(maxN)), pos = new Float32Array(3 * keep), col = new Uint8Array(4 * keep);
+    let m = 0, acc = 0;
+    for (let k = 0; k < n && m < keep; k++) {
+      acc += keep;
+      if (acc < n) continue;
+      acc -= n;
+      pos[3 * m] = cloud.xyz[3 * k] - ox; pos[3 * m + 1] = cloud.xyz[3 * k + 1] - oy; pos[3 * m + 2] = cloud.xyz[3 * k + 2];
+      col[4 * m] = cloud.rgb[3 * k]; col[4 * m + 1] = cloud.rgb[3 * k + 1]; col[4 * m + 2] = cloud.rgb[3 * k + 2]; col[4 * m + 3] = 255;
+      m++;
+    }
+    return { pos: pos.subarray(0, 3 * m), col: col.subarray(0, 4 * m), n: m, dense: true, full: true, cell: (cloud.spacing || 0.05) * Math.sqrt(n / Math.max(1, m)) };
+  }
   if (D) {
     const S = D.surface, { w, cell, x0, y0 } = S, N = w * S.h;
     let n = 0;

@@ -1,0 +1,160 @@
+// Full 3D on a synthetic scene (tests/scene3d.js: a 10 × 8 × 6 m box on textured ground, seen by
+// cameras on an orbit): depth maps, fusion, the mesh and its walls, simplifying, and the texture atlas.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { orbit, tiePoints, sceneDistance, BOX } from './scene3d.js';
+import { planViews, depthMap, fuseMaps, despeckle } from '../js/mvs.js';
+import { pointsMesh, simplifyMesh } from '../js/mesh3d.js';
+import { faceViews, mergeViews, faceNeighbours, chooseLabels, atlasPlan } from '../js/texture3d.js';
+
+// small pictures, so the whole file runs in seconds
+const cams = orbit({ n: 16, w: 240, h: 180, f: 200 });
+const plan = planViews(cams, tiePoints(2000), 2000, { maxN: 4 });
+const maps = [];
+for (let i = 0; i < cams.length; i++) {
+  const c = cams[i], P = plan[i], v = (j) => ({ K: cams[j].K, R: cams[j].R, C: cams[j].C, img: cams[j].img, w: cams[j].w, h: cams[j].h });
+  const r = await depthMap({ ref: v(i), nbs: P.nb.map(v), ...P });
+  maps.push({ K: c.K, R: c.R, C: c.C, w: r.w, h: r.h, depth: r.depth, nb: P.nb });
+}
+const cloud = fuseMaps(maps, { minViews: 2 });
+const WALLS = 2 * (BOX.x1 - BOX.x0 + BOX.y1 - BOX.y0) * BOX.top;
+
+function areas(M) {
+  let all = 0, walls = 0;
+  const p = M.pos;
+  for (let t = 0; t < M.nt; t++) {
+    const a = 3 * M.idx[3 * t], b = 3 * M.idx[3 * t + 1], c = 3 * M.idx[3 * t + 2];
+    const ux = p[b] - p[a], uy = p[b + 1] - p[a + 1], uz = p[b + 2] - p[a + 2], vx = p[c] - p[a], vy = p[c + 1] - p[a + 1], vz = p[c + 2] - p[a + 2];
+    const nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx, L = Math.hypot(nx, ny, nz);
+    all += L / 2;
+    if (Math.abs(nz) < 0.3 * L) walls += L / 2;
+  }
+  return { all, walls };
+}
+const offSurface = (M, tol) => {
+  let far = 0;
+  for (let v = 0; v < M.nv; v++) if (sceneDistance(M.pos[3 * v] + M.origin[0], M.pos[3 * v + 1] + M.origin[1], M.pos[3 * v + 2]) > tol) far++;
+  return far / M.nv;
+};
+
+test('neighbours: each photo pairs with photos beside it on the orbit, and has a depth range', () => {
+  for (let i = 0; i < cams.length; i++) {
+    const P = plan[i];
+    assert.ok(P.nb.length >= 2, `photo ${i}: ${P.nb.length} neighbours`);
+    for (const j of P.nb) { const d = Math.min(Math.abs(i - j), cams.length - Math.abs(i - j)); assert.ok(d <= 3, `photo ${i} paired with ${j}`); }
+    assert.ok(P.dmin > 5 && P.dmax < 80 && P.dmin < P.dmed && P.dmed < P.dmax, JSON.stringify(P));
+  }
+});
+
+test('depth maps: most of each picture, within a fraction of a percent', () => {
+  for (let i = 0; i < cams.length; i += 3) {
+    const c = cams[i], M = maps[i];
+    let gt = 0, n = 0, bad = 0;
+    const e = [];
+    for (let p = 0; p < M.w * M.h; p++) {
+      if (c.depth[p] > 0) gt++;
+      if (!(M.depth[p] > 0)) continue;
+      n++;
+      const re = Math.abs(M.depth[p] - c.depth[p]) / c.depth[p];
+      e.push(re);
+      if (re > 0.03) bad++;
+    }
+    e.sort((a, b) => a - b);
+    assert.ok(n > 0.7 * gt, `photo ${i}: ${n} of ${gt} pixels`);
+    assert.ok(e[e.length >> 1] < 0.005, `photo ${i}: median error ${e[e.length >> 1]}`);
+    assert.ok(bad < 0.03 * n, `photo ${i}: ${bad} of ${n} off by more than 3%`);
+  }
+});
+
+test('despeckle drops small islands and keeps large patches', () => {
+  const w = 40, h = 30, d = new Float32Array(w * h);
+  for (let y = 5; y < 25; y++) for (let x = 5; x < 30; x++) d[y * w + x] = 10 + 0.01 * x;
+  d[2 * w + 35] = 50; d[2 * w + 36] = 50; // an island of two
+  d[10 * w + 10] = 30; // a jump inside the patch: on its own
+  despeckle(d, w, h, 5);
+  assert.equal(d[2 * w + 35], 0);
+  assert.equal(d[10 * w + 10], 0);
+  assert.ok(d[20 * w + 20] > 0);
+});
+
+test('fusion: the points lie on the scene, the walls among them', () => {
+  assert.ok(cloud.n > 50000, `${cloud.n} points`);
+  let near = 0, wall = 0;
+  for (let i = 0; i < cloud.n; i++) {
+    if (sceneDistance(cloud.xyz[3 * i], cloud.xyz[3 * i + 1], cloud.xyz[3 * i + 2]) < 0.15) near++;
+    if (Math.abs(cloud.nrm[3 * i + 2]) < 40) wall++;
+  }
+  assert.ok(near > 0.97 * cloud.n, `${near} of ${cloud.n} within 15 cm`);
+  assert.ok(wall > 0.02 * cloud.n, `${wall} wall-facing points`);
+  assert.ok(cloud.spacing > 0.02 && cloud.spacing < 0.3, `spacing ${cloud.spacing}`);
+  for (let i = 0; i < cloud.n; i += 97) assert.ok(cloud.views[i] >= 2);
+});
+
+test('mesh: on the scene, with its walls, nearly every edge shared by at most two triangles', () => {
+  const M = pointsMesh(cloud, { voxel: 0.25, maxTris: 1e6 });
+  assert.ok(offSurface(M, 0.15) < 0.01, `off the surface: ${offSurface(M, 0.15)}`);
+  const { walls } = areas(M);
+  assert.ok(walls > 0.75 * WALLS && walls < 1.15 * WALLS, `walls ${walls.toFixed(0)} m² of ${WALLS}`);
+  const uses = new Map();
+  for (let t = 0; t < M.nt; t++) for (let k = 0; k < 3; k++) {
+    const a = M.idx[3 * t + k], b = M.idx[3 * t + ((k + 1) % 3)], key = Math.min(a, b) * 4194304 + Math.max(a, b);
+    uses.set(key, (uses.get(key) || 0) + 1);
+  }
+  // (surface nets join four triangles at an edge where a voxel face is a saddle: rare)
+  let over = 0;
+  for (const u of uses.values()) if (u > 2) over++;
+  assert.ok(over < 0.002 * uses.size, `${over} of ${uses.size} edges in more than two triangles`);
+  for (let t = 0; t < M.nt; t++) { const a = M.idx[3 * t], b = M.idx[3 * t + 1], c = M.idx[3 * t + 2]; assert.ok(a !== b && b !== c && a !== c); }
+});
+
+test('simplified mesh keeps to the budget, the surface and the walls', () => {
+  const M = pointsMesh(cloud, { voxel: 0.25, maxTris: 15000 });
+  assert.ok(M.nt <= 15000 && M.nt > 10000, `${M.nt} triangles`);
+  assert.ok(offSurface(M, 0.2) < 0.01, `off the surface: ${offSurface(M, 0.2)}`);
+  const { walls } = areas(M);
+  assert.ok(walls > 0.7 * WALLS, `walls ${walls.toFixed(0)} m² of ${WALLS}`);
+  // simplifying a flat grid: two triangles' worth of corners stay
+  const n = 20, pos = new Float32Array(3 * (n + 1) ** 2), idx = [];
+  for (let j = 0; j <= n; j++) for (let i = 0; i <= n; i++) pos.set([i, j, 0], 3 * (j * (n + 1) + i));
+  for (let j = 0; j < n; j++) for (let i = 0; i < n; i++) { const a = j * (n + 1) + i; idx.push(a, a + 1, a + n + 2, a, a + n + 2, a + n + 1); }
+  const S = simplifyMesh({ pos, idx: Uint32Array.from(idx), nv: (n + 1) ** 2, nt: 2 * n * n }, 50);
+  assert.ok(S.nt <= 50, `flat grid: ${S.nt} triangles`);
+  for (let v = 0; v < S.nv; v++) assert.equal(S.pos[3 * v + 2], 0);
+});
+
+test('texture: each triangle gets a photo that sees it, and the atlas shows that photo', () => {
+  const M = pointsMesh(cloud, { voxel: 0.25, maxTris: 40000 });
+  const cs = cams.map((c, i) => ({ i, K: c.K, R: c.R, C: c.C }));
+  const V = mergeViews([faceViews(M, cs.slice(0, 8), { raster: 240 }), faceViews(M, cs.slice(8), { raster: 240 })], M.nt);
+  const nb = faceNeighbours(M.idx), labels = chooseLabels(V, nb, M.nt);
+  let none = 0;
+  for (let t = 0; t < M.nt; t++) if (labels[t] < 0) none++;
+  assert.ok(none < 0.02 * M.nt, `${none} triangles unseen`);
+  const A = atlasPlan(M, labels, nb, cs, { side: 1024 });
+  assert.ok(A.W <= 1024 && A.H <= 1024 && A.nt === M.nt);
+  for (let i = 0; i < 2 * A.nv; i++) assert.ok(A.uv[i] >= 0 && A.uv[i] <= 1);
+  // paint the atlas as the app does (each piece copied from its photo), then compare triangle middles
+  const W = A.W, H = A.H, img = new Float32Array(W * H).fill(128);
+  for (const [c, list] of A.draws) {
+    const im = cams[c];
+    for (const d of list) for (let y = d.dy; y < d.dy + d.dh; y++) for (let x = d.dx; x < d.dx + d.dw; x++) {
+      const u = d.sx + ((x + 0.5 - d.dx) * d.sw) / d.dw - 0.5, v = d.sy + ((y + 0.5 - d.dy) * d.sh) / d.dh - 0.5;
+      const iu = Math.max(0, Math.min(im.w - 2, Math.floor(u))), iv = Math.max(0, Math.min(im.h - 2, Math.floor(v)));
+      const fx = Math.max(0, Math.min(1, u - iu)), fy = Math.max(0, Math.min(1, v - iv)), q = iv * im.w + iu;
+      img[y * W + x] = (im.img[q] * (1 - fx) + im.img[q + 1] * fx) * (1 - fy) + (im.img[q + im.w] * (1 - fx) + im.img[q + im.w + 1] * fx) * fy;
+    }
+  }
+  let err = 0, n = 0;
+  for (let t = 0; t < A.nt; t += 5) {
+    const L = A.labels[t];
+    if (L < 0) continue;
+    const [a, b, c] = [A.idx[3 * t], A.idx[3 * t + 1], A.idx[3 * t + 2]];
+    const u = ((A.uv[2 * a] + A.uv[2 * b] + A.uv[2 * c]) / 3) * W - 0.5, v = ((A.uv[2 * a + 1] + A.uv[2 * b + 1] + A.uv[2 * c + 1]) / 3) * H - 0.5;
+    const X = [0, 1, 2].map((k) => (A.pos[3 * a + k] + A.pos[3 * b + k] + A.pos[3 * c + k]) / 3 + (k < 2 ? A.origin[k] : 0));
+    const im = cams[L], R = im.R, dx = X[0] - im.C[0], dy = X[1] - im.C[1], dz = X[2] - im.C[2], zc = R[6] * dx + R[7] * dy + R[8] * dz;
+    const pu = (im.K.f * (R[0] * dx + R[1] * dy + R[2] * dz)) / zc + im.K.cx, pv = (im.K.f * (R[3] * dx + R[4] * dy + R[5] * dz)) / zc + im.K.cy;
+    err += Math.abs(im.img[Math.round(pv) * im.w + Math.round(pu)] - img[Math.round(v) * W + Math.round(u)]);
+    n++;
+  }
+  assert.ok(n > 1000 && err / n < 15, `mean difference ${(err / n).toFixed(1)} grey levels over ${n}`);
+});

@@ -619,6 +619,9 @@ export class Project {
     const meas = await mapLimit(course.map((_, k) => k), 4, async (k) => {
       if (!link[k]) return null;
       const a = ims[k], b = ims[k + 1], pa = this.prep.get(a.id), pb = this.prep.get(b.id);
+      // only straight-down photos: in a tilted one the picture's shift mixes near ground and far
+      // horizon, and an orbit turns the camera with the track (their gimbal heading is the one to trust)
+      if (a.ypr0.pitch > -75 || b.ypr0.pitch > -75) return null;
       const m = await this.shift(a, b);
       if (!m || !(m.ratio >= 1.6)) return null;
       const p = predShift(a, b, a.R, b.R);

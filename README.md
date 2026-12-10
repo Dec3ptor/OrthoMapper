@@ -229,6 +229,36 @@ away the next time and downloads in other formats only write the file.
 Where the browser has only a software GPU (Chrome with graphics acceleration turned off, for
 example), the 3D view still works, drawing off the page and copying each picture in, more slowly.
 
+**Full 3D.** The model above is a height map: one height for each spot on the ground, as seen from
+above. That is right for straight-down photos, but walls come out as slopes, and a tree or a car as a
+mound, because nothing under an edge was ever seen. *3D model method* (under the exports, and
+*Model* in the 3D view) chooses how the model is made:
+
+- *Height map*: as above. Quick, and the best for straight-down mapping flights.
+- *Full 3D*: a depth map for every photo (the distance to everything it shows, found by comparing
+  small patches with the photos beside it at many distances), the depth maps joined into a 3D point
+  cloud where at least two photos agree, a surface fitted to the points (walls, overhangs and the
+  sides of things included), simplified to the triangle budget, and textured from the photos
+  themselves: each triangle takes the photo that sees it best, with neighbouring triangles kept on
+  the same photo where it is nearly as good, so the texture has few seams. Slower, and only as good
+  as the photos' view of each side.
+- *Auto* (the default): full 3D when at least a quarter of the photos are tilted (the gimbal above
+  −70°: oblique, orbit or hand-held photos), else the height map.
+
+Full 3D needs photos that see the sides of things: an orbit, the oblique or double-grid patterns of
+the planner, or a straight-down flight plus a few angled passes. From straight-down photos alone it
+gives much the same as the height map. Depth maps are made from photos at about the detail's size
+(*Low* 640 px, *Medium* 960 px, *High* 1280 px, at most 720 px on a phone), the far background of
+angled photos (beyond 1.6 times the photo's median distance to its tie points) is left out, and so is everything
+outside the area to map. The depth search runs on the GPU when the build does (the same steps as the
+CPU code, and the same depths), else in the workers on the CPU. *Points* in the 3D view then shows
+the full 3D points, and the point cloud download is those points (the LAS user data is how many
+photos agreed on each). The 3D model files are as above, with the photos' texture.
+
+An angled photo sees far past the subject, so full 3D spreads the triangle budget over everything
+the photos see well. For more detail on one building or object, draw the area to map around it
+before building: only that is made into points and triangles.
+
 The point cloud can also be downloaded as PLY (binary, with colour; for MeshLab, Blender or
 CloudCompare) or XYZ text (`x y z r g b`, full UTM coordinates) instead of LAS: *Point cloud format*.
 
@@ -414,8 +444,16 @@ waypoint limit, battery). The *Custom* profile covers other cameras.
   against the photos: give the points as latitude/longitude in that frame (*Ask an AI* can help).
 - **Headings and heights are checked against the photos.** Some drones record a heading that is
   wrong, by up to 180° on a line flown backwards, or none at all. Each flight line's heading is
-  measured from how the picture moves between consecutive photos. Without relative altitude (older
-  firmware), the flying height is measured from the overlap in the same way.
+  measured from how the picture moves between consecutive photos. Only straight-down photos are
+  used for this: in a tilted photo the picture's movement mixes near ground and far horizon, and on
+  an orbit the camera turns with the track, so there the gimbal's own heading is trusted. Without
+  relative altitude (older firmware), the flying height is measured from the overlap in the same way.
+- **Full 3D** is as good as the photos' view of each side: a wall seen by no photo has a hole or a
+  guessed slope, and thin things (poles, wires, bare branches) and plain surfaces (white walls, still
+  water, glass) leave holes or noise, as in any photo-based 3D. Its mesh can have a few edges shared
+  by four triangles (where the fitted surface pinches), so its STL may need a repair in the slicer;
+  for 3D printing the height map's STL is always a clean closed solid. The depth maps take minutes on
+  a CPU (about 4 minutes for 31 photos on a 4-core computer at *Medium*); the GPU is much quicker.
 - **DJI `.txt` flight logs are encrypted**: convert them to CSV first (for example with a log viewer
   that exports CSV) and load the CSV.
 - **Tall objects**: the surface model comes from tie points, so very tall trees and building edges
@@ -490,6 +528,7 @@ waypoint limit, battery). The *Custom* profile covers other cameras.
 | [Sheffield Park 3](https://github.com/pierotofy/drone_dataset_sheffield_park_3) (Phantom 3 Advanced) | 32 | 32/32 aligned, 1.4 px, 3.3 cm map, about 100 s at High |
 | [Brighton Beach](https://github.com/pierotofy/drone_dataset_brighton_beach) (Phantom 3 Advanced) | 18 | 18/18 aligned, 0.6 px, 1.3 cm map, about 60 s at High and 105 s at Max. One line's recorded heading is 178° off; the heading check fixes it. |
 | [Toledo](https://github.com/OpenDroneMap/odm_data_toledo) (Phantom 3 Professional) | 87 | No heading or relative altitude in the photos. Both are measured from the photos, and 87/87 align. |
+| [Trzycatek](https://github.com/merkato/odm_trzycatek_dataset) (Phantom 3, orbit) | 31 | An orbit of a building, 62 m across at 50 m, the camera tilted 33–39° down. 31/31 aligned, 1.05 px, GPS corrections 2.0 m. *Full 3D* at *Medium*: 31 depth maps and 4.9 million points in about 4 minutes on a 4-core CPU, then 1 million triangles at 22 cm, textured from the photos; the building's walls, a parked car and the trees stand up instead of being mounds. |
 
 None of these come with surveyed GCPs, so ground control was tested on Brighton Beach with five
 points made from the photos' own tie points and moved by a known offset (1.7 m, −2.3 m and 31 m up),
