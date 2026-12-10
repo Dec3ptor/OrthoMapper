@@ -34,7 +34,7 @@ L.control.scale({ imperial: false, maxWidth: 160 }).addTo(map);
 const logLines = [];
 const CRUMB = 'om.buildRunning', LOWMEM = 'om.lowMem', PROC = 'om.processing'; // see crumbCheck
 // shown in each build's log and in the report after a crash, to tell which version of the app ran
-const APP_VERSION = '2026-12-10a';
+const APP_VERSION = '2026-12-10b';
 let project = newProject();
 let viewer3d = null; // the 3D view (set up further down)
 let preset = localStorage.getItem('om.preset') || 'high';
@@ -1346,6 +1346,10 @@ async function runExport(kind, say) {
   if (kind === 'mesh') {
     const r = await X.exportMesh(project, { format: $('meshFormat').value, detail: $('meshDetail').value, method: $('meshMethod').value }, (what, f) => say(`${what}… ${Math.round(f * 100)}%`));
     msg = `3D model (${FORMAT3D[r.format]}${r.format === 'obj' ? ', zip' : ''}, ${r.kind === 'full' ? 'full 3D' : 'height map'}): ${fmt(r.nt)} triangles ${r.kind === 'full' ? 'from' : 'on'} a ${fmt(r.step * 100)} cm ${r.kind === 'full' ? 'voxel grid' : 'grid'}, ${fmt(r.size / 1048576, 1)} MB${r.tex ? `, texture ${fmt(r.tex[0])} × ${fmt(r.tex[1])} px` : ''}${r.base != null ? `, a closed solid on a base at ${fmt(r.base, 1)} m` : ''}. Coordinates: UTM zone ${r.zone}${r.south ? 'S' : 'N'} (EPSG:${r.epsg}) less ${r.offset[0]} E, ${r.offset[1]} N, noted in the file; ${r.abs ? 'heights in the height system of your control points' : 'heights relative to take-off'}.`;
+  }
+  if (kind === 'splats') {
+    const r = await X.exportSplats(project, { detail: $('meshDetail').value }, (what, f) => say(`${what}… ${Math.round(f * 100)}%`));
+    msg = `Gaussian splats (.ply, for splat viewers and editors): ${fmt(r.n)} splats, ${fmt(r.size / 1048576, 1)} MB. Coordinates: UTM zone ${r.zone}${r.south ? 'S' : 'N'} (EPSG:${r.epsg}) less ${r.offset[0]} E, ${r.offset[1]} N, noted in the file, z up.`;
   }
   if (kind === 'tiles') { const r = await X.exportTiles(project); msg = `${fmt(r.count)} tiles, ${fmt(r.size / 1048576, 1)} MB.`; }
   if (kind === 'cameras') X.exportCameras(project);

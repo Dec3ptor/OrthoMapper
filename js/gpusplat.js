@@ -1,0 +1,694 @@
+// Training Gaussian splats on the GPU (WebGPU): splat.js's drawing and its gradients, step by step on
+// one photo at a time, then Adam. Each step:
+//   project  each splat as the photo's camera sees it (centre, 2D shape, tiles it touches); a
+//            running count hands each its place in the list of (tile, splat) entries
+//   (the count comes back: the list's length)
+//   emit     the entries' keys (tile, then depth) and splats; sort them (bitonic, in 512-entry
+//            chunks in shared memory, longer strides in passes); where each tile's run starts and ends
+//   forward  a workgroup per 16 × 16 tile: its splats in batches of 256 through shared memory, each
+//            pixel taking them nearest first; then the L1 loss's gradient against the photo (where
+//            its mask says the scene is)
+//   backward the same tiles, the batches back to front: each pixel's share of each splat's 2D
+//            gradients, summed for the batch in shared memory (fixed point) and added to the splat's
+//            (a compare-and-swap loop, once per batch)
+//   update   each splat seen: the 2D gradients through the projection (as splat.js
+//            projectBackward), then Adam; and the 2D gradient's size, for growing
+// Growing and pruning happen in JavaScript (splat.js densify) every so many steps.
+
+import { gpuDevice, pipeline, readBack, guarded } from './gpu.js';
+import { SF, densify, logit, learningRates } from './splat.js';
+
+const TILE = 16, CHUNK = 512;
+
+const PRELUDE = /* wgsl */ `
+struct U {
+  r0: vec4<f32>, r1: vec4<f32>, r2: vec4<f32>, // the camera's rotation (world → camera) by rows; w: f, cx, cy
+  c: vec4<f32>,   // its centre; w: the background's grey
+  dim: vec4<u32>, // picture w, h, tiles across, down
+  cnt: vec4<u32>, // splats, entries, sort length, the photo's offset
+  lr0: vec4<f32>, // learning rates: centre, opacity, size, turn
+  lr1: vec4<f32>, // colour, 1 − β1^t, 1 − β2^t, mode (0 train, 1 keep the gradients)
+};
+const NEAR = 0.2;
+const LOWPASS = 0.3;
+const ALPHA_MIN = 0.00392156862745098;
+const ALPHA_MAX = 0.99;
+const T_MIN = 0.0001;
+
+struct Cov { q0: vec3<f32>, q1: vec3<f32>, q2: vec3<f32>, e: vec3<f32>, m0: vec3<f32>, m1: vec3<f32>, m2: vec3<f32> };
+// M = Rq diag(exp s) by rows; Σ = M Mᵀ
+fn cov3(s: vec4<f32>, q4: vec4<f32>) -> Cov {
+  var c: Cov;
+  var L = length(q4);
+  if (L == 0.0) { L = 1.0; }
+  let q = q4 / L;
+  let w = q.x; let x = q.y; let y = q.z; let z = q.w;
+  c.q0 = vec3<f32>(1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - w * z), 2.0 * (x * z + w * y));
+  c.q1 = vec3<f32>(2.0 * (x * y + w * z), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - w * x));
+  c.q2 = vec3<f32>(2.0 * (x * z - w * y), 2.0 * (y * z + w * x), 1.0 - 2.0 * (x * x + y * y));
+  c.e = exp(s.xyz);
+  c.m0 = c.q0 * c.e; c.m1 = c.q1 * c.e; c.m2 = c.q2 * c.e;
+  return c;
+}
+// Mᵀ v
+fn mt(c: Cov, v: vec3<f32>) -> vec3<f32> { return c.m0 * v.x + c.m1 * v.y + c.m2 * v.z; }
+// M w
+fn mm(c: Cov, w: vec3<f32>) -> vec3<f32> { return vec3<f32>(dot(c.m0, w), dot(c.m1, w), dot(c.m2, w)); }
+
+fn depthKey(z: f32) -> u32 {
+  let t = (log(max(z, NEAR)) - log(NEAR)) / (log(20000.0) - log(NEAR));
+  return u32(clamp(floor(t * 262143.0), 0.0, 262143.0));
+}
+`;
+
+const PROJECT = PRELUDE + /* wgsl */ `
+@group(0) @binding(0) var<uniform> u: U;
+@group(0) @binding(1) var<storage, read> S: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read_write> PJ: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read_write> TL: array<vec4<u32>>;
+@group(0) @binding(4) var<storage, read_write> CNT: array<atomic<u32>>;
+
+@compute @workgroup_size(256)
+fn project(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let i = gid.x + gid.y * 65535u * 256u;
+  if (i >= u.cnt.x) { return; }
+  PJ[3u * i + 1u] = vec4<f32>(0.0);
+  TL[i] = vec4<u32>(0u);
+  let p = S[4u * i];
+  let R0 = u.r0.xyz; let R1 = u.r1.xyz; let R2 = u.r2.xyz;
+  let f = u.r0.w; let cx = u.r1.w; let cy = u.r2.w;
+  let d = p.xyz - u.c.xyz;
+  let X = dot(R0, d); let Y = dot(R1, d); let Z = dot(R2, d);
+  if (Z < NEAR) { return; }
+  let c = cov3(S[4u * i + 1u], S[4u * i + 2u]);
+  let W = f32(u.dim.x); let H = f32(u.dim.y);
+  let limx = 1.3 * (W / 2.0 / f); let limy = 1.3 * (H / 2.0 / f);
+  let xz = clamp(X / Z, -limx, limx); let yz = clamp(Y / Z, -limy, limy);
+  let T0 = (f / Z) * R0 - (f * xz / Z) * R2;
+  let T1 = (f / Z) * R1 - (f * yz / Z) * R2;
+  let P0 = mt(c, T0); let P1 = mt(c, T1);
+  let a = dot(P0, P0) + LOWPASS; let b = dot(P0, P1); let cc = dot(P1, P1) + LOWPASS;
+  let det = a * cc - b * b;
+  if (!(det > 0.0)) { return; }
+  let mid = 0.5 * (a + cc);
+  let lam = mid + sqrt(max(0.1, mid * mid - det));
+  let r = ceil(3.0 * sqrt(lam));
+  let uu = f * (X / Z) + cx; let vv = f * (Y / Z) + cy;
+  let tx = f32(u.dim.z); let ty = f32(u.dim.w);
+  let x0 = clamp(floor((uu - r) / 16.0), 0.0, tx); let x1 = clamp(floor((uu + r) / 16.0) + 1.0, 0.0, tx);
+  let y0 = clamp(floor((vv - r) / 16.0), 0.0, ty); let y1 = clamp(floor((vv + r) / 16.0) + 1.0, 0.0, ty);
+  if (x1 <= x0 || y1 <= y0) { return; }
+  let n = u32((x1 - x0) * (y1 - y0));
+  let col = S[4u * i + 3u];
+  PJ[3u * i] = vec4<f32>(uu, vv, cc / det, -b / det);
+  PJ[3u * i + 1u] = vec4<f32>(a / det, 1.0 / (1.0 + exp(-p.w)), Z, r);
+  PJ[3u * i + 2u] = vec4<f32>(col.xyz, 0.0);
+  let off = atomicAdd(&CNT[0], n);
+  TL[i] = vec4<u32>(off, n, u32(x0) | (u32(y0) << 16u), u32(x1) | (u32(y1) << 16u));
+}
+`;
+
+const EMIT = /* wgsl */ `
+struct U { r0: vec4<f32>, r1: vec4<f32>, r2: vec4<f32>, c: vec4<f32>, dim: vec4<u32>, cnt: vec4<u32>, lr0: vec4<f32>, lr1: vec4<f32> };
+@group(0) @binding(0) var<uniform> u: U;
+@group(0) @binding(1) var<storage, read> PJ: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> TL: array<vec4<u32>>;
+@group(0) @binding(3) var<storage, read_write> K: array<u32>;
+@group(0) @binding(4) var<storage, read_write> V: array<u32>;
+const NEAR = 0.2;
+fn depthKey(z: f32) -> u32 {
+  let t = (log(max(z, NEAR)) - log(NEAR)) / (log(20000.0) - log(NEAR));
+  return u32(clamp(floor(t * 262143.0), 0.0, 262143.0));
+}
+@compute @workgroup_size(256)
+fn emit(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let i = gid.x + gid.y * 65535u * 256u;
+  if (i >= u.cnt.x) { return; }
+  let t = TL[i];
+  if (t.y == 0u) { return; }
+  let dk = depthKey(PJ[3u * i + 1u].z);
+  let x0 = t.z & 0xffffu; let y0 = t.z >> 16u; let x1 = t.w & 0xffffu; let y1 = t.w >> 16u;
+  var o = t.x;
+  for (var y = y0; y < y1; y++) {
+    for (var x = x0; x < x1; x++) {
+      K[o] = ((y * u.dim.z + x) << 18u) | dk;
+      V[o] = i;
+      o++;
+    }
+  }
+}
+// the sort's padding (past the entries: last)
+@compute @workgroup_size(256)
+fn pad(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let i = u.cnt.y + gid.x + gid.y * 65535u * 256u;
+  if (i < u.cnt.z) { K[i] = 0xffffffffu; }
+}
+`;
+
+const SORT = /* wgsl */ `
+@group(0) @binding(0) var<uniform> sp: vec4<u32>; // k, j, length
+@group(0) @binding(1) var<storage, read_write> K: array<u32>;
+@group(0) @binding(2) var<storage, read_write> V: array<u32>;
+var<workgroup> lk: array<u32, ${CHUNK}>;
+var<workgroup> lv: array<u32, ${CHUNK}>;
+
+fn cmpSwap(i: u32, l: u32, asc: bool) {
+  let a = lk[i]; let b = lk[l];
+  if (a != b && (a > b) == asc) { lk[i] = b; lk[l] = a; let t = lv[i]; lv[i] = lv[l]; lv[l] = t; }
+}
+// each 512-entry chunk sorted (k up to 512), up or down as the network has it
+@compute @workgroup_size(256)
+fn sortLocal(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+  let base = (wg.x + wg.y * 65535u) * ${CHUNK}u;
+  lk[li] = K[base + li]; lk[li + 256u] = K[base + li + 256u];
+  lv[li] = V[base + li]; lv[li + 256u] = V[base + li + 256u];
+  workgroupBarrier();
+  for (var k = 2u; k <= ${CHUNK}u; k = k << 1u) {
+    for (var j = k >> 1u; j > 0u; j = j >> 1u) {
+      let i = 2u * j * (li / j) + (li % j);
+      cmpSwap(i, i + j, ((base + i) & k) == 0u);
+      workgroupBarrier();
+    }
+  }
+  K[base + li] = lk[li]; K[base + li + 256u] = lk[li + 256u];
+  V[base + li] = lv[li]; V[base + li + 256u] = lv[li + 256u];
+}
+// one long stride j of step k: a pair per thread
+@compute @workgroup_size(256)
+fn sortStep(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let p = gid.x + gid.y * 65535u * 256u;
+  if (p >= sp.z / 2u) { return; }
+  let k = sp.x; let j = sp.y;
+  let i = 2u * j * (p / j) + (p % j); let l = i + j;
+  let a = K[i]; let b = K[l];
+  if (a != b && (a > b) == ((i & k) == 0u)) { K[i] = b; K[l] = a; let t = V[i]; V[i] = V[l]; V[l] = t; }
+}
+// the strides under 512 of step k, in shared memory
+@compute @workgroup_size(256)
+fn sortMerge(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+  let base = (wg.x + wg.y * 65535u) * ${CHUNK}u;
+  let k = sp.x;
+  lk[li] = K[base + li]; lk[li + 256u] = K[base + li + 256u];
+  lv[li] = V[base + li]; lv[li + 256u] = V[base + li + 256u];
+  workgroupBarrier();
+  for (var j = ${CHUNK / 2}u; j > 0u; j = j >> 1u) {
+    let i = 2u * j * (li / j) + (li % j);
+    cmpSwap(i, i + j, ((base + i) & k) == 0u);
+    workgroupBarrier();
+  }
+  K[base + li] = lk[li]; K[base + li + 256u] = lk[li + 256u];
+  V[base + li] = lv[li]; V[base + li + 256u] = lv[li + 256u];
+}
+`;
+
+const RANGES = /* wgsl */ `
+struct U { r0: vec4<f32>, r1: vec4<f32>, r2: vec4<f32>, c: vec4<f32>, dim: vec4<u32>, cnt: vec4<u32>, lr0: vec4<f32>, lr1: vec4<f32> };
+@group(0) @binding(0) var<uniform> u: U;
+@group(0) @binding(1) var<storage, read> K: array<u32>;
+@group(0) @binding(2) var<storage, read_write> RG: array<vec2<u32>>;
+@compute @workgroup_size(256)
+fn ranges(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let i = gid.x + gid.y * 65535u * 256u;
+  let n = u.cnt.y;
+  if (i >= n) { return; }
+  let t = K[i] >> 18u;
+  if (i == 0u || (K[i - 1u] >> 18u) != t) { RG[t].x = i; }
+  if (i == n - 1u || (K[i + 1u] >> 18u) != t) { RG[t].y = i + 1u; }
+}
+`;
+
+const RASTER = PRELUDE + /* wgsl */ `
+@group(0) @binding(0) var<uniform> u: U;
+@group(0) @binding(1) var<storage, read> PJ: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> V: array<u32>;
+@group(0) @binding(3) var<storage, read> RG: array<vec2<u32>>;
+@group(0) @binding(4) var<storage, read> IMG: array<u32>;
+@group(0) @binding(5) var<storage, read_write> PX: array<vec4<f32>>;
+@group(0) @binding(6) var<storage, read_write> CNT: array<atomic<u32>>;
+@group(0) @binding(7) var<storage, read_write> G: array<atomic<u32>>;
+
+// (shared memory: at most 16 KB everywhere)
+var<workgroup> sA: array<vec4<f32>, 256>; // u, v, A, B
+var<workgroup> sB: array<vec4<f32>, 256>; // Cc, opacity, red, green
+var<workgroup> sb: array<f32, 256>;       // blue
+var<workgroup> sE: array<u32, 256>;
+var<workgroup> wr: vec2<u32>;
+const BB = 128u; // the backward pass's batch
+var<workgroup> acc: array<atomic<i32>, 1152>; // 9 per splat of its batch
+
+const SC = 32768.0; // fixed point for the sums
+
+fn load(e: u32, end: u32, li: u32) {
+  if (e < end) {
+    let s = V[e];
+    let b = PJ[3u * s + 1u]; let c = PJ[3u * s + 2u];
+    sE[li] = s; sA[li] = PJ[3u * s]; sB[li] = vec4<f32>(b.x, b.y, c.x, c.y); sb[li] = c.z;
+  }
+}
+
+@compute @workgroup_size(16, 16)
+fn forward(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) l: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+  let tile = wg.y * u.dim.z + wg.x;
+  if (li == 0u) { wr = RG[tile]; }
+  let r = workgroupUniformLoad(&wr);
+  let px = wg.x * 16u + l.x; let py = wg.y * 16u + l.y;
+  let inside = px < u.dim.x && py < u.dim.y;
+  let pf = vec2<f32>(f32(px), f32(py));
+  var T = 1.0; var col = vec3<f32>(0.0); var last = 0u; var done = !inside;
+  let nb = (r.y - r.x + 255u) / 256u;
+  for (var b = 0u; b < nb; b++) {
+    workgroupBarrier();
+    load(r.x + b * 256u + li, r.y, li);
+    workgroupBarrier();
+    let m = min(256u, r.y - r.x - b * 256u);
+    for (var j = 0u; j < m; j++) {
+      if (done) { continue; }
+      let A = sA[j]; let d = A.xy - pf;
+      let power = -0.5 * (A.z * d.x * d.x + sB[j].x * d.y * d.y) - A.w * d.x * d.y;
+      if (power > 0.0) { continue; }
+      let al = min(ALPHA_MAX, sB[j].y * exp(power));
+      if (al < ALPHA_MIN) { continue; }
+      let Tn = T * (1.0 - al);
+      if (Tn < T_MIN) { done = true; continue; }
+      col += vec3<f32>(sB[j].z, sB[j].w, sb[j]) * (al * T);
+      T = Tn;
+      last = b * 256u + j + 1u;
+    }
+  }
+  if (!inside) { return; }
+  let q = py * u.dim.x + px;
+  let out = col + vec3<f32>(T * u.c.w);
+  // the loss against the photo (its alpha: the mask)
+  let ph = unpack4x8unorm(IMG[u.cnt.w + q]);
+  var g = vec3<f32>(0.0);
+  if (ph.w > 0.5) {
+    let dd = out - ph.xyz;
+    g = sign(dd);
+    atomicAdd(&CNT[1], u32(round((abs(dd.x) + abs(dd.y) + abs(dd.z)) * 64.0)));
+    atomicAdd(&CNT[2], 1u);
+  }
+  PX[2u * q] = vec4<f32>(T, bitcast<f32>(last), 0.0, 0.0);
+  PX[2u * q + 1u] = vec4<f32>(g, 0.0);
+  if (u.lr1.w > 1.5) { PX[2u * q] = vec4<f32>(out, T); }
+}
+
+fn addF(i: u32, v: f32) {
+  if (v == 0.0) { return; }
+  var old = atomicLoad(&G[i]);
+  loop {
+    let r = atomicCompareExchangeWeak(&G[i], old, bitcast<u32>(bitcast<f32>(old) + v));
+    if (r.exchanged) { break; }
+    old = r.old_value;
+  }
+}
+
+@compute @workgroup_size(16, 16)
+fn backward(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) l: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+  let tile = wg.y * u.dim.z + wg.x;
+  if (li == 0u) { wr = RG[tile]; }
+  let r = workgroupUniformLoad(&wr);
+  let px = wg.x * 16u + l.x; let py = wg.y * 16u + l.y;
+  let inside = px < u.dim.x && py < u.dim.y;
+  let pf = vec2<f32>(f32(px), f32(py));
+  var T = 1.0; var last = 0u; var g = vec3<f32>(0.0);
+  if (inside) {
+    let q = py * u.dim.x + px;
+    let a = PX[2u * q];
+    T = a.x; last = bitcast<u32>(a.y); g = PX[2u * q + 1u].xyz;
+  }
+  var behind = vec3<f32>(T * u.c.w);
+  let nb = (r.y - r.x + BB - 1u) / BB;
+  for (var bi = 0u; bi < nb; bi++) {
+    let b = nb - 1u - bi;
+    workgroupBarrier();
+    if (li < BB) {
+      load(r.x + b * BB + li, r.y, li);
+      for (var k = 0u; k < 9u; k++) { atomicStore(&acc[9u * li + k], 0); }
+    }
+    workgroupBarrier();
+    let m = min(BB, r.y - r.x - b * BB);
+    for (var jj = 0u; jj < m; jj++) {
+      let j = m - 1u - jj;
+      if (b * BB + j >= last) { continue; }
+      let A = sA[j]; let d = A.xy - pf; let Cc = sB[j].x; let a0 = sB[j].y;
+      let power = -0.5 * (A.z * d.x * d.x + Cc * d.y * d.y) - A.w * d.x * d.y;
+      if (power > 0.0) { continue; }
+      let G0 = exp(power); let raw = a0 * G0; let al = min(ALPHA_MAX, raw);
+      if (al < ALPHA_MIN) { continue; }
+      let Tb = T / (1.0 - al);
+      let c = vec3<f32>(sB[j].z, sB[j].w, sb[j]);
+      let dAl = dot(g, c * Tb - behind / (1.0 - al));
+      let dc = g * (al * Tb);
+      behind += c * (al * Tb);
+      T = Tb;
+      atomicAdd(&acc[9u * j + 6u], i32(round(dc.x * SC)));
+      atomicAdd(&acc[9u * j + 7u], i32(round(dc.y * SC)));
+      atomicAdd(&acc[9u * j + 8u], i32(round(dc.z * SC)));
+      if (raw > ALPHA_MAX) { continue; }
+      let dP = dAl * a0 * G0;
+      atomicAdd(&acc[9u * j + 5u], i32(round(dAl * G0 * a0 * (1.0 - a0) * SC)));
+      atomicAdd(&acc[9u * j], i32(round(dP * -(A.z * d.x + A.w * d.y) * SC)));
+      atomicAdd(&acc[9u * j + 1u], i32(round(dP * -(Cc * d.y + A.w * d.x) * SC)));
+      // (the shape's, scaled to about one: × A, √(A Cc), Cc)
+      atomicAdd(&acc[9u * j + 2u], i32(round(dP * -0.5 * d.x * d.x * A.z * SC)));
+      atomicAdd(&acc[9u * j + 3u], i32(round(dP * -d.x * d.y * sqrt(A.z * Cc) * SC)));
+      atomicAdd(&acc[9u * j + 4u], i32(round(dP * -0.5 * d.y * d.y * Cc * SC)));
+    }
+    workgroupBarrier();
+    if (li < BB && r.x + b * BB + li < r.y) {
+      let s = sE[li]; let A = sA[li]; let Cc = sB[li].x;
+      var un = array<f32, 9>(1.0, 1.0, 1.0 / A.z, 1.0 / sqrt(A.z * Cc), 1.0 / Cc, 1.0, 1.0, 1.0, 1.0);
+      for (var k = 0u; k < 9u; k++) { addF(10u * s + k, f32(atomicLoad(&acc[9u * li + k])) / SC * un[k]); }
+    }
+  }
+}
+`;
+
+const UPDATE = PRELUDE + /* wgsl */ `
+@group(0) @binding(0) var<uniform> u: U;
+@group(0) @binding(1) var<storage, read_write> S: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read_write> M: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read> PJ: array<vec4<f32>>;
+@group(0) @binding(4) var<storage, read> G: array<f32>;
+@group(0) @binding(5) var<storage, read_write> ST: array<vec2<f32>>;
+@group(0) @binding(6) var<storage, read_write> GR: array<vec4<f32>>;
+
+fn adam(j: u32, g: vec4<f32>, lr: vec4<f32>) {
+  let m = 0.9 * M[2u * j] + 0.1 * g;
+  let v = 0.999 * M[2u * j + 1u] + 0.001 * g * g;
+  M[2u * j] = m; M[2u * j + 1u] = v;
+  S[j] -= lr * (m / u.lr1.y) / (sqrt(v / u.lr1.z) + 1e-15);
+}
+
+@compute @workgroup_size(256)
+fn update(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let i = gid.x + gid.y * 65535u * 256u;
+  if (i >= u.cnt.x || PJ[3u * i + 1u].w == 0.0) { return; }
+  let gu = G[10u * i]; let gv = G[10u * i + 1u]; let gA = G[10u * i + 2u]; let gB = G[10u * i + 3u]; let gC = G[10u * i + 4u];
+  let R0 = u.r0.xyz; let R1 = u.r1.xyz; let R2 = u.r2.xyz; let f = u.r0.w;
+  let p = S[4u * i];
+  let dd = p.xyz - u.c.xyz;
+  let X = dot(R0, dd); let Y = dot(R1, dd); let Z = dot(R2, dd);
+  let c = cov3(S[4u * i + 1u], S[4u * i + 2u]);
+  let W = f32(u.dim.x); let H = f32(u.dim.y);
+  let limx = 1.3 * (W / 2.0 / f); let limy = 1.3 * (H / 2.0 / f);
+  let cxz = clamp(X / Z, -limx, limx); let cyz = clamp(Y / Z, -limy, limy);
+  let freeX = cxz == X / Z; let freeY = cyz == Y / Z;
+  let T0 = (f / Z) * R0 - (f * cxz / Z) * R2;
+  let T1 = (f / Z) * R1 - (f * cyz / Z) * R2;
+  let P0 = mt(c, T0); let P1 = mt(c, T1);
+  let a = dot(P0, P0) + LOWPASS; let b = dot(P0, P1); let cc = dot(P1, P1) + LOWPASS;
+  let det = a * cc - b * b; let d2 = det * det;
+  let ga = (-cc * cc * gA + b * cc * gB - b * b * gC) / d2;
+  let gb = (2.0 * b * cc * gA - (det + 2.0 * b * b) * gB + 2.0 * a * b * gC) / d2;
+  let gc = (-b * b * gA + a * b * gB - a * a * gC) / d2;
+  let ST0 = mm(c, P0); let ST1 = mm(c, P1);
+  let gT0 = 2.0 * ga * ST0 + gb * ST1; let gT1 = 2.0 * gc * ST1 + gb * ST0;
+  let h0 = 2.0 * ga * P0 + gb * P1; let h1 = gb * P0 + 2.0 * gc * P1;
+  let gM0 = T0.x * h0 + T1.x * h1; let gM1 = T0.y * h0 + T1.y * h1; let gM2 = T0.z * h0 + T1.z * h1;
+  let gJ00 = dot(gT0, R0); let gJ02 = dot(gT0, R2); let gJ11 = dot(gT1, R1); let gJ12 = dot(gT1, R2);
+  let Z2 = Z * Z;
+  var gX = gu * (f / Z); var gY = gv * (f / Z);
+  var gZ = -gu * (f * X / Z2) - gv * (f * Y / Z2) - (gJ00 + gJ11) * (f / Z2);
+  if (freeX) { gX += gJ02 * (-f / Z2); gZ += gJ02 * (2.0 * f * X / (Z2 * Z)); } else { gZ += gJ02 * (f * cxz / Z2); }
+  if (freeY) { gY += gJ12 * (-f / Z2); gZ += gJ12 * (2.0 * f * Y / (Z2 * Z)); } else { gZ += gJ12 * (f * cyz / Z2); }
+  let gp = R0 * gX + R1 * gY + R2 * gZ;
+  let gs = c.e * (c.q0 * gM0 + c.q1 * gM1 + c.q2 * gM2);
+  let r0 = gM0 * c.e; let r1 = gM1 * c.e; let r2 = gM2 * c.e;
+  let q4 = S[4u * i + 2u];
+  var qn = length(q4);
+  if (qn == 0.0) { qn = 1.0; }
+  let q = q4 / qn;
+  let qw = q.x; let qx = q.y; let qy = q.z; let qz = q.w;
+  let gw = 2.0 * (-qz * r0.y + qy * r0.z + qz * r1.x - qx * r1.z - qy * r2.x + qx * r2.y);
+  let gx = 2.0 * (qy * r0.y + qz * r0.z + qy * r1.x - 2.0 * qx * r1.y - qw * r1.z + qz * r2.x + qw * r2.y - 2.0 * qx * r2.z);
+  let gy = 2.0 * (-2.0 * qy * r0.x + qx * r0.y + qw * r0.z + qx * r1.x + qz * r1.z - qw * r2.x + qz * r2.y - 2.0 * qy * r2.z);
+  let gz = 2.0 * (-2.0 * qz * r0.x - qw * r0.y + qx * r0.z + qw * r1.x - 2.0 * qz * r1.y + qy * r1.z + qx * r2.x + qy * r2.y);
+  let gq = vec4<f32>(gw, gx, gy, gz);
+  let gqn = (gq - q * dot(q, gq)) / qn;
+  let gpo = vec4<f32>(gp, G[10u * i + 5u]);
+  let gsz = vec4<f32>(gs, 0.0);
+  let gcol = vec4<f32>(G[10u * i + 6u], G[10u * i + 7u], G[10u * i + 8u], 0.0);
+  ST[i] += vec2<f32>(length(vec2<f32>(gu, gv)), 1.0);
+  if (u.lr1.w > 0.5) {
+    GR[4u * i] = gpo; GR[4u * i + 1u] = gsz; GR[4u * i + 2u] = gqn; GR[4u * i + 3u] = gcol;
+    return;
+  }
+  adam(4u * i, gpo, vec4<f32>(u.lr0.x, u.lr0.x, u.lr0.x, u.lr0.y));
+  adam(4u * i + 1u, gsz, vec4<f32>(u.lr0.z, u.lr0.z, u.lr0.z, 0.0));
+  adam(4u * i + 2u, gqn, vec4<f32>(u.lr0.w));
+  adam(4u * i + 3u, gcol, vec4<f32>(u.lr1.x, u.lr1.x, u.lr1.x, 0.0));
+}
+`;
+
+const STOR = () => GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC;
+const pow2 = (n) => 2 ** Math.ceil(Math.log2(Math.max(CHUNK, n)));
+// workgroups for n threads of 256 (two dimensions past 65535)
+const groups = (n) => { const g = Math.max(1, Math.ceil(n / 256)); return g <= 65535 ? [g, 1] : [65535, Math.ceil(g / 65535)]; };
+
+/**
+ * Splats on the GPU, with the photos to fit them to. views: [{ cam: { f, cx, cy, w, h, R, C },
+ * img: Uint32Array (RGBA8 per pixel, alpha 255 where the scene is, 0 elsewhere) }].
+ */
+export class SplatGPU {
+  static async create(views, { bg = 0 } = {}) {
+    const device = await gpuDevice();
+    const g = new SplatGPU();
+    g.device = device; g.views = views; g.bg = bg;
+    let off = 0;
+    g.offsets = views.map((v) => { const o = off; off += v.cam.w * v.cam.h; return o; });
+    const all = new Uint32Array(Math.max(4, off));
+    views.forEach((v, i) => all.set(v.img, g.offsets[i]));
+    g.img = device.createBuffer({ size: all.byteLength, usage: STOR() });
+    device.queue.writeBuffer(g.img, 0, all);
+    const maxPix = Math.max(...views.map((v) => v.cam.w * v.cam.h)), maxTiles = Math.max(...views.map((v) => Math.ceil(v.cam.w / TILE) * Math.ceil(v.cam.h / TILE)));
+    if (maxTiles >= 16383) throw new Error('splat photos too large');
+    g.px = device.createBuffer({ size: maxPix * 32, usage: STOR() });
+    g.rg = device.createBuffer({ size: maxTiles * 8, usage: STOR() });
+    g.cnt = device.createBuffer({ size: 16, usage: STOR() });
+    g.u = device.createBuffer({ size: 128, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    g.cap = 0; g.n = 0; g.ncap = 0; g.sortU = new Map();
+    g.p = {
+      project: pipeline(device, PROJECT, 'project'), emit: pipeline(device, EMIT, 'emit'), pad: pipeline(device, EMIT, 'pad'),
+      sortLocal: pipeline(device, SORT, 'sortLocal'), sortStep: pipeline(device, SORT, 'sortStep'), sortMerge: pipeline(device, SORT, 'sortMerge'),
+      ranges: pipeline(device, RANGES, 'ranges'), forward: pipeline(device, RASTER, 'forward'), backward: pipeline(device, RASTER, 'backward'), update: pipeline(device, UPDATE, 'update'),
+    };
+    return g;
+  }
+
+  /** The splats (S: SF floats each) and their Adam state (A: 2·SF each, zeros when null). */
+  setSplats(S, n, A = null) {
+    const d = this.device;
+    if (n > this.ncap) {
+      for (const b of [this.S, this.M, this.PJ, this.TL, this.G, this.ST, this.GR]) b?.destroy();
+      const c = Math.ceil(n * 1.3) + 1024;
+      this.ncap = c;
+      this.S = d.createBuffer({ size: c * SF * 4, usage: STOR() });
+      this.M = d.createBuffer({ size: c * SF * 8, usage: STOR() });
+      this.PJ = d.createBuffer({ size: c * 48, usage: STOR() });
+      this.TL = d.createBuffer({ size: c * 16, usage: STOR() });
+      this.G = d.createBuffer({ size: c * 40, usage: STOR() });
+      this.ST = d.createBuffer({ size: c * 8, usage: STOR() });
+      this.GR = d.createBuffer({ size: c * SF * 4, usage: STOR() });
+      this.binds = null;
+    }
+    this.n = n;
+    d.queue.writeBuffer(this.S, 0, S.buffer, S.byteOffset, n * SF * 4);
+    const M = A || new Float32Array(2 * SF * n);
+    d.queue.writeBuffer(this.M, 0, M.buffer, M.byteOffset, n * SF * 8);
+    const enc = d.createCommandEncoder();
+    enc.clearBuffer(this.ST);
+    d.queue.submit([enc.finish()]);
+  }
+
+  ensureEntries(total) {
+    const size = pow2(total);
+    if (size <= this.cap) return;
+    this.K?.destroy(); this.V?.destroy();
+    this.cap = size;
+    this.K = this.device.createBuffer({ size: size * 4, usage: STOR() });
+    this.V = this.device.createBuffer({ size: size * 4, usage: STOR() });
+    this.binds = null;
+    this.sortU.clear();
+  }
+
+  bindings() {
+    if (this.binds) return this.binds;
+    // (each entry point's own bindings: layouts made from the shader hold only those it uses)
+    const d = this.device, B = (p, list) => d.createBindGroup({ layout: p.getBindGroupLayout(0), entries: Object.entries(list).map(([binding, buffer]) => ({ binding: +binding, resource: { buffer } })) });
+    const p = this.p;
+    this.binds = {
+      project: B(p.project, [this.u, this.S, this.PJ, this.TL, this.cnt]),
+      emit: this.K && B(p.emit, [this.u, this.PJ, this.TL, this.K, this.V]),
+      pad: this.K && B(p.pad, { 0: this.u, 3: this.K }),
+      ranges: this.K && B(p.ranges, [this.u, this.K, this.rg]),
+      forward: this.K && B(p.forward, [this.u, this.PJ, this.V, this.rg, this.img, this.px, this.cnt]),
+      backward: this.K && B(p.backward, { 0: this.u, 1: this.PJ, 2: this.V, 3: this.rg, 5: this.px, 7: this.G }),
+      update: B(p.update, [this.u, this.S, this.M, this.PJ, this.G, this.ST, this.GR]),
+    };
+    return this.binds;
+  }
+
+  sortBind(name, k, j) {
+    const key = `${name}|${k}|${j}`;
+    let e = this.sortU.get(key);
+    if (!e) {
+      const buf = this.device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+      this.device.queue.writeBuffer(buf, 0, Uint32Array.from([k, j, this.cap, 0]));
+      const list = name === 'sortLocal' ? [[1, this.K], [2, this.V]] : [[0, buf], [1, this.K], [2, this.V]];
+      e = this.device.createBindGroup({ layout: this.p[name].getBindGroupLayout(0), entries: list.map(([binding, buffer]) => ({ binding, resource: { buffer } })) });
+      e.buf = buf;
+      this.sortU.set(key, e);
+    }
+    return e;
+  }
+
+  writeUniform(v, { t = 1, lr = null, mode = 0, total = 0, size = 0 }) {
+    const { cam } = this.views[v], R = cam.R, b = new ArrayBuffer(128), f = new Float32Array(b), u = new Uint32Array(b);
+    f.set([R[0], R[1], R[2], cam.f, R[3], R[4], R[5], cam.cx, R[6], R[7], R[8], cam.cy, cam.C[0], cam.C[1], cam.C[2], this.bg]);
+    u.set([cam.w, cam.h, Math.ceil(cam.w / TILE), Math.ceil(cam.h / TILE), this.n, total, size, this.offsets[v]], 16);
+    const L = lr || new Float32Array(SF);
+    f.set([L[0], L[3], L[4], L[8], L[12], 1 - 0.9 ** t, 1 - 0.999 ** t, mode], 24);
+    this.device.queue.writeBuffer(this.u, 0, b);
+  }
+
+  /**
+   * One step on view v: draw, compare, gradients, and (mode 0) Adam with learning rates lr at step t.
+   * mode 1: keep the gradients (GR) instead; 2: also keep the picture (in PX: rgb, T).
+   */
+  async step(v, { t = 1, lr = null, mode = 0 } = {}) {
+    const d = this.device, { cam } = this.views[v], n = this.n;
+    this.writeUniform(v, { t, lr, mode });
+    let enc = d.createCommandEncoder();
+    enc.clearBuffer(this.cnt, 0, 4);
+    let pass = enc.beginComputePass();
+    pass.setPipeline(this.p.project); pass.setBindGroup(0, this.bindings().project); pass.dispatchWorkgroups(...groups(n));
+    pass.end();
+    d.queue.submit([enc.finish()]);
+    const total = new Uint32Array(await readBack(d, this.cnt, 4, this.rb || (this.rb = new MiniCache(d)), 'total'))[0];
+    this.ensureEntries(total);
+    const size = pow2(total), B = this.bindings(), tiles = Math.ceil(cam.w / TILE) * Math.ceil(cam.h / TILE);
+    this.writeUniform(v, { t, lr, mode, total, size });
+    enc = d.createCommandEncoder();
+    enc.clearBuffer(this.rg, 0, tiles * 8);
+    enc.clearBuffer(this.G, 0, n * 40);
+    pass = enc.beginComputePass();
+    pass.setPipeline(this.p.emit); pass.setBindGroup(0, B.emit); pass.dispatchWorkgroups(...groups(n));
+    pass.setPipeline(this.p.pad); pass.setBindGroup(0, B.pad); pass.dispatchWorkgroups(...groups(size - total));
+    // the sort
+    const chunks = size / CHUNK, cg = chunks <= 65535 ? [chunks, 1] : [65535, Math.ceil(chunks / 65535)];
+    pass.setPipeline(this.p.sortLocal); pass.setBindGroup(0, this.sortBind('sortLocal', 0, 0)); pass.dispatchWorkgroups(...cg);
+    for (let k = 2 * CHUNK; k <= size; k *= 2) {
+      for (let j = k / 2; j >= CHUNK; j /= 2) { pass.setPipeline(this.p.sortStep); pass.setBindGroup(0, this.sortBind('sortStep', k, j)); pass.dispatchWorkgroups(...groups(size / 2)); }
+      pass.setPipeline(this.p.sortMerge); pass.setBindGroup(0, this.sortBind('sortMerge', k, 0)); pass.dispatchWorkgroups(...cg);
+    }
+    pass.setPipeline(this.p.ranges); pass.setBindGroup(0, B.ranges); pass.dispatchWorkgroups(...groups(total));
+    const tx = Math.ceil(cam.w / TILE), ty = Math.ceil(cam.h / TILE);
+    pass.setPipeline(this.p.forward); pass.setBindGroup(0, B.forward); pass.dispatchWorkgroups(tx, ty);
+    if (mode < 2) {
+      pass.setPipeline(this.p.backward); pass.setBindGroup(0, B.backward); pass.dispatchWorkgroups(tx, ty);
+      pass.setPipeline(this.p.update); pass.setBindGroup(0, B.update); pass.dispatchWorkgroups(...groups(n));
+    }
+    pass.end();
+    d.queue.submit([enc.finish()]);
+    return total;
+  }
+
+  /** The loss since the last call: mean |difference| per colour value over the masked pixels. */
+  async takeLoss() {
+    const c = new Uint32Array(await readBack(this.device, this.cnt, 12, this.rb, 'cnt'));
+    const enc = this.device.createCommandEncoder();
+    enc.clearBuffer(this.cnt, 4, 8);
+    this.device.queue.submit([enc.finish()]);
+    return c[2] ? c[1] / 64 / (3 * c[2]) : 0;
+  }
+
+  /** The picture of view v (mode 2 step first): rgb Float32Array. */
+  async picture(v) {
+    const { cam } = this.views[v], N = cam.w * cam.h, px = new Float32Array(await readBack(this.device, this.px, N * 32, this.rb, 'px'));
+    const img = new Float32Array(3 * N);
+    for (let q = 0; q < N; q++) { img[3 * q] = px[8 * q]; img[3 * q + 1] = px[8 * q + 1]; img[3 * q + 2] = px[8 * q + 2]; }
+    return img;
+  }
+
+  /** The last step's gradients (mode 1): SF per splat, and the 2D ones (10 per splat). */
+  async gradients() {
+    const n = this.n;
+    return { grad: new Float32Array(await readBack(this.device, this.GR, n * SF * 4, this.rb, 'gr')), d2: new Float32Array(await readBack(this.device, this.G, n * 40, this.rb, 'g2')) };
+  }
+
+  /** The splats, their Adam state and growth statistics (sum of 2D gradient sizes, views) back. */
+  async splats() {
+    const n = this.n, d = this.device;
+    return {
+      S: new Float32Array(await readBack(d, this.S, n * SF * 4, this.rb, 's')), A: new Float32Array(await readBack(d, this.M, n * SF * 8, this.rb, 'm')),
+      st: new Float32Array(await readBack(d, this.ST, n * 8, this.rb, 'st')), n,
+    };
+  }
+
+  destroy() {
+    for (const b of [this.S, this.M, this.PJ, this.TL, this.G, this.ST, this.GR, this.K, this.V, this.img, this.px, this.rg, this.cnt, this.u]) b?.destroy();
+    for (const e of this.sortU.values()) e.buf.destroy();
+    this.rb?.clear();
+  }
+}
+
+// read-back buffers by name (gpu.js BufferCache's shape)
+class MiniCache {
+  constructor(d) { this.d = d; this.m = new Map(); }
+  get(name, bytes, usage) {
+    bytes = Math.max(16, Math.ceil(bytes / 16) * 16);
+    let b = this.m.get(name);
+    if (b && b.size >= bytes) return b;
+    b?.destroy();
+    b = this.d.createBuffer({ size: bytes, usage });
+    this.m.set(name, b);
+    return b;
+  }
+  clear() { for (const b of this.m.values()) b.destroy(); this.m.clear(); }
+}
+
+/**
+ * Train: steps over the views in random order, growing and pruning every 100 steps from step 300 to
+ * 60% of the way (at most maxN splats), opacities lowered every 1000 steps (so clutter fades and
+ * goes). extent: the scene's size (metres, for the centre's learning rate and what counts as small
+ * and big); box: [x0, y0, z0, x1, y1, z1] splats must stay in. onProgress(fraction, { loss, n }).
+ * Returns { S, n, loss }.
+ */
+export async function trainSplats(views, S0, n0, { steps = 3000, extent = 10, maxN = 1e6, box = null, onProgress = () => {}, rnd = Math.random, bg = 0 } = {}) {
+  const g = await SplatGPU.create(views, { bg });
+  try {
+    return await guarded(g.device, async () => {
+      g.setSplats(S0, n0);
+      const lr0 = learningRates(extent), lr = Float32Array.from(lr0), until = Math.floor(0.6 * steps);
+      let order = [], loss = 0, lossN = 0, last = { loss: 0, n: n0 };
+      for (let t = 1; t <= steps; t++) {
+        if (!order.length) { order = views.map((_, i) => i); for (let i = order.length - 1; i > 0; i--) { const j = Math.floor(rnd() * (i + 1)); [order[i], order[j]] = [order[j], order[i]]; } }
+        // the centre's rate falls a hundredfold over the run
+        lr[0] = lr[1] = lr[2] = lr0[0] * 0.01 ** (t / steps);
+        await g.step(order.pop(), { t, lr });
+        if (t % 25 === 0 || t === steps) {
+          loss += await g.takeLoss(); lossN++;
+          last = { loss: loss / lossN, n: g.n };
+          loss = 0; lossN = 0;
+          onProgress(t / steps, last);
+        }
+        const grow = t >= 300 && t <= until && t % 100 === 0, reset = t % 1000 === 0 && t <= until;
+        if (grow || reset) {
+          const s = await g.splats();
+          let { S, A, n } = s;
+          if (grow) {
+            const mean = new Float32Array(n);
+            for (let i = 0; i < n; i++) mean[i] = s.st[2 * i + 1] ? s.st[2 * i] / s.st[2 * i + 1] : 0;
+            const D = densify(S, A, n, mean, { grow: Math.max(1000, Math.floor(0.15 * n)), small: 0.01 * extent, big: 0.1 * extent, box, maxN, rnd });
+            ({ S, A, n } = D);
+          }
+          if (reset) { const lo = logit(0.01); for (let i = 0; i < n; i++) if (S[i * SF + 3] > lo) S[i * SF + 3] = lo; }
+          g.setSplats(S, n, A);
+        }
+      }
+      const s = await g.splats();
+      return { S: s.S, n: s.n, loss: last.loss };
+    });
+  } finally { g.destroy(); }
+}

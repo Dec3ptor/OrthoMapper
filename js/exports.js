@@ -9,7 +9,8 @@ import { yprFromRotation } from './camera.js';
 import { decodeTile } from './tiles.js';
 import { writeLAS } from './las.js';
 import { writeGLB, writeOBJ, writeMTL, writePLY, writeSTL, writeXYZ } from './meshio.js';
-import { model3D } from './model3d.js';
+import { model3D, fullSolid, resolveMethod, splatModel } from './model3d.js';
+import { SF, writeSplatPLY } from './splat.js';
 import { closeSolid } from './mesh.js';
 
 export const WKT_3857 = 'PROJCS["WGS 84 / Pseudo-Mercator",GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],PROJECTION["Mercator_1SP"],PARAMETER["central_meridian",0],PARAMETER["scale_factor",1],PARAMETER["false_easting",0],PARAMETER["false_northing",0],UNIT["metre",1],AXIS["Easting",EAST],AXIS["Northing",NORTH],EXTENSION["PROJ4","+proj=merc +a=6378137 +b=6378137 +lat_ts=0 +lon_0=0 +x_0=0 +y_0=0 +k=1 +units=m +nadgrids=@null +wktext +no_defs"]]';
@@ -299,13 +300,15 @@ const encodeCanvas = (c, type, quality) => (c.convertToBlob ? c.convertToBlob({ 
  * less a whole-metre offset (kept in the file), so apps that hold coordinates in single precision
  * keep millimetres. format: 'glb' (glTF, Y up), 'obj' (zip of OBJ, material, JPEG texture, offset;
  * Z up), 'ply' (vertex colours, Z up) or 'stl' (no colour, Z up; a closed solid on a flat base, for
- * 3D printing). onProgress(what, fraction).
+ * 3D printing: full 3D's is its own closed surface, model3d.js fullSolid). onProgress(what, fraction).
  */
 export async function exportMesh(project, { format = 'glb', detail = 'medium', method = 'auto' } = {}, onProgress = () => {}) {
   const r = project.recon, ds = project.ds;
   const frame = new LocalFrame(ds.frame.lat0, ds.frame.lon0, ds.frame.h0);
   const zone = utmZone(frame.lat0, frame.lon0), south = frame.lat0 < 0, abs = !!r.gcp?.transform, epsg = utmEpsg(zone, south);
-  const M = await model3D(project, { detail, method, forFile: format !== 'ply', texture: format !== 'stl' }, onProgress);
+  const M = format === 'stl' && resolveMethod(project, method) === 'full'
+    ? { kind: 'full', mesh: await fullSolid(project, detail, onProgress), tex: null }
+    : await model3D(project, { detail, method, forFile: format !== 'ply', texture: format !== 'stl' }, onProgress);
   const { mesh, tex } = M;
   onProgress('Writing the file', 0);
   const B = mesh.bounds, f = enuToUTM(frame, zone, south, abs, B), o = new Float64Array(3);
@@ -346,15 +349,46 @@ export async function exportMesh(project, { format = 'glb', detail = 'medium', m
     }
     blob = writePLY({ pos: P, idx: mesh.idx, rgb, comments: [...notes, 'axes: x east, y north, z up'] });
   } else {
-    // a solid: walls down from the outline to a flat base a little below the lowest point
+    // a solid: walls down from the outline to a flat base a little below the lowest point (full 3D:
+    // closed already, its base at its lowest point)
     let lo = Infinity, hi = -Infinity;
     for (let i = 0; i < n; i++) { const z = P[3 * i + 2]; if (z < lo) lo = z; if (z > hi) hi = z; }
-    floor = lo - Math.max(1, 0.1 * (hi - lo));
-    const C = closeSolid(P, mesh.idx, floor);
+    floor = M.kind === 'full' ? lo : lo - Math.max(1, 0.1 * (hi - lo));
+    const C = M.kind === 'full' ? { pos: P, idx: mesh.idx } : closeSolid(P, mesh.idx, floor);
     blob = writeSTL({ pos: C.pos, idx: C.idx, header: `OrthoMapper UTM${zone}${south ? 'S' : 'N'} less ${E0} E ${N0} N, metres, z up, solid` });
   }
   download(blob, `${base}.${ext}`);
   return { format, kind: M.kind, nt: mesh.nt, nv: n, size: blob.size, zone, south, epsg, offset: [E0, N0], abs, tex: tex ? [tex.w, tex.h] : null, step: mesh.step, tolerance: mesh.tolerance, base: floor };
+}
+
+/**
+ * The Gaussian splats (model3d.js splatModel) as the standard splat .ply (splat.js writeSplatPLY), in
+ * UTM metres less a whole-metre offset (as the 3D model), z up: the splats turned and scaled with the
+ * grid there. onProgress(what, fraction).
+ */
+export async function exportSplats(project, { detail = 'medium' } = {}, onProgress = () => {}) {
+  const r = project.recon, ds = project.ds;
+  const frame = new LocalFrame(ds.frame.lat0, ds.frame.lon0, ds.frame.h0);
+  const zone = utmZone(frame.lat0, frame.lon0), south = frame.lat0 < 0, abs = !!r.gcp?.transform, epsg = utmEpsg(zone, south);
+  const { S, n } = await splatModel(project, detail, onProgress);
+  onProgress('Writing the file', 0);
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  for (let i = 0; i < n; i++) { const x = S[i * SF], y = S[i * SF + 1]; if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
+  const f = enuToUTM(frame, zone, south, abs, [x0, y0, x1, y1]), o = new Float64Array(3), mx = (x0 + x1) / 2, my = (y0 + y1) / 2;
+  f(mx, my, 0, o);
+  const E0 = Math.round(o[0]), N0 = Math.round(o[1]), e0 = o[0], n0 = o[1];
+  // the grid's turn and scale here (a metre east in the frame, in the grid)
+  f(mx + 1, my, 0, o);
+  const turn = Math.atan2(o[1] - n0, o[0] - e0), k = Math.hypot(o[0] - e0, o[1] - n0);
+  const P = new Float32Array(3 * n);
+  for (let i = 0; i < n; i++) {
+    f(S[i * SF], S[i * SF + 1], S[i * SF + 2], o);
+    P[3 * i] = o[0] - E0; P[3 * i + 1] = o[1] - N0; P[3 * i + 2] = o[2];
+  }
+  const notes = coordNotes(zone, south, abs, [E0, N0]);
+  const blob = writeSplatPLY(S, n, { P, turn, k, comments: ['Gaussian splats from OrthoMapper', ...notes, 'axes: x east, y north, z up'] });
+  download(blob, `${baseName(project)}_gaussian_splats_utm${zone}${south ? 'S' : 'N'}.ply`);
+  return { n, size: blob.size, zone, south, epsg, offset: [E0, N0], abs };
 }
 
 const fmtInt = (v) => Math.round(v).toLocaleString('en-GB');

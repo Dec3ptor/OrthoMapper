@@ -186,6 +186,7 @@
           <button class="btn" data-export="dsm">Elevation model <small>GeoTIFF</small></button>
           <button class="btn" data-export="mesh">3D model <small>mesh with the map as texture</small></button>
           <button class="btn" data-export="las">Point cloud <small>dense or tie points</small></button>
+          <button class="btn" data-export="splats">Gaussian splats <small>photoreal, .ply</small></button>
           <button class="btn" data-export="tiles">Map tiles <small>ZIP of z/x/y</small></button>
           <button class="btn" data-export="cameras">Camera positions <small>CSV</small></button>
           <button class="btn" data-export="report">Quality report <small>HTML</small></button>
@@ -404,7 +405,7 @@
   <p id="v3Msg" class="v3-msg" hidden></p>
   <button id="v3Compass" class="v3-compass" title="Face north" aria-label="Face north"><span>N</span></button>
   <div class="v3-bar">
-    <div class="seg" role="group" aria-label="Show"><button data-v3show="mesh" class="on">Surface</button><button data-v3show="points">Points</button></div>
+    <div class="seg" role="group" aria-label="Show"><button data-v3show="mesh" class="on">Surface</button><button data-v3show="points">Points</button><button data-v3show="splats" title="Gaussian splats: how the photos saw it (trained on the GPU the first time: minutes)">Photoreal</button></div>
     <label>Colour <select id="v3Colour"><option value="photo">Photo</option><option value="plain">Plain</option><option value="height">Height</option></select></label>
     <label>Height <input type="range" id="v3Exag" min="1" max="5" step="0.5" value="1"> <span id="v3ExagVal">×1</span></label>
     <label>Model <select id="v3Method"><option value="auto">Auto</option><option value="height">Height map</option><option value="full">Full 3D</option></select></label>

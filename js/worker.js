@@ -25,6 +25,8 @@ import { depthMap, half } from './mvs.js';
 import { pointsMesh } from './mesh3d.js';
 import { faceViews, mergeViews, faceNeighbours, chooseLabels, atlasPlan } from './texture3d.js';
 import { scaleIntrinsics } from './camera.js';
+import { initSplats, prepareView } from './splat.js';
+import { trainSplats } from './gpusplat.js';
 
 const handlers = {
   gpuStatus: async () => ({ result: await gpuStatus() }),
@@ -46,11 +48,12 @@ const handlers = {
   // full 3D (see model3d.js): a photo's depth map, the mesh of the fused points, which photos see
   // each triangle (a share of the photos), and the texture atlas's plan
   depth3d,
-  mesh3d: ({ P, voxel, maxTris }, progress) => {
-    const M = pointsMesh(P, { voxel, maxTris, onProgress: throttle(progress) });
+  mesh3d: ({ P, voxel, maxTris, closed }, progress) => {
+    const M = pointsMesh(P, { voxel, maxTris, closed: !!closed, onProgress: throttle(progress) });
     return { result: M, transfer: [M.pos.buffer, M.idx.buffer] };
   },
   faceViews: ({ M, cams, raster }) => { const V = faceViews(M, cams, { raster }); return { result: V, transfer: [V.cam.buffer, V.score.buffer] }; },
+  splat,
   atlas3d: ({ M, parts, cams, side }) => {
     const nt = M.idx.length / 3, V = mergeViews(parts, nt), nb = faceNeighbours(M.idx), lab = chooseLabels(V, nb, nt);
     const A = atlasPlan(M, lab, nb, cams, { side });
@@ -86,6 +89,29 @@ async function depth3d({ ref, nbs, halve = 0, dmin, dmax, zlo, zhi, minScore, ma
   freeCanvas(c);
   for (let p = 0; p < r.w * r.h; p++) { rgb[3 * p] = px[4 * p]; rgb[3 * p + 1] = px[4 * p + 1]; rgb[3 * p + 2] = px[4 * p + 2]; }
   return { result: { depth: r.depth, rgb, w: r.w, h: r.h, K: R0.K, gpu: r.gpu, gpuError: r.gpuError }, transfer: [r.depth.buffer, rgb.buffer] };
+}
+
+/**
+ * Gaussian splats (splat.js, gpusplat.js): each photo scaled to at most `side` pixels, undistorted
+ * and masked to where the points are, the first splats from the points, then training on the GPU.
+ */
+async function splat({ views, pts, init, side, steps, maxN, extent, box }, progress) {
+  const prepared = [];
+  for (const v of views) {
+    const s = Math.min(1, side / Math.max(v.K.w, v.K.h)), K = scaleIntrinsics(v.K, s), w = K.w, h = K.h;
+    const bmp = await createImageBitmap(v.file, { resizeWidth: w, resizeHeight: h, resizeQuality: 'high', colorSpaceConversion: 'none', premultiplyAlpha: 'none' });
+    const [c, ctx] = canvas2d(w, h);
+    ctx.drawImage(bmp, 0, 0);
+    bmp.close();
+    const rgba = ctx.getImageData(0, 0, w, h).data;
+    freeCanvas(c);
+    prepared.push({ cam: { f: K.f, cx: K.cx, cy: K.cy, w, h, R: v.R, C: v.C }, img: prepareView(rgba, w, h, K, v.R, v.C, pts) });
+    progress((0.03 * prepared.length) / views.length);
+  }
+  const { S, n } = initSplats(init, init.n);
+  let last = 0;
+  const r = await trainSplats(prepared, S, n, { steps, maxN, extent, box, onProgress: (f) => { if (f - last >= 0.01 || f === 1) { last = f; progress(0.03 + 0.97 * f); } } });
+  return { result: r, transfer: [r.S.buffer] };
 }
 
 self.onmessage = async (e) => {

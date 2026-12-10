@@ -186,9 +186,19 @@ export async function fullCloud(project, detail = 'medium', onProgress = () => {
   return cloud;
 }
 
+/** An even share of the cloud's points, at most `most` (the mesh needs only a few per voxel face). */
+function shareOf(cloud, most) {
+  if (cloud.n <= most) return { xyz: cloud.xyz, nrm: cloud.nrm, n: cloud.n };
+  const keep = Math.floor(most), xyz = new Float32Array(3 * keep), nrm = new Int8Array(3 * keep);
+  for (let k = 0; k < keep; k++) { const i = Math.floor((k * cloud.n) / keep); xyz.set(cloud.xyz.subarray(3 * i, 3 * i + 3), 3 * k); nrm.set(cloud.nrm.subarray(3 * i, 3 * i + 3), 3 * k); }
+  return { xyz, nrm, n: keep };
+}
+
 /**
  * Full 3D's mesh (in a worker): the voxel about one and a half times the points' spacing, or
  * coarser so that the mesh before simplifying is at most about three times the triangle budget.
+ * Gaps in the points next to the surface are bridged (mesh3d.js bridgeGaps); guesses running off
+ * past the points are left out.
  */
 export async function fullMesh(project, detail = 'medium', onProgress = () => {}) {
   const cloud = await fullCloud(project, detail, onProgress);
@@ -197,19 +207,35 @@ export async function fullMesh(project, detail = 'medium', onProgress = () => {}
   const spacing = cloud.spacing || 0.05, area = cloud.n * spacing * spacing;
   const voxel = Math.max(1.5 * spacing, Math.sqrt((2 * area) / (3 * maxTris)));
   onProgress('Making the mesh', 0);
-  // the mesh needs only a few points per voxel face: an even share of a large cloud (less memory)
-  const most = Math.min(project.mobile || project.lowMem ? 2.5e6 : 10e6, Math.max(1e6, (8 * area) / (voxel * voxel)));
-  let P = { xyz: cloud.xyz, nrm: cloud.nrm, n: cloud.n };
-  if (cloud.n > most) {
-    const keep = Math.floor(most), xyz = new Float32Array(3 * keep), nrm = new Int8Array(3 * keep);
-    for (let k = 0; k < keep; k++) { const i = Math.floor((k * cloud.n) / keep); xyz.set(cloud.xyz.subarray(3 * i, 3 * i + 3), 3 * k); nrm.set(cloud.nrm.subarray(3 * i, 3 * i + 3), 3 * k); }
-    P = { xyz, nrm, n: keep };
-  }
-  const mesh = await project.pool.run('mesh3d', { P, voxel, maxTris }, [], frac((p) => onProgress('Making the mesh', p)), (P.n * 160 + 3 * maxTris * 120) / MB + 80);
+  const P = shareOf(cloud, Math.min(project.mobile || project.lowMem ? 2.5e6 : 10e6, Math.max(1e6, (8 * area) / (voxel * voxel))));
+  // (memory: the points, the grid with its bridged gaps, the mesh before simplifying)
+  const mesh = await project.pool.run('mesh3d', { P, voxel, maxTris }, [], frac((p) => onProgress('Making the mesh', p)), (P.n * 160 + 3 * maxTris * 200) / MB + 120);
   if (!mesh.nt) throw new Error('the 3D points gave no surface');
   mesh.tolerance = 0;
   (project.cache3d ||= {}).fullMesh = { cloud, maxTris, mesh };
   return { mesh, cloud };
+}
+
+/**
+ * Full 3D as a closed solid, for 3D printing (STL): the surface everywhere (the coarse surface where
+ * there are no points), with flat sides and base where it meets the edges of its box, at a voxel
+ * coarse enough that the box's footprint has at most about 250 000 (a phone: 120 000) voxels.
+ */
+export async function fullSolid(project, detail = 'medium', onProgress = () => {}) {
+  const cloud = await fullCloud(project, detail, onProgress);
+  const maxTris = (DETAIL[detail] || DETAIL.medium).tris, c = project.cache3d?.solid;
+  if (c && c.cloud === cloud && c.maxTris === maxTris) return c.mesh;
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  for (let i = 0; i < cloud.n; i += 7) { const x = cloud.xyz[3 * i], y = cloud.xyz[3 * i + 1]; if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
+  const spacing = cloud.spacing || 0.05, area = cloud.n * spacing * spacing, small = project.mobile || project.lowMem;
+  const voxel = Math.max(1.5 * spacing, Math.sqrt((2 * area) / (3 * maxTris)), Math.sqrt(((x1 - x0) * (y1 - y0)) / (small ? 1.2e5 : 2.5e5)));
+  onProgress('Making the closed solid', 0);
+  const P = shareOf(cloud, Math.min(small ? 2e6 : 6e6, Math.max(1e6, (8 * area) / (voxel * voxel))));
+  const mesh = await project.pool.run('mesh3d', { P, voxel, maxTris, closed: true }, [], frac((p) => onProgress('Making the closed solid', p)), (P.n * 160 + 3 * maxTris * 200) / MB + 200);
+  if (!mesh.nt) throw new Error('the 3D points gave no surface');
+  mesh.tolerance = 0;
+  (project.cache3d ||= {}).solid = { cloud, maxTris, mesh };
+  return mesh;
 }
 
 /**
@@ -309,3 +335,60 @@ export function modelPoints(project, origin, maxN = 3e6, cloud = null) {
   });
   return { pos, col, n, dense: false, cell: 0.5 };
 }
+
+/** Gaussian splats' settings by detail: photo size (long side), training steps, most splats. */
+export const SPLATS = {
+  low: { side: 640, steps: 1500, maxN: 2.5e5 },
+  medium: { side: 960, steps: 3000, maxN: 7.5e5 },
+  high: { side: 1280, steps: 6000, maxN: 2e6 },
+};
+
+/**
+ * Gaussian splats of the scene (splat.js, trained on the GPU in a worker, gpusplat.js): from full
+ * 3D's points (made first if need be) and the aligned photos. Needs WebGPU (a software one only when
+ * the processing option asks for the GPU: it is very slow). Returns { S (SF floats a splat, local
+ * metres), n, loss }. onProgress(what, fraction).
+ */
+export function splatModel(project, detail = 'medium', onProgress = () => {}) {
+  // (one training at a time: a second ask, from the view or a download, waits for the first)
+  const c = project.cache3d?.splatRun;
+  if (c && c.r === project.recon && c.detail === detail) { c.listeners.add(onProgress); return c.p; }
+  const run = { r: project.recon, detail, listeners: new Set([onProgress]) };
+  run.p = trainModel(project, detail, (what, f) => { for (const fn of run.listeners) fn(what, f); });
+  (project.cache3d ||= {}).splatRun = run;
+  run.p.catch(() => { if (project.cache3d?.splatRun === run) project.cache3d.splatRun = null; });
+  return run.p;
+}
+
+async function trainModel(project, detail, onProgress) {
+  const st = await project.gpuStatus();
+  if (!st.ok) throw new Error(`Gaussian splats need a graphics processor through WebGPU (${st.why}); it is in Chrome and Edge, and Safari 26 on iPhone, iPad and Mac`);
+  if (st.software && project.processing !== 'gpu') throw new Error('Gaussian splats need a graphics processor, and this browser offers only a software one (too slow); set Processing to GPU in the options to try anyway');
+  const cloud = await fullCloud(project, detail, onProgress);
+  const small = project.mobile || project.lowMem, D = SPLATS[detail] || SPLATS.medium;
+  const side = small ? Math.min(720, D.side) : D.side, steps = project.splatSteps || (small ? Math.min(2000, D.steps) : D.steps), maxN = small ? Math.min(3e5, D.maxN) : D.maxN;
+  const ims = photos3D(project), ds = project.ds;
+  const views = ims.map((im) => ({ file: project.files.get(im.id), K: ds.cameras[im.cam].K, R: im.R, C: im.C }));
+  // the scene's size: how far the cameras are spread (or the points, for one spot)
+  let cx = 0, cy = 0, cz = 0;
+  for (const im of ims) { cx += im.C[0] / ims.length; cy += im.C[1] / ims.length; cz += im.C[2] / ims.length; }
+  let spread = 0;
+  for (const im of ims) spread = Math.max(spread, Math.hypot(im.C[0] - cx, im.C[1] - cy, im.C[2] - cz));
+  const b = [Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity];
+  for (let i = 0; i < cloud.n; i += 5) for (let k = 0; k < 3; k++) { const v = cloud.xyz[3 * i + k]; if (v < b[k]) b[k] = v; if (v > b[3 + k]) b[3 + k] = v; }
+  const diag = Math.hypot(b[3] - b[0], b[4] - b[1], b[5] - b[2]), m = 0.1 * diag;
+  const box = [b[0] - m, b[1] - m, b[2] - m, b[3] + m, b[4] + m, b[5] + m];
+  const extent = Math.max(1.1 * spread, diag / 2, 1);
+  // the first splats: an even share of the points
+  const first = Math.min(cloud.n, Math.floor(maxN / 3), small ? 1.5e5 : 4e5), init = shareOf(cloud, first);
+  const step = cloud.n / init.n, rgb = new Uint8Array(3 * init.n);
+  for (let k = 0; k < init.n; k++) rgb.set(cloud.rgb.subarray(3 * Math.floor(k * step), 3 * Math.floor(k * step) + 3), 3 * k);
+  init.rgb = rgb; init.spacing = cloud.spacing;
+  onProgress('Training the Gaussian splats', 0);
+  const t0 = performance.now();
+  const mem = (init.n * 60 + maxN * SF_BYTES * 4 + views.length * side * side * 1.5) / MB + 100;
+  const res = await project.pool.run('splat', { views, pts: init, init, side, steps, maxN, extent, box }, [], frac((p) => onProgress('Training the Gaussian splats', p)), mem);
+  project.log?.(`Gaussian splats: ${res.n.toLocaleString('en-GB')} from ${ims.length} photos, ${steps} steps, mean difference ${(res.loss * 100).toFixed(1)}%, in ${((performance.now() - t0) / 1000).toFixed(0)} s.`);
+  return res;
+}
+const SF_BYTES = 64;

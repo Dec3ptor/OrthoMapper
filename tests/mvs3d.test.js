@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { orbit, tiePoints, sceneDistance, BOX } from './scene3d.js';
 import { planViews, depthMap, fuseMaps, despeckle } from '../js/mvs.js';
-import { pointsMesh, simplifyMesh } from '../js/mesh3d.js';
+import { pointsMesh, simplifyMesh, makeManifold } from '../js/mesh3d.js';
 import { faceViews, mergeViews, faceNeighbours, chooseLabels, atlasPlan } from '../js/texture3d.js';
 
 // small pictures, so the whole file runs in seconds
@@ -108,7 +108,7 @@ test('mesh: on the scene, with its walls, nearly every edge shared by at most tw
 });
 
 test('simplified mesh keeps to the budget, the surface and the walls', () => {
-  const M = pointsMesh(cloud, { voxel: 0.25, maxTris: 15000 });
+  const M = pointsMesh(cloud, { voxel: 0.25, maxTris: 15000, bridge: false });
   assert.ok(M.nt <= 15000 && M.nt > 10000, `${M.nt} triangles`);
   assert.ok(offSurface(M, 0.2) < 0.01, `off the surface: ${offSurface(M, 0.2)}`);
   const { walls } = areas(M);
@@ -123,7 +123,7 @@ test('simplified mesh keeps to the budget, the surface and the walls', () => {
 });
 
 test('texture: each triangle gets a photo that sees it, and the atlas shows that photo', () => {
-  const M = pointsMesh(cloud, { voxel: 0.25, maxTris: 40000 });
+  const M = pointsMesh(cloud, { voxel: 0.25, maxTris: 40000, bridge: false });
   const cs = cams.map((c, i) => ({ i, K: c.K, R: c.R, C: c.C }));
   const V = mergeViews([faceViews(M, cs.slice(0, 8), { raster: 240 }), faceViews(M, cs.slice(8), { raster: 240 })], M.nt);
   const nb = faceNeighbours(M.idx), labels = chooseLabels(V, nb, M.nt);
@@ -179,4 +179,108 @@ test('small holes are closed, facing as the triangles around them, and the outli
     assert.ok(nz > 0, 'fill faces up like the grid');
   }
   assert.equal(fillHoles(M, 7).filled, 0); // longer than allowed: left open
+});
+
+test('a gap in the points (a plain roof) is bridged at the roof, and nothing is guessed past the points', () => {
+  // no points on the middle 6 × 6 m of the roof
+  const keep = [];
+  for (let i = 0; i < cloud.n; i++) if (!(Math.abs(cloud.xyz[3 * i]) < 3 && Math.abs(cloud.xyz[3 * i + 1]) < 3 && cloud.xyz[3 * i + 2] > BOX.top - 1)) keep.push(i);
+  const xyz = new Float32Array(3 * keep.length), nrm = new Int8Array(3 * keep.length);
+  keep.forEach((i, j) => { xyz.set(cloud.xyz.subarray(3 * i, 3 * i + 3), 3 * j); nrm.set(cloud.nrm.subarray(3 * i, 3 * i + 3), 3 * j); });
+  const P = { xyz, nrm, n: keep.length };
+  const inHole = (M) => {
+    let n = 0, off = 0;
+    for (let v = 0; v < M.nv; v++) {
+      const x = M.pos[3 * v] + M.origin[0], y = M.pos[3 * v + 1] + M.origin[1], z = M.pos[3 * v + 2];
+      if (Math.abs(x) < 2.5 && Math.abs(y) < 2.5 && z > 1) { n++; if (Math.abs(z - BOX.top) > 0.3) off++; }
+    }
+    return { n, off };
+  };
+  const open = pointsMesh(P, { voxel: 0.25, maxTris: 1e6, bridge: false });
+  assert.equal(inHole(open).n, 0, 'without bridging the hole stays');
+  const M = pointsMesh(P, { voxel: 0.25, maxTris: 1e6 });
+  const h = inHole(M);
+  assert.ok(h.n > 150, `${h.n} vertices across the hole`);
+  assert.ok(h.off <= 0.02 * h.n, `${h.off} of them off the roof`);
+  assert.ok(offSurface(M, 0.2) < 0.01, `off the surface: ${offSurface(M, 0.2)}`);
+  // no more than the points cover (the thin edge of the area is not filled in)
+  let r = 0, r0 = 0;
+  for (let v = 0; v < M.nv; v++) r = Math.max(r, Math.hypot(M.pos[3 * v] + M.origin[0], M.pos[3 * v + 1] + M.origin[1]));
+  for (let v = 0; v < open.nv; v++) r0 = Math.max(r0, Math.hypot(open.pos[3 * v] + open.origin[0], open.pos[3 * v + 1] + open.origin[1]));
+  assert.ok(r < r0 + 12, `reaches ${r.toFixed(1)} m, the points' mesh ${r0.toFixed(1)} m`);
+});
+
+test('closed solid: manifold (every edge in two triangles, one fan per vertex), facing out, on the scene where there are points', () => {
+  const M = pointsMesh(cloud, { voxel: 0.5, maxTris: 60000, closed: true });
+  assert.ok(M.nt <= 60000 && M.nt > 30000, `${M.nt} triangles`);
+  // edges by vertex index, and by position as an STL reader sees them (vertices merged where equal)
+  const byPos = new Map(), at = new Int32Array(M.nv);
+  for (let v = 0; v < M.nv; v++) {
+    const k = `${M.pos[3 * v]},${M.pos[3 * v + 1]},${M.pos[3 * v + 2]}`;
+    if (!byPos.has(k)) byPos.set(k, byPos.size);
+    at[v] = byPos.get(k);
+  }
+  for (const [name, id] of [['index', (v) => v], ['position', (v) => at[v]]]) {
+    const uses = new Map();
+    for (let t = 0; t < M.nt; t++) for (let k = 0; k < 3; k++) {
+      const a = id(M.idx[3 * t + k]), b = id(M.idx[3 * t + ((k + 1) % 3)]), key = Math.min(a, b) * 4194304 + Math.max(a, b);
+      uses.set(key, (uses.get(key) || 0) + 1);
+    }
+    let once = 0, over = 0;
+    for (const u of uses.values()) { if (u === 1) once++; if (u > 2) over++; }
+    assert.equal(once, 0, `open edges (by ${name})`);
+    assert.equal(over, 0, `edges in more than two triangles (by ${name})`);
+  }
+  // every vertex one fan: its triangles joined through its edges
+  const tris = Array.from({ length: M.nv }, () => []);
+  for (let t = 0; t < M.nt; t++) for (let k = 0; k < 3; k++) tris[M.idx[3 * t + k]].push(t);
+  let pinched = 0;
+  for (let v = 0; v < M.nv; v++) {
+    const T = tris[v];
+    if (!T.length) continue;
+    const others = (t) => [0, 1, 2].map((k) => M.idx[3 * t + k]).filter((u) => u !== v);
+    const seen = new Set([T[0]]), todo = [T[0]];
+    while (todo.length) {
+      const t = todo.pop(), o = others(t);
+      for (const t2 of T) if (!seen.has(t2) && others(t2).some((u) => o.includes(u))) { seen.add(t2); todo.push(t2); }
+    }
+    if (seen.size !== T.length) pinched++;
+  }
+  assert.equal(pinched, 0, 'vertices where pieces touch');
+  // volume (positive: facing out), about the ground's box down to the base plus the building
+  let vol = 0;
+  const p = M.pos;
+  for (let t = 0; t < M.nt; t++) {
+    const a = 3 * M.idx[3 * t], b = 3 * M.idx[3 * t + 1], c = 3 * M.idx[3 * t + 2];
+    vol += (p[a] * (p[b + 1] * p[c + 2] - p[b + 2] * p[c + 1]) - p[a + 1] * (p[b] * p[c + 2] - p[b + 2] * p[c]) + p[a + 2] * (p[b] * p[c + 1] - p[b + 1] * p[c])) / 6;
+  }
+  assert.ok(vol > 0, `volume ${vol}`);
+  let near = 0, n = 0;
+  for (let v = 0; v < M.nv; v++) {
+    const x = p[3 * v] + M.origin[0], y = p[3 * v + 1] + M.origin[1], z = p[3 * v + 2];
+    if (Math.abs(x) < 30 && Math.abs(y) < 30 && z > -0.5) { n++; if (sceneDistance(x, y, z) < 0.5) near++; }
+  }
+  assert.ok(n > 1000 && near > 0.98 * n, `${near} of ${n} top vertices on the scene`);
+});
+
+test('makeManifold: two solids touching along an edge are parted, a fin is removed', () => {
+  // two tetrahedra (facing out) sharing the edge 0–1, and a zero-volume fin on one of them
+  const pos = Float64Array.from([0, 0, 0, 0, 0, 1, 1, 0, 0, 0.5, 1, 0.5, -1, 0, 0, -0.5, -1, 0.5]);
+  const tet = (a, b, c, d) => [a, c, b, a, b, d, b, c, d, c, a, d];
+  const idx = [...tet(0, 1, 2, 3), ...tet(1, 0, 4, 5), 0, 2, 3, 0, 3, 2];
+  const R = makeManifold({ pos, idx: Int32Array.from(idx), nv: 6, nt: idx.length / 3 });
+  assert.equal(R.nt, 8);
+  assert.equal(R.split, 2, 'the shared edge’s two vertices copied');
+  const uses = new Map();
+  for (let t = 0; t < R.nt; t++) for (let k = 0; k < 3; k++) {
+    const a = R.idx[3 * t + k], b = R.idx[3 * t + ((k + 1) % 3)], key = `${Math.min(a, b)},${Math.max(a, b)}`;
+    uses.set(key, (uses.get(key) || 0) + 1);
+  }
+  assert.deepEqual([...new Set(uses.values())], [2]);
+  // the copies are moved apart, each into its own tetrahedron
+  const d = (u, v) => Math.hypot(R.pos[3 * u] - R.pos[3 * v], R.pos[3 * u + 1] - R.pos[3 * v + 1], R.pos[3 * u + 2] - R.pos[3 * v + 2]);
+  for (const copy of [6, 7]) {
+    const gap = Math.min(d(copy, 0), d(copy, 1));
+    assert.ok(gap > 0.02 && gap < 0.1, `gap ${gap}`);
+  }
 });

@@ -18,10 +18,11 @@ computer: there is no server, and the page works offline once it has loaded.
    with GPS and gimbal data as priors), a surface model is built from the tie points (or, optionally,
    a dense surface measured from the photos), brightness is balanced between photos, and the map is
    rendered into tiles you can explore right away.
-4. Look at it in 3D (*View in 3D*), and export: GeoTIFF (tiled, Deflate, with overviews; BigTIFF when
-   large), PNG with world file, KMZ for Google Earth, DSM (float32 GeoTIFF, UTM), 3D model (glTF, OBJ,
-   PLY or STL, with the map as its texture), point cloud (LAS, PLY or XYZ, UTM), XYZ tile ZIP, camera
-   CSV and an HTML report.
+4. Look at it in 3D (*View in 3D*: the surface, the points, or *Photoreal* Gaussian splats), and
+   export: GeoTIFF (tiled, Deflate, with overviews; BigTIFF when large), PNG with world file, KMZ for
+   Google Earth, DSM (float32 GeoTIFF, UTM), 3D model (glTF, OBJ, PLY or STL, with the map or the
+   photos as its texture), point cloud (LAS, PLY or XYZ, UTM), Gaussian splats (.ply), XYZ tile ZIP,
+   camera CSV and an HTML report.
 
 | Quality  | Map pixel                      | Model             | Seams                          | Tiles       |
 |----------|--------------------------------|-------------------|--------------------------------|-------------|
@@ -211,7 +212,7 @@ downloads, in the format chosen under the exports:
 | glTF (.glb) | Blender, Windows 3D Viewer, web viewers, phones | mesh, map texture (JPEG), unlit material |
 | OBJ (.zip) | most 3D, CAD and GIS apps (CloudCompare, MeshLab, QGIS 3D, SketchUp…) | model.obj, model.mtl, model.jpg, offset.xyz, readme.txt |
 | PLY | MeshLab, CloudCompare | mesh with colour at each corner |
-| STL | 3D printing, CAD | a closed solid: the mesh, walls down from its outline and a flat base |
+| STL | 3D printing, CAD | a closed solid: the mesh, walls down from its outline and a flat base (full 3D: its own closed solid, below) |
 
 All of them are in metres in the map's UTM zone, less a whole-metre offset near the middle of the
 model (so apps that keep coordinates in single precision still hold millimetres); the offset and
@@ -238,8 +239,8 @@ mound, because nothing under an edge was ever seen. *3D model method* (under the
 - *Full 3D*: a depth map for every photo (the distance to everything it shows, found by comparing
   small patches with the photos beside it at many distances), the depth maps joined into a 3D point
   cloud where at least two photos agree, a surface fitted to the points (walls, overhangs and the
-  sides of things included; small holes, up to about 1.5 m across, closed), simplified to the
-  triangle budget, and textured from the photos
+  sides of things included), gaps bridged (below), simplified to the triangle budget, and textured
+  from the photos
   themselves: each triangle takes the photo that sees it best, with neighbouring triangles kept on
   the same photo where it is nearly as good, so the texture has few seams. Slower, and only as good
   as the photos' view of each side.
@@ -256,12 +257,58 @@ CPU code, and the same depths), else in the workers on the CPU. *Points* in the 
 the full 3D points, and the point cloud download is those points (the LAS user data is how many
 photos agreed on each). The 3D model files are as above, with the photos' texture.
 
+*Gaps.* Where the photos found no points (a plain roof, a dark shadow, glass) the surface would have a
+hole. Full 3D first works out roughly, everywhere, what is inside and what is outside (from the
+points' facing directions, as Poisson surface reconstruction does, on a coarse grid), then fills each
+gap with that rough surface, moved to meet the fitted surface around it, so a gap in a flat roof
+closes flat at the roof's height. A bridge is kept only where the points surround the gap: a guess
+running off past them (the edge of what the photos saw, a thin patch of stray points) is left out,
+so the view and the textured files show only what the photos support. Bridged gaps are textured
+from the photos like the rest. Gaps up to about 32 voxels across (8 m at 25 cm voxels) are
+bridged; any small hole left after that, up to about 1.5 m across, is closed flat.
+
+*STL.* For 3D printing, full 3D's STL is a closed solid of its own, with no holes at all: the same
+surface, the rough surface wherever there are no points, and flat sides and a flat base where the
+solid meets the edge of its box (its sides cut straight down at the edge of the area the photos
+cover, its base a few metres under the lowest ground). It is made at a coarser voxel (at most about
+250,000 across the footprint, 120,000 on a phone), so it takes seconds. It is manifold, as a slicer
+wants: each edge is shared by exactly two triangles, and where two parts of the solid only touch
+along an edge or at a corner (two trees whose crowns meet, say), they are parted by about 3% of a
+voxel so that they stay apart once the file is read.
+
 An angled photo sees far past the subject, so full 3D spreads the triangle budget over everything
 the photos see well. For more detail on one building or object, draw the area to map around it
 before building: only that is made into points and triangles.
 
 The point cloud can also be downloaded as PLY (binary, with colour; for MeshLab, Blender or
 CloudCompare) or XYZ text (`x y z r g b`, full UTM coordinates) instead of LAS: *Point cloud format*.
+
+**Photoreal: Gaussian splats.** *Photoreal* in the 3D view shows the scene as Gaussian splats (3D
+Gaussian splatting): hundreds of thousands of small, soft, see-through coloured blobs, each with its
+own place, size, shape, turn and colour, fitted so that drawn from each photo's position they look
+like that photo. Fine, thin, shiny and plain things (leaves, wires, railings, glass, a plain roof)
+look as in the photos, where a mesh has holes or lumps. It is for looking, not measuring: a splat is
+not a surface, and nothing new is seen (the side no photo saw stays empty or blurred).
+
+- The splats start from the full 3D points (made first if need be: the depth maps), as flat discs
+  lying on the surface, coloured as the points. They are then trained on the GPU in a worker, one
+  photo at a time: each photo (scaled to *Low* 640, *Medium* 960, *High* 1280 px, undistorted, and
+  masked to where the points are, so the sky and the far background are left out) is compared with
+  the splats drawn from its camera, and every splat is moved, resized, turned, faded and recoloured
+  a little to make the difference smaller. Every 100 steps the splats the photos pull at most are
+  copied (small ones) or split in two (big ones), and nearly clear ones go; every 1000 steps all are
+  faded, so that clutter fades away. *Low* 1500 steps and up to 250,000 splats, *Medium* 3000 and
+  750,000, *High* 6000 and 2 million; on a phone at most 720 px, 2000 steps and 300,000 splats.
+- It needs WebGPU (Chrome and Edge, Safari 26 on iPhone, iPad and Mac) and a real GPU: it takes a
+  few minutes on a computer's GPU, longer on a phone. A software GPU is far too slow (it can be
+  tried by setting *Processing* to *GPU*).
+- The splats are made once and kept (as the model) until the map or the area changes. The 3D view
+  sorts them furthest first each time it turns, which a phone does for a few hundred thousand.
+- *Gaussian splats* under the exports downloads them as the standard splat `.ply` (as the original
+  paper's code writes it: centre, colour, opacity, sizes and turn; colour only, no view-dependent
+  shading), which splat viewers and editors open (SuperSplat, the Polycam and Luma web viewers,
+  Blender add-ons, PostShot…). Coordinates as for the 3D model: UTM metres less a whole-metre offset
+  (noted in the file's comments), z up, so in a viewer that expects y up turn it upright.
 
 **Measure and analyse.** After a build, the ruler button at the top left of the map (or *Measure
 and analyse* in the side panel) opens the tools. Tap the map to place points; drag a point to move it,
@@ -450,12 +497,16 @@ waypoint limit, battery). The *Custom* profile covers other cameras.
   an orbit the camera turns with the track, so there the gimbal's own heading is trusted. Without
   relative altitude (older firmware), the flying height is measured from the overlap in the same way.
 - **Full 3D** is as good as the photos' view of each side: a wall seen by no photo has a hole or a
-  guessed slope, and thin things (poles, wires, bare branches) and plain surfaces (white walls, still
-  water, glass) leave holes or noise, as in any photo-based 3D (holes up to about 1.5 m across are
-  closed flat). Its mesh can have a few edges shared
-  by four triangles (where the fitted surface pinches), so its STL may need a repair in the slicer;
-  for 3D printing the height map's STL is always a clean closed solid. The depth maps take minutes on
-  a CPU (about 4 minutes for 31 photos on a 4-core computer at *Medium*); the GPU is much quicker.
+  guessed surface, and thin things (poles, wires, bare branches) and plain surfaces (white walls,
+  still water, glass) leave gaps or noise, as in any photo-based 3D. Gaps the points surround are
+  bridged with a smooth guess (a flat roof closes flat; a gap at a corner is rounded); bigger ones and
+  those at the edge stay open in the view and the textured files. The STL's closed solid guesses
+  everywhere: where no photo saw (behind a building on a one-sided flight) its surface is the rough
+  one, and its sides and base are flat cuts. The depth maps take minutes on a CPU (about 4 minutes
+  for 31 photos on a 4-core computer at *Medium*); the GPU is much quicker.
+- **Gaussian splats** need a real GPU, take minutes to train, and show only what the photos saw: from
+  a viewpoint far from every photo they blur and show floating smudges, and with few photos (or
+  photos from one side) they look right only from near where the photos were taken.
 - **DJI `.txt` flight logs are encrypted**: convert them to CSV first (for example with a log viewer
   that exports CSV) and load the CSV.
 - **Tall objects**: the surface model comes from tie points, so very tall trees and building edges
