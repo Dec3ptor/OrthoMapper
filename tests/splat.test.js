@@ -94,3 +94,27 @@ test('the .ply file reads back, and the drawing order runs furthest first', asyn
   const z = (i) => (S[i * SF] - cam.C[0]) * R[6] + (S[i * SF + 1] - cam.C[1]) * R[7] + (S[i * SF + 2] - cam.C[2]) * R[8];
   for (let k = 1; k < n; k++) assert.ok(z(ord[k - 1]) >= z(ord[k]) - 1e-3);
 });
+
+test('the CPU sort of the GPU\'s entries, and the check of a sort and its tiles\' lists', async () => {
+  const { sortPairs, checkSort } = await import('../js/gpusplat.js');
+  // keys: tile << 18 | depth; values: splats
+  let seed = 5; const rnd = () => ((seed = (seed * 16807) % 2147483647) / 2147483647);
+  const n = 50, total = 3000, K = new Uint32Array(total), V = new Uint32Array(total);
+  for (let i = 0; i < total; i++) { K[i] = ((Math.floor(rnd() * 40) << 18) | Math.floor(rnd() * 262144)) >>> 0; V[i] = i % n; }
+  const pairs = [...K].map((k, i) => [k, V[i]]);
+  const o = sortPairs(K.slice(), V.slice());
+  for (let i = 1; i < total; i++) assert.ok(o.K[i - 1] <= o.K[i]);
+  // the same entries, each key still with its own splat
+  const key = (k, v) => k * 64 + v;
+  assert.deepEqual([...o.K].map((k, i) => key(k, o.V[i])).sort((a, b) => a - b), pairs.map(([k, v]) => key(k, v)).sort((a, b) => a - b));
+  // the tiles' lists as the GPU makes them
+  const RG = new Uint32Array(2 * 40);
+  for (let i = 0; i < total; i++) { const t = o.K[i] >>> 18; if (!i || o.K[i - 1] >>> 18 !== t) RG[2 * t] = i; if (i === total - 1 || o.K[i + 1] >>> 18 !== t) RG[2 * t + 1] = i + 1; }
+  assert.equal(checkSort(o.K, o.V, RG, n), '');
+  const K2 = o.K.slice(); [K2[10], K2[2000]] = [K2[2000], K2[10]];
+  assert.match(checkSort(K2, o.V, RG, n), /out of order/);
+  const V2 = o.V.slice(); V2[7] = n;
+  assert.match(checkSort(o.K, V2, RG, n), /names splat/);
+  const R2 = RG.slice(); R2[2 * 3 + 1] = R2[2 * 3] - 5; // a tile's end before its start
+  assert.match(checkSort(o.K, o.V, R2, n), /tile 3/);
+});

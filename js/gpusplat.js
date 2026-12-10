@@ -225,7 +225,7 @@ fn ranges(@builtin(global_invocation_id) gid: vec3<u32>) {
 // the splats' 2D gradients. Those are sums in 64-bit fixed point (SC per unit), each a low and a high
 // word: two plain atomic adds, the second carrying when the first wraps round (a float
 // compare-and-swap loop is the usual way, but Safari's Metal compiler refused it)
-const rasterHead = (N) => PRELUDE + /* wgsl */ `
+const rasterBase = PRELUDE + /* wgsl */ `
 @group(0) @binding(0) var<uniform> u: U;
 @group(0) @binding(1) var<storage, read> PJ: array<vec4<f32>>;
 @group(0) @binding(2) var<storage, read> V: array<u32>;
@@ -235,19 +235,18 @@ const rasterHead = (N) => PRELUDE + /* wgsl */ `
 @group(0) @binding(6) var<storage, read_write> CNT: array<atomic<u32>>;
 @group(0) @binding(7) var<storage, read_write> G: array<atomic<u32>>;
 
-var<workgroup> sA: array<vec4<f32>, ${N}>; // u, v, A, B
-var<workgroup> sB: array<vec4<f32>, ${N}>; // Cc, opacity, red, green
-var<workgroup> sb: array<f32, ${N}>;       // blue
-var<workgroup> sE: array<u32, ${N}>;
 const BB = 128u; // the backward pass's batch
 const SC = 32768.0; // fixed point for the sums
 
-fn load(e: u32, end: u32, li: u32) {
-  if (e < end) {
-    let s = V[e];
-    let b = PJ[3u * s + 1u]; let c = PJ[3u * s + 2u];
-    sE[li] = s; sA[li] = PJ[3u * s]; sB[li] = vec4<f32>(b.x, b.y, c.x, c.y); sb[li] = c.z;
-  }
+// a tile's entries, start ≤ end ≤ all (a sort gone wrong cannot send a tile round 4 billion times)
+fn tileRange(tile: u32) -> vec2<u32> {
+  let r = RG[tile]; let n = u.cnt.y;
+  let a = min(r.x, n);
+  return vec2<u32>(a, clamp(r.y, a, n));
+}
+// a photo's pixel: RGBA8 as four numbers 0–1
+fn rgba(x: u32) -> vec4<f32> {
+  return vec4<f32>(f32(x & 255u), f32((x >> 8u) & 255u), f32((x >> 16u) & 255u), f32(x >> 24u)) / 255.0;
 }
 
 // G[i], G[i + 1] (low, high word) += hi·2³² + lo
@@ -271,13 +270,47 @@ fn addX(i: u32, x: f32) {
   add64(i, u32(clamp(x - hi * 4294967296.0, 0.0, 4294967295.0)), bitcast<u32>(i32(hi)));
 }
 `;
+// the batch in shared memory (N splats)
+const rasterHead = (N) => rasterBase + /* wgsl */ `
+var<workgroup> sA: array<vec4<f32>, ${N}>; // u, v, A, B
+var<workgroup> sB: array<vec4<f32>, ${N}>; // Cc, opacity, red, green
+var<workgroup> sb: array<f32, ${N}>;       // blue
+var<workgroup> sE: array<u32, ${N}>;
+
+fn load(e: u32, end: u32, li: u32) {
+  if (e < end) {
+    let s = V[e];
+    let b = PJ[3u * s + 1u]; let c = PJ[3u * s + 2u];
+    sE[li] = s; sA[li] = PJ[3u * s]; sB[li] = vec4<f32>(b.x, b.y, c.x, c.y); sb[li] = c.z;
+  }
+}
+`;
+
+// the forward pass's end (both kinds): the pixel's colour, the loss against the photo
+const FORWARD_END = /* wgsl */ `
+  if (!inside) { return; }
+  let q = py * u.dim.x + px;
+  let out = col + vec3<f32>(T * u.c.w);
+  // the loss against the photo (its alpha: the mask)
+  let ph = rgba(IMG[u.cnt.w + q]);
+  var g = vec3<f32>(0.0);
+  if (ph.w > 0.5) {
+    let dd = out - ph.xyz;
+    g = sign(dd);
+    atomicAdd(&CNT[1], u32(round((abs(dd.x) + abs(dd.y) + abs(dd.z)) * 64.0)));
+    atomicAdd(&CNT[2], 1u);
+  }
+  PX[2u * q] = vec4<f32>(T, f32(last), 0.0, 0.0);
+  PX[2u * q + 1u] = vec4<f32>(g, 0.0);
+  if (u.lr1.w > 1.5) { PX[2u * q] = vec4<f32>(out, T); }
+`;
 
 const FORWARD = /* wgsl */ `
 @compute @workgroup_size(16, 16)
 fn forward(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) l: vec3<u32>, @builtin(local_invocation_index) li: u32) {
   let tile = wg.y * u.dim.z + wg.x;
   // (read-only storage at the tile's index: the same for the whole workgroup)
-  let r = RG[tile];
+  let r = tileRange(tile);
   let px = wg.x * 16u + l.x; let py = wg.y * 16u + l.y;
   let inside = px < u.dim.x && py < u.dim.y;
   let pf = vec2<f32>(f32(px), f32(py));
@@ -302,21 +335,7 @@ fn forward(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) l
       last = b * 256u + j + 1u;
     }
   }
-  if (!inside) { return; }
-  let q = py * u.dim.x + px;
-  let out = col + vec3<f32>(T * u.c.w);
-  // the loss against the photo (its alpha: the mask)
-  let ph = unpack4x8unorm(IMG[u.cnt.w + q]);
-  var g = vec3<f32>(0.0);
-  if (ph.w > 0.5) {
-    let dd = out - ph.xyz;
-    g = sign(dd);
-    atomicAdd(&CNT[1], u32(round((abs(dd.x) + abs(dd.y) + abs(dd.z)) * 64.0)));
-    atomicAdd(&CNT[2], 1u);
-  }
-  PX[2u * q] = vec4<f32>(T, f32(last), 0.0, 0.0);
-  PX[2u * q + 1u] = vec4<f32>(g, 0.0);
-  if (u.lr1.w > 1.5) { PX[2u * q] = vec4<f32>(out, T); }
+${FORWARD_END}
 }
 `;
 
@@ -324,7 +343,7 @@ fn forward(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) l
 // gradient there, and what lies behind (the background)
 const BACK_START = /* wgsl */ `
   let tile = wg.y * u.dim.z + wg.x;
-  let r = RG[tile];
+  let r = tileRange(tile);
   let px = wg.x * 16u + l.x; let py = wg.y * 16u + l.y;
   let inside = px < u.dim.x && py < u.dim.y;
   let pf = vec2<f32>(f32(px), f32(py));
@@ -444,8 +463,72 @@ ${BACK_START}
 }
 `;
 
+// the simple kind (a fallback): no shared memory and no barriers, each pixel reading its tile's
+// splats itself and adding its share of each gradient straight to the sums
+const FORWARD_SIMPLE = /* wgsl */ `
+@compute @workgroup_size(16, 16)
+fn forward(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) l: vec3<u32>) {
+  let tile = wg.y * u.dim.z + wg.x;
+  let r = tileRange(tile);
+  let px = wg.x * 16u + l.x; let py = wg.y * 16u + l.y;
+  let inside = px < u.dim.x && py < u.dim.y;
+  let pf = vec2<f32>(f32(px), f32(py));
+  var T = 1.0; var col = vec3<f32>(0.0); var last = 0u;
+  if (inside) {
+    for (var e = r.x; e < r.y; e++) {
+      let s = V[e];
+      let A = PJ[3u * s]; let B = PJ[3u * s + 1u];
+      let d = A.xy - pf;
+      let power = -0.5 * (A.z * d.x * d.x + B.x * d.y * d.y) - A.w * d.x * d.y;
+      if (power > 0.0) { continue; }
+      let al = min(ALPHA_MAX, B.y * exp(power));
+      if (al < ALPHA_MIN) { continue; }
+      let Tn = T * (1.0 - al);
+      if (Tn < T_MIN) { break; }
+      col += PJ[3u * s + 2u].xyz * (al * T);
+      T = Tn;
+      last = e - r.x + 1u;
+    }
+  }
+${FORWARD_END}
+}
+`;
+const BACKWARD_SIMPLE = /* wgsl */ `
+@compute @workgroup_size(16, 16)
+fn backward(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) l: vec3<u32>) {
+${BACK_START}
+  for (var k = min(last, r.y - r.x); k > 0u; k--) {
+    let s = V[r.x + k - 1u];
+    let A = PJ[3u * s]; let B = PJ[3u * s + 1u];
+    let d = A.xy - pf; let Cc = B.x; let a0 = B.y;
+    let power = -0.5 * (A.z * d.x * d.x + Cc * d.y * d.y) - A.w * d.x * d.y;
+    if (power > 0.0) { continue; }
+    let G0 = exp(power); let raw = a0 * G0; let al = min(ALPHA_MAX, raw);
+    if (al < ALPHA_MIN) { continue; }
+    let Tb = T / (1.0 - al);
+    let c = PJ[3u * s + 2u].xyz;
+    let dAl = dot(g, c * Tb - behind / (1.0 - al));
+    let dc = g * (al * Tb);
+    behind += c * (al * Tb);
+    T = Tb;
+    let o = 20u * s;
+    addX(o + 12u, dc.x * SC); addX(o + 14u, dc.y * SC); addX(o + 16u, dc.z * SC);
+    if (raw > ALPHA_MAX) { continue; }
+    let dP = dAl * a0 * G0;
+    addX(o + 10u, dAl * G0 * a0 * (1.0 - a0) * SC);
+    addX(o, dP * -(A.z * d.x + A.w * d.y) * SC);
+    addX(o + 2u, dP * -(Cc * d.y + A.w * d.x) * SC);
+    // (the shape's, scaled to about one: × A, √(A Cc), Cc)
+    addX(o + 4u, dP * -0.5 * d.x * d.x * A.z * SC);
+    addX(o + 6u, dP * -d.x * d.y * sqrt(A.z * Cc) * SC);
+    addX(o + 8u, dP * -0.5 * d.y * d.y * Cc * SC);
+  }
+}
+`;
+
 const RASTER = rasterHead(256) + FORWARD + BACKWARD_ATOMIC;
 const RASTER2 = rasterHead(128) + BACKWARD_REDUCE;
+const RASTER3 = rasterBase + FORWARD_SIMPLE + BACKWARD_SIMPLE;
 
 const UPDATE = PRELUDE + /* wgsl */ `
 @group(0) @binding(0) var<uniform> u: U;
@@ -536,10 +619,44 @@ fn update(@builtin(global_invocation_id) gid: vec3<u32>) {
 `;
 
 /** The shaders (for checking them with other compilers). */
-export const WGSL = { PROJECT, EMIT, SORT, RANGES, RASTER, RASTER2, UPDATE };
+export const WGSL = { PROJECT, EMIT, SORT, RANGES, RASTER, RASTER2, RASTER3, UPDATE };
 
 const STOR = () => GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC;
 const pow2 = (n) => 2 ** Math.ceil(Math.log2(Math.max(CHUNK, n)));
+
+/** Sort the entries by key (K: keys, V: their splats; two 16-bit radix passes). Returns { K, V }. */
+export function sortPairs(K, V) {
+  const n = K.length, cnt = new Uint32Array(65536);
+  let k1 = K, v1 = V, k2 = new Uint32Array(n), v2 = new Uint32Array(n);
+  for (let shift = 0; shift < 32; shift += 16) {
+    cnt.fill(0);
+    for (let i = 0; i < n; i++) cnt[(k1[i] >>> shift) & 0xffff]++;
+    for (let b = 0, sum = 0; b < 65536; b++) { const c = cnt[b]; cnt[b] = sum; sum += c; }
+    for (let i = 0; i < n; i++) { const o = cnt[(k1[i] >>> shift) & 0xffff]++; k2[o] = k1[i]; v2[o] = v1[i]; }
+    [k1, k2] = [k2, k1]; [v1, v2] = [v2, v1];
+  }
+  return { K: k1, V: v1 };
+}
+
+/**
+ * Whether the GPU's sort and tiles' lists are right: K in order, V's splats under n, and each
+ * tile's (start, end) in RG holding that tile's entries, all of them. Returns '' or what is wrong.
+ */
+export function checkSort(K, V, RG, n) {
+  const total = K.length;
+  for (let i = 0; i < total; i++) {
+    if (i && K[i - 1] > K[i]) return `entry ${i} of ${total} out of order`;
+    if (V[i] >= n) return `entry ${i} names splat ${V[i]} of ${n}`;
+  }
+  let sum = 0;
+  for (let t = 0; t < RG.length / 2; t++) {
+    const a = RG[2 * t], b = RG[2 * t + 1];
+    if (a === 0 && b === 0) continue;
+    if (!(a < b && b <= total) || K[a] >>> 18 !== t || K[b - 1] >>> 18 !== t) return `tile ${t}'s list (${a} to ${b}) is wrong`;
+    sum += b - a;
+  }
+  return sum === total ? '' : `the tiles' lists hold ${sum} of ${total} entries`;
+}
 // workgroups for n threads of 256 (two dimensions past 65535)
 const groups = (n) => { const g = Math.max(1, Math.ceil(n / 256)); return g <= 65535 ? [g, 1] : [65535, Math.ceil(g / 65535)]; };
 
@@ -548,21 +665,23 @@ const groups = (n) => { const g = Math.max(1, Math.ceil(n / 256)); return g <= 6
  * img: Uint32Array (RGBA8 per pixel, alpha 255 where the scene is, 0 elsewhere) }].
  */
 export class SplatGPU {
-  static async create(views, { bg = 0, backward = null } = {}) {
+  static async create(views, { bg = 0, backward = null, raster = 'shared', sort = 'gpu' } = {}) {
     const device = await gpuDevice();
     const g = new SplatGPU();
     g.device = device; g.views = views; g.bg = bg;
     // the programs first, one at a time (each checked: a refusal names the step and the reason)
-    const want = [['project', PROJECT], ['emit', EMIT], ['pad', EMIT], ['sortLocal', SORT], ['sortStep', SORT], ['sortMerge', SORT], ['ranges', RANGES], ['forward', RASTER], ['update', UPDATE]];
+    g.raster = raster; g.sortMode = sort;
+    const want = [['project', PROJECT], ['emit', EMIT], ['pad', EMIT], ['sortLocal', SORT], ['sortStep', SORT], ['sortMerge', SORT], ['ranges', RANGES], ['forward', raster === 'simple' ? RASTER3 : RASTER], ['update', UPDATE]];
     g.p = {};
     const bad = [];
     for (const [entry, code] of want) {
       try { g.p[entry] = await pipelineChecked(device, code, entry); } catch (e) { bad.push(e.message); }
     }
-    // the backward pass: with atomic sums in shared memory, else (that refused) without
-    const kinds = backward ? [backward] : ['atomic', 'reduce'], why = [];
+    // the backward pass: with atomic sums in shared memory, else (that refused) without; the
+    // simple kind with the simple forward pass
+    const kinds = raster === 'simple' ? ['simple'] : backward ? [backward] : ['atomic', 'reduce'], why = [];
     for (const kind of kinds) {
-      try { g.p.backward = await pipelineChecked(device, kind === 'atomic' ? RASTER : RASTER2, 'backward'); g.backwardKind = kind; break; } catch (e) { why.push(e.message); }
+      try { g.p.backward = await pipelineChecked(device, { atomic: RASTER, reduce: RASTER2, simple: RASTER3 }[kind], 'backward'); g.backwardKind = kind; break; } catch (e) { why.push(e.message); }
     }
     if (!g.p.backward) bad.push(...why);
     if (bad.length) { const e = new Error(`Gaussian splats: ${bad.join('; ')}`); e.fatal = !device.isLost; throw e; }
@@ -663,15 +782,16 @@ export class SplatGPU {
     const d = this.device, { cam, img } = this.views[v], n = this.n;
     if (this.imgView !== v) { d.queue.writeBuffer(this.img, 0, img.buffer, img.byteOffset, cam.w * cam.h * 4); this.imgView = v; }
     this.writeUniform(v, { t, lr, mode });
-    // careful: each part a GPU job of its own (no long ones), the first steps' each waited for
-    // (so a part the GPU fails on is named)
-    const watch = this.careful && this.watch > 0;
+    // watched steps (each try's first; a careful try's first three): each part waited for, so a
+    // part the GPU fails on is named, and the sort checked. Careful: each part a GPU job of its own
+    const watch = this.watch > 0;
     if (watch) this.watch--;
+    const parted = this.careful || watch || this.sortMode !== 'gpu';
     let enc = d.createCommandEncoder();
     const part = async (name, fn) => {
       this.doing = name;
       const pass = enc.beginComputePass(); fn(pass); pass.end();
-      if (!this.careful) return;
+      if (!parted) return;
       d.queue.submit([enc.finish()]);
       enc = d.createCommandEncoder();
       if (watch) await this.probe(name);
@@ -692,23 +812,48 @@ export class SplatGPU {
     enc.clearBuffer(this.rg, 0, tiles * 8);
     enc.clearBuffer(this.G, 0, n * 80);
     await part('listing the splats by tile', (p) => { run(p, this.p.emit, B.emit, groups(n)); run(p, this.p.pad, B.pad, groups(size - total)); });
-    // the sort
-    const chunks = size / CHUNK, cg = chunks <= 65535 ? [chunks, 1] : [65535, Math.ceil(chunks / 65535)];
-    await part('sorting', (p) => run(p, this.p.sortLocal, this.sortBind('sortLocal', 0, 0), cg));
-    for (let k = 2 * CHUNK; k <= size; k *= 2) {
-      await part('sorting', (p) => {
-        for (let j = k / 2; j >= CHUNK; j /= 2) run(p, this.p.sortStep, this.sortBind('sortStep', k, j), groups(size / 2));
-        run(p, this.p.sortMerge, this.sortBind('sortMerge', k, 0), cg);
-      });
+    // the sort: on the GPU (each step of it a GPU job of its own, 'split'), or on the CPU
+    this.doing = 'sorting';
+    if (this.sortMode === 'cpu') {
+      if (total) {
+        const K = new Uint32Array(await readBack(d, this.K, total * 4, this.rb, 'sk')), V = new Uint32Array(await readBack(d, this.V, total * 4, this.rb, 'sv'));
+        const o = sortPairs(K, V);
+        d.queue.writeBuffer(this.K, 0, o.K.buffer, o.K.byteOffset, total * 4);
+        d.queue.writeBuffer(this.V, 0, o.V.buffer, o.V.byteOffset, total * 4);
+      }
+    } else {
+      const chunks = size / CHUNK, cg = chunks <= 65535 ? [chunks, 1] : [65535, Math.ceil(chunks / 65535)];
+      const one = this.sortMode === 'split' ? async (p, b, g) => part('sorting', (q) => run(q, p, b, g)) : null;
+      if (one) await one(this.p.sortLocal, this.sortBind('sortLocal', 0, 0), cg);
+      else await part('sorting', (p) => run(p, this.p.sortLocal, this.sortBind('sortLocal', 0, 0), cg));
+      for (let k = 2 * CHUNK; k <= size; k *= 2) {
+        if (one) {
+          for (let j = k / 2; j >= CHUNK; j /= 2) await one(this.p.sortStep, this.sortBind('sortStep', k, j), groups(size / 2));
+          await one(this.p.sortMerge, this.sortBind('sortMerge', k, 0), cg);
+          continue;
+        }
+        await part('sorting', (p) => {
+          for (let j = k / 2; j >= CHUNK; j /= 2) run(p, this.p.sortStep, this.sortBind('sortStep', k, j), groups(size / 2));
+          run(p, this.p.sortMerge, this.sortBind('sortMerge', k, 0), cg);
+        });
+      }
     }
     await part('finding the tiles\' lists', (p) => run(p, this.p.ranges, B.ranges, groups(total)));
+    if (watch && total) {
+      // the sort and the tiles' lists checked here (on the CPU)
+      const K = new Uint32Array(await readBack(d, this.K, total * 4, this.rb, 'ck')), V = new Uint32Array(await readBack(d, this.V, total * 4, this.rb, 'cv'));
+      const RG = new Uint32Array(await readBack(d, this.rg, tiles * 8, this.rb, 'cr'));
+      const bad = checkSort(K, V, RG, n);
+      this.sortChecked = !bad;
+      if (bad) { const e = new Error(`the sort came out wrong: ${bad}`); e.sortWrong = true; e.stage = 'sorting'; throw e; }
+    }
     const tx = Math.ceil(cam.w / TILE), ty = Math.ceil(cam.h / TILE);
     await part('drawing', (p) => run(p, this.p.forward, B.forward, [tx, ty]));
     if (mode < 2) {
-      await part(`the gradients (${this.backwardKind === 'atomic' ? 'quicker' : 'slower'} way)`, (p) => run(p, this.p.backward, B.backward, [tx, ty]));
+      await part('the gradients', (p) => run(p, this.p.backward, B.backward, [tx, ty]));
       await part('the update', (p) => run(p, this.p.update, B.update, groups(n)));
     }
-    if (!this.careful) d.queue.submit([enc.finish()]);
+    if (!parted) d.queue.submit([enc.finish()]);
     return total;
   }
 
@@ -799,22 +944,25 @@ class MiniCache {
  * and big); box: [x0, y0, z0, x1, y1, z1] splats must stay in. onProgress(fraction, { loss, n }).
  * The splats are read back every 100 steps: when the GPU stops (on a phone: the screen locked or the
  * app went to the background), training waits, takes the GPU again and goes on from there (three
- * times in a row at most). When it stopped before any was kept, the next try sends each part of a
- * step as a GPU job of its own (the first steps' each waited for, to name the part it fails on), and
- * the one after that the gradients the slower way. Returns { S, n, loss, backward, note } (note: how
- * it went on after the GPU stopped, or '').
+ * times in a row at most). Each try's first step waits for each part (to name the part the GPU fails
+ * on) and checks the sort. When the GPU stopped before any was kept, the next try sends each part of
+ * a step as a GPU job of its own and goes round what failed: the gradients the slower way, then
+ * drawing the simple way (no shared memory); a sort gone wrong, step by step, then on the CPU.
+ * Returns { S, n, loss, backward, note } (note: how it went on after a try failed, or '').
  */
-export async function trainSplats(views, S0, n0, { steps = 3000, extent = 10, maxN = 1e6, box = null, onProgress = () => {}, rnd = Math.random, bg = 0, waits = [2000, 5000, 10000], careful = false, backward = null } = {}) {
+export async function trainSplats(views, S0, n0, { steps = 3000, extent = 10, maxN = 1e6, box = null, onProgress = () => {}, rnd = Math.random, bg = 0, waits = [1000, 3000, 6000, 10000], careful = false, backward = null, raster = 'shared', sort = 'gpu' } = {}) {
   const lr0 = learningRates(extent), lr = Float32Array.from(lr0), until = Math.floor(0.6 * steps);
   let saved = { S: S0, A: null, n: n0, t: 0 }, last = { loss: 0, n: n0 }, tries = 0;
-  const how = { careful, backward }, history = []; // (careful, backward: to start another way)
-  const way = (h) => `${h.careful ? 'part by part' : 'all at once'}, ${h.kind === 'reduce' ? 'slower' : 'quicker'} gradients`;
+  const how = { careful, backward, raster, sort }, history = []; // (careful … sort: to start another way)
+  const way = (h) => [h.careful ? 'part by part' : 'all at once',
+    h.raster === 'simple' ? 'simple drawing' : `${h.kind === 'reduce' ? 'slower' : 'quicker'} gradients`,
+    { gpu: '', split: 'sorted step by step', cpu: 'sorted on the CPU' }[h.sort]].filter(Boolean).join(', ');
   for (;;) {
     let g = null, at = 'the start';
     const from = saved.t;
     try {
-      g = await SplatGPU.create(views, { bg, backward: how.backward });
-      g.careful = how.careful; g.watch = how.careful ? 3 : 0;
+      g = await SplatGPU.create(views, { bg, backward: how.backward, raster: how.raster, sort: how.sort });
+      g.careful = how.careful; g.watch = how.careful ? 3 : 1;
       const backward = g.backwardKind;
       return await guarded(g.device, async () => {
         g.setSplats(saved.S, saved.n, saved.A);
@@ -849,25 +997,39 @@ export async function trainSplats(views, S0, n0, { steps = 3000, extent = 10, ma
         }
         at = 'the end';
         const s = await g.splats();
-        const note = history.length ? `the GPU stopped ${history.length === 1 ? 'once' : `${history.length} times`}; went on ${way({ careful: how.careful, kind: backward })}` : '';
+        const h0 = history[0], note = !h0 ? '' : `${h0.sortWrong ? 'the GPU sorted wrongly' : `the GPU stopped${h0.stage ? ` in ${h0.stage}` : ''}`}${history.length > 1 ? ` (${history.length} tries)` : ''}; went on ${way({ ...how, kind: backward })}`;
         return { S: s.S, n: s.n, loss: last.loss, backward, note };
       });
     } catch (e) {
       if (e.fatal) throw e;
+      const kind = g?.backwardKind, rec = { at, stage: e.stage, careful: how.careful, kind, raster: how.raster, sort: how.sort, sortOK: g?.sortChecked, total: g?.lastTotal, mb: g?.bytes / 1048576 };
+      if (e.sortWrong) {
+        // the GPU's sort went wrong (the GPU itself goes on): sort step by step, then on the CPU
+        history.push({ ...rec, sortWrong: true, why: e.message });
+        if (how.sort === 'cpu') throw new Error(`Gaussian splats: ${e.message}`);
+        how.sort = how.sort === 'gpu' ? 'split' : 'cpu';
+        continue;
+      }
       // only a stopped GPU or a failed read-back is worth waiting out; anything else would fail again
       const lost = gpuLoss(), stopped = g?.device?.isLost || /map ?async|lost|destroyed|stopped/i.test(e.message);
       if (!stopped) throw e;
       const why = (m) => m.replace(/^the GPU stopped \((.*)\)$/s, '$1'), list = [why(e.message)];
       if (lost && !list.includes(why(lost.message))) list.push(why(lost.message));
-      history.push({ at, stage: e.stage, careful: how.careful, kind: g?.backwardKind, total: g?.lastTotal, mb: g?.bytes / 1048576, why: list.join('; ') });
-      // stopped before any was kept: another way next time (part by part; then slower gradients)
+      history.push({ ...rec, why: list.join('; ') });
+      // stopped before any was kept: round what failed next time, part by part from now on
       if (saved.t === from) {
-        if (!how.careful) how.careful = true;
-        else if (g?.backwardKind !== 'reduce') how.backward = 'reduce';
+        const st = e.stage || '', other = () => { if (kind === 'atomic') how.backward = 'reduce'; else how.raster = 'simple'; };
+        if (/^drawing/.test(st) && how.raster !== 'simple') how.raster = 'simple';
+        else if (/^the gradients/.test(st) && how.raster !== 'simple') other();
+        else if (/^sorting/.test(st) && how.sort !== 'cpu') how.sort = how.sort === 'gpu' ? 'split' : 'cpu';
+        else if (!how.careful) { /* (part by part only) */ }
+        else if (how.raster !== 'simple') other();
+        else if (how.sort !== 'cpu') how.sort = 'cpu';
+        how.careful = true;
       }
       if (tries >= waits.length) {
         const h = history[history.length - 1], size = views[0] ? `${views[0].cam.w} × ${views[0].cam.h}` : '?';
-        const tried = history.map((x, i) => `${i + 1}. ${x.at}${x.stage ? `, ${x.stage}` : ''} (${way(x)}${x.why !== h.why ? `; ${x.why}` : ''})`).join(' ');
+        const tried = history.map((x, i) => `${i + 1}. ${x.at}${x.stage ? `, ${x.stage}` : ''} (${way(x)}${x.sortOK ? '; sort right' : ''}${x.why !== h.why ? `; ${x.why}` : ''})`).join(' ');
         throw new Error(`Gaussian splats: the GPU stopped (${h.why}). Tries: ${tried}. Sizes: ${(h.total ?? 0).toLocaleString('en-GB')} splat-tile pairs, ${saved.n.toLocaleString('en-GB')} splats, ${Math.round(h.mb || 0)} MB on the GPU, photos ${size}. On a phone, keep the app in front while it trains.`);
       }
       await new Promise((r) => setTimeout(r, waits[tries++]));

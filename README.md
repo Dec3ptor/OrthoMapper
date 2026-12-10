@@ -305,11 +305,13 @@ not a surface, and nothing new is seen (the side no photo saw stays empty or blu
 - On a phone, keep the screen on and the app in front while it trains: the browser stops a page's
   GPU work when it goes to the background or the phone locks. The app asks the phone to keep the
   screen on while it builds and trains, and keeps a copy of the splats every 100 steps. If the GPU
-  stops anyway it waits, takes the GPU again and carries on from that copy (up to three tries in a
-  row). When it stopped before the first copy, the next try sends each part of a step to the GPU
-  as a job of its own (and waits for each in the first steps, to see which part it fails on), and
-  the one after that works out the gradients the slower way. The log says when training went on
-  another way; if every try fails, the message lists each (the step and the part) and the sizes.
+  stops anyway it waits, takes the GPU again and carries on from that copy (up to four times in a
+  row). Each try's first step waits for each part of the GPU work in turn, to see which part the
+  GPU fails on, and checks the GPU's sort on the CPU. When the GPU stopped before the first copy,
+  the next try sends each part as a GPU job of its own and goes round the part that failed: the
+  gradients the slower way, drawing the simple way (no shared GPU memory), a sort that came out
+  wrong one step at a time and then on the CPU. The log says when training went on another way;
+  if every try fails, the message lists each (the step, the part, the way) and the sizes.
 - The splats are made once and kept (as the model) until the map or the area changes. The 3D view
   sorts them furthest first each time it turns, which a phone does for a few hundred thousand.
 - *Gaussian splats* under the exports downloads them as the standard splat `.ply` (as the original
