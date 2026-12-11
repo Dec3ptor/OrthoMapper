@@ -18,7 +18,7 @@
 // Growing and pruning happen in JavaScript (splat.js densify) every so many steps.
 
 import { gpuDevice, gpuLoss, pipelineChecked, readBack, guarded } from './gpu.js';
-import { SF, densify, logit, learningRates, SSIM_W, SSIM_WEIGHT } from './splat.js';
+import { SF, densify, pruneLowest, logit, learningRates, SSIM_W, SSIM_WEIGHT } from './splat.js';
 
 const TILE = 16, QPAIRS = 64, BLOCK = 4096, SB = 2048, SLOT = 256;
 
@@ -61,7 +61,50 @@ fn mm(c: Cov, w: vec3<f32>) -> vec3<f32> { return vec3<f32>(dot(c.m0, w), dot(c.
 fn finite(x: f32) -> bool { return (bitcast<u32>(x) & 0x7f800000u) != 0x7f800000u; }
 `;
 
-const PROJECT = PRELUDE + /* wgsl */ `
+// A splat's tiles, as tight as they go (Speedy-Splat's SnugBox and AccuTile): the ellipse where its
+// opacity is 1/255 or more (outside it the drawing leaves the splat out anyway), and in each row of
+// tiles only those from the ellipse's left edge to its right within that row's band of pixels. Tiles
+// a square box three sizes wide would hold (corners, the far side of a thin splat's slant) are left
+// out, and a faint splat's box is smaller: the same picture, with fewer splat-tile pairs to sort,
+// draw and take gradients over. (Pixel centres are whole numbers: a tile's run from 16x to 16x + 15.)
+const ELLIPSE = /* wgsl */ `
+const CUT = ${1 / 255};
+const EPS = 0.01; // (a hundredth of a pixel to spare: never a tile short by rounding)
+struct Ell { u: f32, v: f32, A: f32, B: f32, C: f32, D: f32, t: f32, hx: f32, hy: f32 };
+// from its projection: (u, v, A, B) and (C, opacity): the exponent −½(A dx² + 2B dx dy + C dy²)
+fn ellOf(pa: vec4<f32>, pb: vec4<f32>) -> Ell {
+  var e: Ell;
+  e.u = pa.x; e.v = pa.y; e.A = pa.z; e.B = pa.w; e.C = pb.x;
+  e.D = e.A * e.C - e.B * e.B;
+  e.t = 2.0 * log(max(pb.y, CUT) / CUT);
+  e.hx = sqrt(max(0.0, e.t * e.C / e.D)); e.hy = sqrt(max(0.0, e.t * e.A / e.D));
+  return e;
+}
+// its rows of tiles: first, past the last
+fn ellRows(e: Ell, ty: u32) -> vec2<u32> {
+  let a = clamp(ceil((e.v - e.hy - EPS - 15.0) / 16.0), 0.0, f32(ty));
+  let b = clamp(floor((e.v + e.hy + EPS) / 16.0) + 1.0, 0.0, f32(ty));
+  return vec2<u32>(u32(a), u32(b));
+}
+// the ellipse's left (s = −1) or right (s = 1) edge at height dy
+fn ellX(e: Ell, dy: f32, s: f32) -> f32 { return (-e.B * dy + s * sqrt(max(0.0, e.A * e.t - e.D * dy * dy))) / e.A; }
+// its tiles in row y: first, past the last (none when the second is not past the first)
+fn ellSpan(e: Ell, y: u32, tx: u32) -> vec2<u32> {
+  let lo = max(f32(y) * 16.0 - e.v, -e.hy); let hi = min(f32(y) * 16.0 + 15.0 - e.v, e.hy);
+  if (lo > hi) { return vec2<u32>(0u, 0u); }
+  var xl = min(ellX(e, lo, -1.0), ellX(e, hi, -1.0));
+  var xr = max(ellX(e, lo, 1.0), ellX(e, hi, 1.0));
+  // (the edge turns back at the leftmost and rightmost points: in the band, they are its ends)
+  let dl = e.B * e.hx / e.C;
+  if (lo <= dl && dl <= hi) { xl = -e.hx; }
+  if (lo <= -dl && -dl <= hi) { xr = e.hx; }
+  let a = clamp(ceil((e.u + xl - EPS - 15.0) / 16.0), 0.0, f32(tx));
+  let b = clamp(floor((e.u + xr + EPS) / 16.0) + 1.0, 0.0, f32(tx));
+  return vec2<u32>(u32(a), u32(b));
+}
+`;
+
+const PROJECT = PRELUDE + ELLIPSE + /* wgsl */ `
 @group(0) @binding(0) var<uniform> u: U;
 @group(0) @binding(1) var<storage, read> S: array<vec4<f32>>;
 @group(0) @binding(2) var<storage, read_write> PJ: array<vec4<f32>>;
@@ -92,21 +135,22 @@ fn project(@builtin(global_invocation_id) gid: vec3<u32>) {
   let a = dot(P0, P0) + LOWPASS; let b = dot(P0, P1); let cc = dot(P1, P1) + LOWPASS;
   let det = a * cc - b * b;
   if (!(det > 0.0)) { return; }
-  let mid = 0.5 * (a + cc);
-  let lam = mid + sqrt(max(0.1, mid * mid - det));
-  let r = ceil(3.0 * sqrt(lam));
   let uu = f * (X / Z) + cx; let vv = f * (Y / Z) + cy;
-  if (!(finite(uu) && finite(vv) && finite(r) && finite(det) && finite(a) && finite(cc) && finite(p.w))) { return; }
-  let tx = f32(u.dim.z); let ty = f32(u.dim.w);
-  let x0 = clamp(floor((uu - r) / 16.0), 0.0, tx); let x1 = clamp(floor((uu + r) / 16.0) + 1.0, 0.0, tx);
-  let y0 = clamp(floor((vv - r) / 16.0), 0.0, ty); let y1 = clamp(floor((vv + r) / 16.0) + 1.0, 0.0, ty);
-  if (x1 <= x0 || y1 <= y0) { return; }
-  let n = u32((x1 - x0) * (y1 - y0));
+  let op = 1.0 / (1.0 + exp(-p.w));
+  if (!(finite(uu) && finite(vv) && finite(det) && finite(a) && finite(cc) && finite(p.w)) || op < CUT) { return; }
+  // its tiles (ELLIPSE): counted here row by row, listed the same way (emit) from the same numbers
+  let pa = vec4<f32>(uu, vv, cc / det, -b / det); let pb = vec4<f32>(a / det, op, Z, 0.0);
+  let e = ellOf(pa, pb);
+  if (!(finite(e.hx) && finite(e.hy))) { return; }
+  let rows = ellRows(e, u.dim.w);
+  var n = 0u;
+  for (var y = rows.x; y < rows.y; y++) { let sp = ellSpan(e, y, u.dim.z); if (sp.y > sp.x) { n += sp.y - sp.x; } }
+  if (n == 0u) { return; }
   let col = S[4u * i + 3u];
-  PJ[3u * i] = vec4<f32>(uu, vv, cc / det, -b / det);
-  PJ[3u * i + 1u] = vec4<f32>(a / det, 1.0 / (1.0 + exp(-p.w)), Z, r);
+  PJ[3u * i] = pa;
+  PJ[3u * i + 1u] = vec4<f32>(pb.x, op, Z, max(e.hx, e.hy)); // (w: its reach, px; 0: not seen)
   PJ[3u * i + 2u] = vec4<f32>(col.xyz, 0.0);
-  TL[i] = vec4<u32>(0u, n, u32(x0) | (u32(y0) << 16u), u32(x1) | (u32(y1) << 16u));
+  TL[i] = vec4<u32>(0u, n, rows.x, rows.y);
   DK[i] = bitcast<u32>(Z); // (a positive float's bits sort as the float does)
 }
 `;
@@ -116,7 +160,7 @@ fn project(@builtin(global_invocation_id) gid: vec3<u32>) {
  * place in the list (a scan of those), the list's length and the sizes of the GPU's own later
  * dispatches (setup), and the entries (emit: a tile's number, the splat), left out past the room.
  */
-const LIST = /* wgsl */ `
+const LIST = ELLIPSE + /* wgsl */ `
 struct U { r0: vec4<f32>, r1: vec4<f32>, r2: vec4<f32>, c: vec4<f32>, dim: vec4<u32>, cnt: vec4<u32>, lr0: vec4<f32>, lr1: vec4<f32> };
 @group(0) @binding(0) var<uniform> u: U;
 @group(0) @binding(1) var<storage, read> TL: array<vec4<u32>>;
@@ -127,6 +171,7 @@ struct U { r0: vec4<f32>, r1: vec4<f32>, r2: vec4<f32>, c: vec4<f32>, dim: vec4<
 @group(0) @binding(6) var<storage, read_write> CNT: array<atomic<u32>>;
 @group(0) @binding(7) var<storage, read_write> INFO: array<u32>;
 @group(0) @binding(8) var<storage, read_write> IND: array<u32>;
+@group(0) @binding(9) var<storage, read> PJ: array<vec4<f32>>;
 
 @compute @workgroup_size(256)
 fn gather(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -141,16 +186,19 @@ fn emit(@builtin(global_invocation_id) gid: vec3<u32>) {
   if (j >= u.cnt.x) { return; }
   let s = DV[j]; let t = TL[s];
   if (t.y == 0u) { return; }
-  let x0 = t.z & 0xffffu; let y0 = t.z >> 16u; let x1 = t.w & 0xffffu; let y1 = t.w >> 16u;
+  let e = ellOf(PJ[3u * s], PJ[3u * s + 1u]);
   var o = OFF[j]; let end = min(o + t.y, u.cnt.y);
-  for (var y = y0; y < y1; y++) {
-    for (var x = x0; x < x1; x++) {
+  for (var y = t.z; y < t.w; y++) {
+    let sp = ellSpan(e, y, u.dim.z);
+    for (var x = sp.x; x < sp.y; x++) {
       if (o >= end) { return; } // (never past its own share, nor the room)
       K[o] = y * u.dim.z + x;
       V[o] = s;
       o++;
     }
   }
+  // (a compiler's rounding here unlike the count's: the share's rest as no tile, sorted last)
+  for (; o < end; o++) { K[o] = 0xffffffffu; V[o] = s; }
 }
 
 // an indirect dispatch's workgroups (two dimensions past 65535)
@@ -168,8 +216,8 @@ fn setup() {
   if (total > u.cnt.y) { atomicAdd(&CNT[4], 1u); }
   let m = min(total, u.cnt.y);
   let blocks = (m + ${BLOCK - 1}u) / ${BLOCK}u;
-  // the tile sort's length and blocks (slot 3), its counts' length (slot 4)
-  INFO[${(3 * SLOT) / 4}] = m; INFO[${(3 * SLOT) / 4 + 1}] = blocks; INFO[${(4 * SLOT) / 4}] = 256u * blocks;
+  // the tile sort's length, blocks and the tiles (slot 3), its counts' length (slot 4)
+  INFO[${(3 * SLOT) / 4}] = m; INFO[${(3 * SLOT) / 4 + 1}] = blocks; INFO[${(3 * SLOT) / 4 + 2}] = u.dim.z * u.dim.w; INFO[${(4 * SLOT) / 4}] = 256u * blocks;
   wgs(blocks, 0u); wgs((256u * blocks + ${SB - 1}u) / ${SB}u, 3u); wgs((m + 255u) / 256u, 6u);
 }
 `;
@@ -435,6 +483,7 @@ fn ranges(@builtin(global_invocation_id) gid: vec3<u32>) {
   let n = L[0];
   if (i >= n) { return; }
   let t = K[i];
+  if (t >= L[2]) { return; } // (an entry of no tile: see emit)
   if (i == 0u || K[i - 1u] != t) { RG[2u * t] = i; }
   if (i == n - 1u || K[i + 1u] != t) { RG[2u * t + 1u] = i + 1u; }
 }
@@ -457,6 +506,9 @@ const rasterBase = PRELUDE + /* wgsl */ `
 
 const BB = 128u; // the backward pass's batch
 const SC = 32768.0; // fixed point for the sums
+// Speedy-Splat's score (mode 3): a pixel's share is (opacity × the picture's sum's gradient by the
+// splat's alpha)², capped at 8 (no tile overflows its 32-bit sums) and × 16 (small shares kept)
+fn scoreOf(x: f32) -> f32 { return min(8.0, x * x) * 16.0; }
 
 // a tile's entries, start ≤ end ≤ all (a sort gone wrong cannot send a tile round 4 billion times)
 fn tileRange(tile: u32) -> vec2<u32> {
@@ -520,12 +572,15 @@ const FORWARD_END = /* wgsl */ `
   if (ph.w > 0.5) {
     let dd = out - ph.xyz;
     g = sign(dd);
-    atomicAdd(&CNT[1], u32(round((abs(dd.x) + abs(dd.y) + abs(dd.z)) * 64.0)));
-    atomicAdd(&CNT[2], 1u);
+    // (mode 3, Speedy-Splat's score: the loss the picture's sum, its gradient one everywhere)
+    if (u.lr1.w > 2.5) { g = vec3<f32>(1.0); } else {
+      atomicAdd(&CNT[1], u32(round((abs(dd.x) + abs(dd.y) + abs(dd.z)) * 64.0)));
+      atomicAdd(&CNT[2], 1u);
+    }
   }
   PX[2u * q] = vec4<f32>(T, f32(last), out.x, out.y);
   PX[2u * q + 1u] = vec4<f32>(g, out.z);
-  if (u.lr1.w > 1.5) { PX[2u * q] = vec4<f32>(raw, T); }
+  if (u.lr1.w > 1.5 && u.lr1.w < 2.5) { PX[2u * q] = vec4<f32>(raw, T); }
 `;
 
 const FORWARD = /* wgsl */ `
@@ -578,6 +633,8 @@ const BACK_START = /* wgsl */ `
   }
   var behind = vec3<f32>(T * u.c.w);
   let nb = (r.y - r.x + BB - 1u) / BB;
+  // (mode 3: only the score, in the tenth sum: see SCORE)
+  let score = u.lr1.w > 2.5;
 `;
 
 // backward, first choice: each batch's sums in shared memory with atomic adds (fixed point)
@@ -609,6 +666,7 @@ ${BACK_START}
       let dc = g * (al * Tb);
       behind += c * (al * Tb);
       T = Tb;
+      if (score) { atomicAdd(&acc[10u * j + 9u], i32(round(scoreOf(a0 * dAl) * SC))); continue; }
       atomicAdd(&acc[10u * j + 6u], i32(round(dc.x * SC)));
       atomicAdd(&acc[10u * j + 7u], i32(round(dc.y * SC)));
       atomicAdd(&acc[10u * j + 8u], i32(round(dc.z * SC)));
@@ -661,7 +719,7 @@ ${BACK_START}
           behind += c * (al * Tb);
           T = Tb;
           v6 = dc.x; v7 = dc.y; v8 = dc.z;
-          if (raw <= ALPHA_MAX) {
+          if (score) { v9 = scoreOf(a0 * dAl); } else if (raw <= ALPHA_MAX) {
             let dP = dAl * a0 * G0;
             v5 = dAl * G0 * a0 * (1.0 - a0);
             v0 = dP * -(A.z * d.x + A.w * d.y);
@@ -725,7 +783,7 @@ ${BACK_START}
           dc = g * (al * Tb);
           behind += c * (al * Tb);
           T = Tb;
-          if (raw <= ALPHA_MAX) {
+          if (score) { shape = true; s59 = vec2<f32>(0.0, scoreOf(a0 * dAl)); } else if (raw <= ALPHA_MAX) {
             shape = true;
             let dP = dAl * a0 * G0;
             s01 = vec2<f32>(dP * -(A.z * d.x + A.w * d.y), dP * -(Cc * d.y + A.w * d.x));
@@ -806,6 +864,7 @@ ${BACK_START}
     behind += c * (al * Tb);
     T = Tb;
     let o = 20u * s;
+    if (score) { addX(o + 18u, scoreOf(a0 * dAl) * SC); continue; }
     addX(o + 12u, dc.x * SC); addX(o + 14u, dc.y * SC); addX(o + 16u, dc.z * SC);
     if (raw > ALPHA_MAX) { continue; }
     let dP = dAl * a0 * G0;
@@ -1061,12 +1120,15 @@ export function sortPairs(K, V) {
 
 /**
  * Whether the GPU's lists are right: K (tiles' numbers) in order, V's splats under n, each tile's
- * (start, end) in RG holding that tile's entries, all of them, and (z: each splat's depth, when
- * given) each tile's splats nearest first. Returns '' or what is wrong.
+ * (start, end) in RG holding that tile's entries, all of them (entries of no tile, 0xffffffff, at
+ * the end), and (z: each splat's depth, when given) each tile's splats nearest first. Returns '' or
+ * what is wrong.
  */
 export function checkSort(K, V, RG, n, z = null) {
   const total = K.length;
+  let none = 0; // (entries of no tile, 0xffffffff: last, and left out of the tiles' lists; see emit)
   for (let i = 0; i < total; i++) {
+    if (K[i] === 0xffffffff) none++;
     if (i && K[i - 1] > K[i]) return `entry ${i} of ${total} out of order`;
     if (V[i] >= n) return `entry ${i} names splat ${V[i]} of ${n}`;
     if (z && i && K[i - 1] === K[i] && z[V[i - 1]] > z[V[i]]) return `entry ${i} of ${total} nearer than the one before`;
@@ -1078,7 +1140,7 @@ export function checkSort(K, V, RG, n, z = null) {
     if (!(a < b && b <= total) || K[a] !== t || K[b - 1] !== t) return `tile ${t}'s list (${a} to ${b}) is wrong`;
     sum += b - a;
   }
-  return sum === total ? '' : `the tiles' lists hold ${sum} of ${total} entries`;
+  return sum === total - none ? '' : `the tiles' lists hold ${sum} of ${total} entries`;
 }
 // workgroups for n threads of 256, and n workgroups (two dimensions past 65535)
 const wg2 = (g) => (g <= 65535 ? [Math.max(1, g), 1] : [65535, Math.ceil(g / 65535)]);
@@ -1218,7 +1280,7 @@ export class SplatGPU {
       depth: depth.map((bufs, k) => radix(slot(0), k, bufs)), depthScan: scan(slot(1), this.H),
       gather: B(p.gather, { 0: this.u, 1: this.TL, 2: this.DV, 3: this.OFF }), offScan: scan(slot(2), this.OFF),
       setup: B(p.setup, { 0: this.u, 1: this.TL, 2: this.DV, 3: this.OFF, 6: this.cnt, 7: this.info, 8: this.ind }),
-      emit: B(p.emit, { 0: this.u, 1: this.TL, 2: this.DV, 3: this.OFF, 4: this.K, 5: this.V }),
+      emit: B(p.emit, { 0: this.u, 1: this.TL, 2: this.DV, 3: this.OFF, 4: this.K, 5: this.V, 9: this.PJ }),
       tile: tile.map((bufs, k) => radix(slot(3), k, bufs)), tileScan: scan(slot(4), this.H),
       ranges: B(p.ranges, [slot(3), this.K, this.rg]),
       // (the photo whole in the pixels' buffer first: free before the drawing)
@@ -1253,7 +1315,8 @@ export class SplatGPU {
 
   /**
    * One step on view v: draw, compare, gradients, and (mode 0) Adam with learning rates lr at step t.
-   * mode 1: keep the gradients (GR) instead; 2: also keep the picture (in PX: rgb, T). The list's
+   * mode 1: keep the gradients (GR) instead; 2: also keep the picture (in PX: rgb, T); 3: add this
+   * view's share of each splat's score (scoreStart before the first view, scores after). The list's
    * length stays on the GPU (its own dispatches sized from it): a step is sent and the next made
    * while the GPU works, two at most ahead.
    */
@@ -1316,7 +1379,8 @@ export class SplatGPU {
     let B = this.bindings();
     if (shrunk) await part('making the photo smaller', (p) => run(p, this.p.shrink, B.shrink, groups(cam.w * cam.h)), 'photo');
     enc.clearBuffer(this.rg, 0, tiles * 8);
-    enc.clearBuffer(this.G, 0, n * 80);
+    // (mode 3 adds to the score over views: cleared by scoreStart)
+    if (mode !== 3) enc.clearBuffer(this.G, 0, n * 80);
     await part('placing the splats', (p) => run(p, this.p.project, B.project, groups(n)), 'placing');
     // the splats nearest first
     this.doing = 'sorting by depth';
@@ -1366,7 +1430,7 @@ export class SplatGPU {
       }
       await tick('tile sort');
     } else {
-      for (let k = 0; k < passes(tiles); k++) await radix('sorting', 'tile sort', B.tile[k], B.tileScan, null);
+      for (let k = 0; k < passes(tiles + 1); k++) await radix('sorting', 'tile sort', B.tile[k], B.tileScan, null);
     }
     await part('finding the tiles\' lists', (p) => runI(p, this.p.ranges, B.ranges, 24), 'tile lists');
     if (watch) {
@@ -1383,6 +1447,7 @@ export class SplatGPU {
     await part('drawing', (p) => run(p, this.p.forward, B.forward, [tx, ty]));
     if (mode < 2 && this.ssim) await part('comparing', (p) => { run(p, this.p.ssimA, B.ssimA, [tx, ty]); run(p, this.p.ssimB, B.ssimB, [tx, ty]); }, 'ssim');
     if (mode < 2 && this.exposure) await part('the photo\'s exposure', (p) => run(p, this.p.expoGrad, B.expoGrad, groups(cam.w * cam.h)), 'exposure');
+    if (mode === 3) await part('the gradients', (p) => run(p, this.p.backward, B.backward, [tx, ty]), 'gradients');
     if (mode < 2) {
       await part('the gradients', (p) => run(p, this.p.backward, B.backward, [tx, ty]), 'gradients');
       await part('the update', (p) => { run(p, this.p.update, B.update, groups(n)); if (this.exposure && mode === 0) run(p, this.p.expoUpdate, B.expoUpdate, [1, 1]); }, 'update');
@@ -1484,6 +1549,25 @@ export class SplatGPU {
     return { grad: new Float32Array(await readBack(this.device, this.GR, n * SF * 4, this.rb, 'gr')), d2 };
   }
 
+  /**
+   * Speedy-Splat's score (Hanson et al. 2025): how much each splat matters to the pictures, summed
+   * over the views given mode 3 steps after scoreStart: the sum over their pixels of (opacity × the
+   * gradient of the picture's sum by the splat's alpha)². scores() reads it (Float64Array) and
+   * clears the sums for training to go on.
+   */
+  scoreStart() {
+    const enc = this.device.createCommandEncoder();
+    enc.clearBuffer(this.G, 0, this.n * 80);
+    this.device.queue.submit([enc.finish()]);
+  }
+  async scores() {
+    const n = this.n, G = new Uint32Array(await readBack(this.device, this.G, n * 80, this.rb ||= new MiniCache(this.device), 'g2'));
+    const s = new Float64Array(n);
+    for (let i = 0; i < n; i++) s[i] = ((G[20 * i + 19] | 0) * 4294967296 + G[20 * i + 18]) / (32768 * 16);
+    this.scoreStart();
+    return s;
+  }
+
   /** The splats, their Adam state and growth statistics (sum of 2D gradient sizes, views) back. */
   async splats() {
     const n = this.n, d = this.device;
@@ -1533,15 +1617,25 @@ class MiniCache {
  * summed sizes of pull, AbsGS: off, as it did no better on views left out in our tests).
  * Returns { S, n, loss, backward, note, timing } (note: how it went on after a try failed, or '').
  */
-export async function trainSplats(views, S0, n0, { steps = 3000, extent = 10, maxN = 1e6, box = null, onProgress = () => {}, rnd = Math.random, bg = 0, waits = [1000, 3000, 6000, 10000], careful = false, backward = null, raster = 'shared', sort = 'gpu', ssim = true, absgs = false, coarse = true, coarseMin = 320, exposure = true } = {}) {
+/** Speedy-Splat's pruning (trainSplats' prune, the Speedy splats' quality): see there. */
+export const PRUNE = { soft: 0.3, softAt: [0.2, 0.3, 0.4], hard: 0.3, hardAt: [0.65, 0.75, 0.85], regrow: false };
+
+export async function trainSplats(views, S0, n0, { steps = 3000, extent = 10, maxN = 1e6, box = null, onProgress = () => {}, rnd = Math.random, bg = 0, waits = [1000, 3000, 6000, 10000], careful = false, backward = null, raster = 'shared', sort = 'gpu', ssim = true, absgs = false, coarse = true, coarseMin = 320, exposure = true, prune = null } = {}) {
   const lr0 = learningRates(extent), lr = Float32Array.from(lr0), until = Math.floor(0.6 * steps);
+  // Speedy-Splat's pruning (prune: PRUNE, or null for none): at each step of the schedule (a
+  // fraction of the steps, to the nearest 100th step), each splat scored over the views (48 at most,
+  // spread through them) and the lowest pruned: prune.soft of them while growing, prune.hard after
+  // (prune.regrow: as many grown again while growing; the paper does not, as here by default)
+  const cuts = new Map(), at100 = (f) => Math.round((f * steps) / 100) * 100;
+  if (prune) for (const [list, frac] of [[prune.softAt, prune.soft], [prune.hardAt, prune.hard]]) for (const f of list || []) if (frac > 0 && at100(f) >= 100) cuts.set(at100(f), frac);
+  const scored = views.length <= 48 ? views.map((_, i) => i) : Array.from({ length: 48 }, (_, k) => Math.floor((k * views.length) / 48));
   // coarse to fine (as DashGaussian): the photos 4 times smaller for the first tenth, twice till 35%,
   // whole after (never under coarseMin px across): the early steps, which learn the broad shapes, cheaper
   const side = Math.max(...views.map((v) => Math.max(v.cam.w, v.cam.h)));
   const scaleAt = (t) => { let k = !coarse ? 1 : t <= 0.1 * steps ? 4 : t <= 0.35 * steps ? 2 : 1; while (k > 1 && side / k < coarseMin) k /= 2; return k; };
   let saved = { S: S0, A: null, n: n0, t: 0 }, last = { loss: 0, n: n0 }, tries = 0, savedAt = performance.now();
   // where the time goes (see timingText): GPU stages on sampled steps, waits, the work every 100 steps
-  const timing = { how: '', sampled: 0, gpu: {}, steps: 0, ms: 0, setup: 0, photo: 0, back: [0, 0], grow: [0, 0], send: [0, 0] }, t00 = performance.now();
+  const timing = { how: '', sampled: 0, gpu: {}, steps: 0, ms: 0, setup: 0, photo: 0, back: [0, 0], grow: [0, 0], send: [0, 0], prune: [0, 0], pruned: 0 }, t00 = performance.now();
   const how = { careful, backward, raster, sort }, history = []; // (careful … sort: to start another way)
   const way = (h) => [h.careful ? 'part by part' : 'all at once',
     h.raster === 'simple' ? 'simple drawing' : `${h.kind === 'reduce' ? 'slower' : 'quicker'} gradients`,
@@ -1579,26 +1673,40 @@ export async function trainSplats(views, S0, n0, { steps = 3000, extent = 10, ma
             lossP = g.takeLoss().then((l) => { last = { loss: l, n }; onProgress(at / steps, last); });
             lossP.catch(() => {});
           }
-          const grow = t >= 300 && t <= until && t % 100 === 0, reset = t % (steps >= 6000 ? 3000 : 1000) === 0 && t <= until;
+          const grow = t >= 300 && t <= until && t % 100 === 0, reset = t % (steps >= 6000 ? 3000 : 1000) === 0 && t <= until, cut = cuts.get(t) || 0;
           // (kept to go on from when the GPU stops: at each growth, else every 100 steps once 20 s
           // have gone by since the last; a read-back of all the splats is slow on a big run)
-          if (grow || reset || (t % 100 === 0 && performance.now() - savedAt > 20000)) {
+          if (grow || reset || cut || (t % 100 === 0 && performance.now() - savedAt > 20000)) {
             // (the GPU's steps sent so far finished first: the read-back's own time counted)
             await g.idle();
+            let drop = null;
+            if (cut) {
+              c0 = performance.now();
+              g.scoreStart();
+              for (const u of scored) { if (views[u].load) await views[u].load(); await g.step(u, { t, mode: 3, scale: scaleAt(t) }); }
+              drop = pruneLowest(await g.scores(), g.n, cut);
+              timing.prune[0] += performance.now() - c0; timing.prune[1]++;
+            }
             c0 = performance.now();
             const s = await g.splats();
             let { S, A, n } = s;
             timing.back[0] += performance.now() - c0; timing.back[1]++;
-            if (grow) {
+            if (grow || cut) {
               c0 = performance.now();
               const mean = new Float32Array(n);
               for (let i = 0; i < n; i++) mean[i] = s.st[2 * i + 1] ? s.st[2 * i] / s.st[2 * i + 1] : 0;
-              const D = densify(S, A, n, mean, { grow: Math.max(1000, Math.floor(0.15 * n)), small: 0.01 * extent, big: 0.1 * extent, box, maxN, rnd });
+              let gone = 0;
+              if (drop) for (let i = 0; i < n; i++) gone += drop[i];
+              // (while growing, as many again grown as were pruned: the weakest swapped for new ones
+              // where the photos pull, as the paper's growth, which grows wherever they pull, would)
+              const more = grow ? Math.max(1000, Math.floor(0.15 * n)) + (prune?.regrow === false ? 0 : gone) : 0;
+              const D = densify(S, A, n, mean, { grow: more, small: 0.01 * extent, big: 0.1 * extent, box, maxN, rnd, drop });
+              timing.pruned += gone;
               ({ S, A, n } = D);
               timing.grow[0] += performance.now() - c0; timing.grow[1]++;
             }
             if (reset) { const lo = logit(0.01); for (let i = 0; i < n; i++) if (S[i * SF + 3] > lo) S[i * SF + 3] = lo; }
-            if (grow || reset) { c0 = performance.now(); g.setSplats(S, n, A); timing.send[0] += performance.now() - c0; timing.send[1]++; }
+            if (grow || reset || cut) { c0 = performance.now(); g.setSplats(S, n, A); timing.send[0] += performance.now() - c0; timing.send[1]++; }
             saved = { S, A, n, t };
             savedAt = performance.now();
             tries = 0;

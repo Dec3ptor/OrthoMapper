@@ -315,6 +315,17 @@ not a surface, and nothing new is seen (the side no photo saw stays empty or blu
   100 steps the splats the photos pull at most are copied (small ones) or split in two (big ones),
   and nearly clear ones go; every 1000 steps all are faded (every 3000 in long runs), so that
   clutter fades away.
+- Pruning (*Speedy* only; as Speedy-Splat, Hanson et al., CVPR 2025): at 20, 30 and 40% of the
+  steps (while the splats grow) and again at 65, 75 and 85% (after), each splat gets a score from
+  every photo (48 at most, spread through them): over the pixels it shows on, how much the picture
+  changes with it, (its opacity × the picture's change with its alpha)², summed. The 30% with the
+  lowest scores go each time. On a test scene (6 photos, 1,500 steps) Speedy ended with 5 times
+  fewer splats than Standard and each step took a quarter less time, but views between the photos
+  came out clearly softer (PSNR 27.1 dB against 32.0); gentler versions (the pruned splats grown
+  again while growing; a plainer scene) still lost 1 to 3 dB. The paper's own scenes lost far less
+  (they grow many more splats than they need); this app grows a fixed share each time, so most of
+  its splats count, and pruning them costs detail. Hence Speedy is a choice, not the default. The
+  log says how long the scoring took and how many splats were pruned.
 - Coarse to fine (as DashGaussian): for the first tenth of the steps the photos are used 4 times
   smaller, then twice smaller till 35% of the way, then whole (never under 320 px across; the GPU
   makes the smaller photo). The early steps learn the broad shapes and colours, which need no fine
@@ -324,12 +335,18 @@ not a surface, and nothing new is seen (the side no photo saw stays empty or blu
   splats. On a computer *Standard* learns from the photos at 1280 px with 3000 steps and up to
   750,000 splats, *Fine* 2000 px, 7000 steps and 2 million, *Finest* 2800 px, 12,000 steps and 3.5
   million; on a phone 960 px, 3000 and 300,000, 1440 px, 6000 and 500,000, and 1800 px, 10,000 and
-  800,000. Fine takes about 5 times as long as Standard, Finest 10 to 20 times. For the most detail
+  800,000. Fine takes about 5 times as long as Standard, Finest 10 to 20 times. *Speedy* is
+  Standard with Speedy-Splat's pruning (above): far fewer splats, so quicker to train, to turn in
+  the view and to load, and a smaller file, but less fine detail. For the most detail
   in one place, draw the area to map first: the same splats then cover less ground. The photos are
   kept in memory as they are when they fit (160 MB on a phone, 1 GB otherwise); past that, each is
   kept as a JPEG and made whole when its turn comes. Each step the GPU sorts the splats by depth
   (their exact depths), lists each one's 16 px tiles nearest first, and sorts that list by tile
-  (radix sorts, 8 bits a pass; the second keeps each tile's splats in depth order). The list's
+  (radix sorts, 8 bits a pass; the second keeps each tile's splats in depth order). A splat is
+  listed only in the tiles its ellipse reaches while it still shows (its opacity counted: a faint
+  splat's ellipse is smaller), worked out row of tiles by row, as Speedy-Splat (Hanson et al.,
+  2025) does, not in every tile of a square round it: the same picture, from 2 to 3 times fewer
+  splat-tile pairs at 1280 to 2800 px, so less to sort and less for each tile to go through. The list's
   length stays on the GPU, which sizes its own later work from it, so the page never waits for it:
   each step is sent while the GPU works on the one before. Where the GPU has subgroups (Chrome
   and Edge 134 on), the gradients are summed across each subgroup's pixels (32 on most PC GPUs)

@@ -49,8 +49,9 @@ export function splatCamera(f, cx, cy, w, h, R, C) { return { f, cx, cy, w, h, R
 
 /**
  * Each splat as the camera sees it. Returns { u, v (centre, px), A, B, Cc (inverse covariance: the
- * exponent is −½(A dx² + Cc dy²) − B dx dy), depth, radius (px, 0: not seen), a0 (opacity), rect
- * (tile box x0, y0, x1, y1, end exclusive), n }.
+ * exponent is −½(A dx² + Cc dy²) − B dx dy), depth, radius (its reach, px; 0: not seen), a0
+ * (opacity), rect (its tiles' box x0, y0, x1, y1, end exclusive: the rows y0 to y1, each row's own
+ * tiles by ellipseSpan), n }.
  */
 export function projectSplats(S, n, cam) {
   const P = { u: new Float64Array(n), v: new Float64Array(n), A: new Float64Array(n), B: new Float64Array(n), Cc: new Float64Array(n), depth: new Float64Array(n), radius: new Float64Array(n), a0: new Float64Array(n), rect: new Int32Array(4 * n), n };
@@ -67,15 +68,47 @@ export function projectSplats(S, n, cam) {
     for (let b = 0; b < 3; b++) { T0[b] = (f / Z) * R[b] - ((f * xz) / Z) * R[6 + b]; T1[b] = (f / Z) * R[3 + b] - ((f * yz) / Z) * R[6 + b]; }
     const a = quad(T0, Sg, T0) + LOWPASS, bb = quad(T0, Sg, T1), c = quad(T1, Sg, T1) + LOWPASS, det = a * c - bb * bb;
     if (!(det > 0)) continue;
-    const mid = (a + c) / 2, lam = mid + Math.sqrt(Math.max(0.1, mid * mid - det)), r = Math.ceil(3 * Math.sqrt(lam));
-    const u = f * (X / Z) + cx, v = f * (Y / Z) + cy;
-    const x0 = Math.min(tx, Math.max(0, Math.floor((u - r) / TILE))), x1 = Math.min(tx, Math.max(0, Math.floor((u + r) / TILE) + 1));
-    const y0 = Math.min(ty, Math.max(0, Math.floor((v - r) / TILE))), y1 = Math.min(ty, Math.max(0, Math.floor((v + r) / TILE) + 1));
-    if (x1 <= x0 || y1 <= y0) continue;
-    P.u[i] = u; P.v[i] = v; P.A[i] = c / det; P.B[i] = -bb / det; P.Cc[i] = a / det; P.depth[i] = Z; P.radius[i] = r; P.a0[i] = sigmoid(S[o + 3]);
+    const u = f * (X / Z) + cx, v = f * (Y / Z) + cy, a0 = sigmoid(S[o + 3]);
+    if (!(a0 >= ALPHA_MIN)) continue;
+    // its tiles (as the GPU's: ellipse below), row by row
+    const e = ellipseOf(u, v, c / det, -bb / det, a / det, a0), [y0, y1] = ellipseRows(e, ty);
+    let cnt = 0, x0 = tx, x1 = 0;
+    for (let y = y0; y < y1; y++) { const [xa, xb] = ellipseSpan(e, y, tx); if (xb > xa) { cnt += xb - xa; x0 = Math.min(x0, xa); x1 = Math.max(x1, xb); } }
+    if (!cnt) continue;
+    P.u[i] = u; P.v[i] = v; P.A[i] = c / det; P.B[i] = -bb / det; P.Cc[i] = a / det; P.depth[i] = Z; P.radius[i] = Math.max(e.hx, e.hy); P.a0[i] = a0;
     P.rect[4 * i] = x0; P.rect[4 * i + 1] = y0; P.rect[4 * i + 2] = x1; P.rect[4 * i + 3] = y1;
   }
   return P;
+}
+
+/**
+ * A splat's tiles, as tight as they go (Speedy-Splat's SnugBox and AccuTile, as the GPU's ELLIPSE in
+ * gpusplat.js): the ellipse where its opacity a0 is ALPHA_MIN or more (the exponent −½(A dx² +
+ * 2B dx dy + Cc dy²) at least ln(ALPHA_MIN / a0)), and in each row of tiles only those from its left
+ * edge to its right within the row's band of pixels (centres 16y to 16y + 15).
+ */
+export function ellipseOf(u, v, A, B, Cc, a0) {
+  const D = A * Cc - B * B, t = 2 * Math.log(Math.max(a0, ALPHA_MIN) / ALPHA_MIN);
+  return { u, v, A, B, C: Cc, D, t, hx: Math.sqrt(Math.max(0, (t * Cc) / D)), hy: Math.sqrt(Math.max(0, (t * A) / D)) };
+}
+const ELL_EPS = 0.01;
+/** Its rows of tiles: [first, past the last]. */
+export function ellipseRows(e, ty) {
+  const cl = (x) => Math.min(ty, Math.max(0, x));
+  return [cl(Math.ceil((e.v - e.hy - ELL_EPS - 15) / TILE)), cl(Math.floor((e.v + e.hy + ELL_EPS) / TILE) + 1)];
+}
+/** Its tiles in row y: [first, past the last] (none when the second is not past the first). */
+export function ellipseSpan(e, y, tx) {
+  const lo = Math.max(y * TILE - e.v, -e.hy), hi = Math.min(y * TILE + 15 - e.v, e.hy);
+  if (lo > hi) return [0, 0];
+  const X = (dy, sg) => (-e.B * dy + sg * Math.sqrt(Math.max(0, e.A * e.t - e.D * dy * dy))) / e.A;
+  let xl = Math.min(X(lo, -1), X(hi, -1)), xr = Math.max(X(lo, 1), X(hi, 1));
+  // (the edge turns back at the leftmost and rightmost points: in the band, they are its ends)
+  const dl = (e.B * e.hx) / e.C;
+  if (lo <= dl && dl <= hi) xl = -e.hx;
+  if (lo <= -dl && -dl <= hi) xr = e.hx;
+  const cl = (x) => Math.min(tx, Math.max(0, x));
+  return [cl(Math.ceil((e.u + xl - ELL_EPS - 15) / TILE)), cl(Math.floor((e.u + xr + ELL_EPS) / TILE) + 1)];
 }
 
 // Σ = M Mᵀ, M = Rq diag(exp s): its six entries (xx, xy, xz, yy, yz, zz) into Sg; Rq left in Rq
@@ -97,7 +130,11 @@ export function tileLists(P, cam) {
   const tx = Math.ceil(cam.w / TILE), ty = Math.ceil(cam.h / TILE), lists = Array.from({ length: tx * ty }, () => []);
   for (let i = 0; i < P.n; i++) {
     if (!P.radius[i]) continue;
-    for (let y = P.rect[4 * i + 1]; y < P.rect[4 * i + 3]; y++) for (let x = P.rect[4 * i]; x < P.rect[4 * i + 2]; x++) lists[y * tx + x].push(i);
+    const e = ellipseOf(P.u[i], P.v[i], P.A[i], P.B[i], P.Cc[i], P.a0[i]);
+    for (let y = P.rect[4 * i + 1]; y < P.rect[4 * i + 3]; y++) {
+      const [xa, xb] = ellipseSpan(e, y, tx);
+      for (let x = xa; x < xb; x++) lists[y * tx + x].push(i);
+    }
   }
   const key = Float32Array.from(P.depth); // (the GPU's depths are 32-bit)
   for (const L of lists) L.sort((a, b) => key[a] - key[b] || a - b);
@@ -137,11 +174,12 @@ export function renderCPU(S, n, cam, bg = [0, 0, 0]) {
  * Gradients (CPU) of a loss with dL/d(picture) = gImg (rgb per pixel), through the drawing above.
  * Returns { grad (SF per splat, as the splats), g2 (2D: |dL/d centre|, px, per splat), d2 (the 2D
  * gradients: u, v, A, B, Cc, opacity logit, r, g, b; 9 per splat), abs2 (AbsGS's growth statistic:
- * the sum of each pixel's |dL/d centre|, px) }.
+ * the sum of each pixel's |dL/d centre|, px), score (Speedy-Splat's, with gImg all ones: the sum of
+ * each pixel's (opacity · dL/d alpha)², each capped at 8, as the GPU's) }.
  */
 export function backwardCPU(S, n, cam, R0, gImg, bg = [0, 0, 0]) {
   const { P, lists, T: Tl, last } = R0, { w, h } = cam, tx = Math.ceil(w / TILE);
-  const d2 = new Float64Array(9 * n), abs2 = new Float64Array(n);
+  const d2 = new Float64Array(9 * n), abs2 = new Float64Array(n), score = new Float64Array(n);
   for (let py = 0; py < h; py++) for (let px = 0; px < w; px++) {
     const p = py * w + px, L = lists[Math.floor(py / TILE) * tx + Math.floor(px / TILE)];
     const g0 = gImg[3 * p], g1 = gImg[3 * p + 1], g2 = gImg[3 * p + 2];
@@ -157,6 +195,7 @@ export function backwardCPU(S, n, cam, R0, gImg, bg = [0, 0, 0]) {
       d2[9 * i + 6] += g0 * al * Tb; d2[9 * i + 7] += g1 * al * Tb; d2[9 * i + 8] += g2 * al * Tb;
       ar += cr * al * Tb; ag += cg * al * Tb; ab += cb * al * Tb;
       T = Tb;
+      score[i] += Math.min(8, (P.a0[i] * dAl) ** 2);
       if (raw > ALPHA_MAX) continue;
       const dG = dAl * P.a0[i], dP = dG * G;
       d2[9 * i + 5] += dAl * G * P.a0[i] * (1 - P.a0[i]);
@@ -174,7 +213,7 @@ export function backwardCPU(S, n, cam, R0, gImg, bg = [0, 0, 0]) {
     for (let k = 0; k < SF; k++) grad[SF * i + k] = out[k];
     g2[i] = Math.hypot(d2[9 * i], d2[9 * i + 1]);
   }
-  return { grad, g2, d2, abs2 };
+  return { grad, g2, d2, abs2, score };
 }
 
 /**
@@ -256,24 +295,41 @@ export function initSplats(cloud, maxN) {
 }
 
 /**
+ * Speedy-Splat's pruning: which splats go (a Uint8Array, 1 for each), the `frac` of the n with the
+ * lowest scores (ties broken by index).
+ */
+export function pruneLowest(score, n, frac) {
+  const drop = new Uint8Array(n), k = Math.min(n, Math.max(0, Math.floor(frac * n)));
+  if (!k) return drop;
+  const sorted = Float64Array.from(score.subarray(0, n)).sort(), thr = sorted[k - 1];
+  let left = k;
+  for (let i = 0; i < n && left; i++) if (score[i] < thr) { drop[i] = 1; left--; }
+  for (let i = 0; i < n && left; i++) if (score[i] === thr) { drop[i] = 1; left--; }
+  return drop;
+}
+
+/**
  * Grow and prune (as the paper): splats the photos pull at most (mean 2D gradient grad[i] over the
  * views that saw it: the `grow` most, of those over minGrad) are copied when small (under
  * `small` metres: one more beside it) or split when large (two, 1.6 times smaller, placed at random
- * within it); splats nearly clear (under minOpacity), too big (over `big` metres) or outside the box
- * go. A is the Adam state (SF·2 per splat: means and squares), kept with each splat (new ones start at
- * 0). Returns { S, A, n, cloned, split, pruned }.
+ * within it); splats nearly clear (under minOpacity), too big (over `big` metres), outside the box
+ * or marked in drop (pruneLowest's) go. A is the Adam state (SF·2 per splat: means and squares),
+ * kept with each splat (new ones start at 0). Returns { S, A, n, cloned, split, pruned }.
  */
-export function densify(S, A, n, grad, { grow, small, big, minOpacity = 0.005, minGrad = 0, box = null, maxN = Infinity, rnd = Math.random } = {}) {
+export function densify(S, A, n, grad, { grow, small, big, minOpacity = 0.005, minGrad = 0, box = null, maxN = Infinity, rnd = Math.random, drop = null } = {}) {
   // (typed arrays throughout: a million splats grow in a fraction of a second)
   let cnt = 0;
   for (let i = 0; i < n; i++) if (grad[i] > minGrad) cnt++;
   const g = new Float64Array(cnt);
   for (let i = 0, k = 0; i < n; i++) if (grad[i] > minGrad) g[k++] = grad[i];
   g.sort();
-  // the `room` most pulled at (over minGrad)
-  const room = Math.max(0, Math.min(grow, maxN - n)), thr = !room ? Infinity : room >= cnt ? minGrad : g[cnt - 1 - room];
+  // the `room` most pulled at (over minGrad; room left by those dropped counted)
+  let dropped = 0;
+  if (drop) for (let i = 0; i < n; i++) dropped += drop[i];
+  const room = Math.max(0, Math.min(grow, maxN - n + dropped)), thr = !room ? Infinity : room >= cnt ? minGrad : g[cnt - 1 - room];
   let cloned = 0, split = 0, pruned = 0;
   const keep = (i) => {
+    if (drop && drop[i]) return false;
     const o = i * SF, mx = Math.exp(Math.max(S[o + 4], S[o + 5], S[o + 6]));
     if (sigmoid(S[o + 3]) < minOpacity || mx > big) return false;
     if (box && (S[o] < box[0] || S[o + 1] < box[1] || S[o + 2] < box[2] || S[o] > box[3] || S[o + 1] > box[4] || S[o + 2] > box[5])) return false;
@@ -364,10 +420,11 @@ export function depthOrder(S, n, eye, dir, out = null) {
   let lo = Infinity, hi = -Infinity;
   for (let i = 0; i < n; i++) {
     const o = i * SF, z = (S[o] - eye[0]) * dir[0] + (S[o + 1] - eye[1]) * dir[1] + (S[o + 2] - eye[2]) * dir[2];
-    d[i] = z; if (z < lo) lo = z; if (z > hi) hi = z;
+    // (the range of the depths as kept, 32-bit: the nearest's key must not wrap round to the furthest's)
+    d[i] = z; if (d[i] < lo) lo = d[i]; if (d[i] > hi) hi = d[i];
   }
   const K = 65536, cnt = new Uint32Array(K + 1), s = hi > lo ? (K - 1) / (hi - lo) : 0, key = new Uint16Array(n);
-  for (let i = 0; i < n; i++) { key[i] = K - 1 - Math.floor((d[i] - lo) * s); cnt[key[i] + 1]++; }
+  for (let i = 0; i < n; i++) { key[i] = K - 1 - Math.min(K - 1, Math.max(0, Math.floor((d[i] - lo) * s))); cnt[key[i] + 1]++; }
   for (let k = 0; k < K; k++) cnt[k + 1] += cnt[k];
   const ord = out && out.length >= n ? out : new Uint32Array(n);
   for (let i = 0; i < n; i++) ord[cnt[key[i]]++] = i;
@@ -536,7 +593,7 @@ export function timingText(T) {
   if (!T || !T.steps) return '';
   const ms = (x) => (x >= 100 ? Math.round(x).toLocaleString('en-GB') : x >= 1 ? x.toFixed(1) : x.toFixed(2));
   // (a step's time without the work every so many steps, listed after)
-  const every0 = (T.back?.[0] || 0) + (T.grow?.[0] || 0) + (T.send?.[0] || 0), step = Math.max(0, T.ms - (T.setup || 0) - every0) / T.steps;
+  const every0 = (T.back?.[0] || 0) + (T.grow?.[0] || 0) + (T.send?.[0] || 0) + (T.prune?.[0] || 0), step = Math.max(0, T.ms - (T.setup || 0) - every0) / T.steps;
   const parts = [`${ms(step)} ms a step (${T.steps.toLocaleString('en-GB')} steps; ${Math.round(T.ms / 1000)} s in all)`];
   if (T.prep || T.setup) parts.push([T.prep ? `photos made ready in ${(T.prep / 1000).toFixed(1)} s` : '', T.setup ? `the GPU set up in ${(T.setup / 1000).toFixed(1)} s` : ''].filter(Boolean).join(', '));
   if (T.sampled) {
@@ -547,7 +604,8 @@ export function timingText(T) {
     if (T.how === 'timestamps') parts.push(`the GPU idle about ${ms(Math.max(0, step - sum))} ms a step`);
   }
   parts.push(`waiting for photos ${ms(T.photo / T.steps)} ms a step`);
-  const every = [['splats read back', T.back], ['growing', T.grow], ['sent back', T.send]].filter(([, v]) => v[1]).map(([k, v]) => `${k} ${ms(v[0] / v[1])} ms × ${v[1]}`);
+  const every = [['splats read back', T.back], ['growing', T.grow], ['sent back', T.send], ['scored for pruning', T.prune]].filter(([, v]) => v?.[1]).map(([k, v]) => `${k} ${ms(v[0] / v[1])} ms × ${v[1]}`);
+  if (T.pruned) every.push(`${T.pruned.toLocaleString('en-GB')} splats pruned by their scores`);
   if (every.length) parts.push(every.join(', '));
   if (T.over) parts.push(`${T.over} steps' lists past their room (their farthest splats left out)`);
   return parts.join('; ');

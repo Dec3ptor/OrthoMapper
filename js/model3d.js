@@ -360,8 +360,11 @@ export function modelPoints(project, origin, maxN = 3e6, cloud = null) {
 /**
  * Gaussian splats' quality: the photos' size to learn from (long side, px), training steps and most
  * splats; `phone` the same on a phone or in low-memory mode. Finer: sharper close up, but slower.
+ * Speedy: Standard with Speedy-Splat's pruning (gpusplat.js PRUNE): far fewer splats, quicker to
+ * train, draw and load, but less fine detail where the scene is busy.
  */
 export const SPLATS = {
+  speedy: { label: 'Speedy', side: 1280, steps: 3000, maxN: 7.5e5, prune: true, phone: { side: 960, steps: 3000, maxN: 3e5 } },
   standard: { label: 'Standard', side: 1280, steps: 3000, maxN: 7.5e5, phone: { side: 960, steps: 3000, maxN: 3e5 } },
   fine: { label: 'Fine', side: 2000, steps: 7000, maxN: 2e6, phone: { side: 1440, steps: 6000, maxN: 5e5 } },
   finest: { label: 'Finest', side: 2800, steps: 12000, maxN: 3.5e6, phone: { side: 1800, steps: 10000, maxN: 8e5 } },
@@ -430,7 +433,7 @@ async function trainModel(project, quality, onProgress) {
   const awake = stayAwake();
   let res;
   try {
-    res = await project.pool.run('splat', { views, pts: init, init, side, steps, maxN, extent, box, budget }, [], frac((p) => onProgress(`Training the Gaussian splats (${Q.label.toLowerCase()})`, p)), mem);
+    res = await project.pool.run('splat', { views, pts: init, init, side, steps, maxN, extent, box, budget, prune: !!Q.prune }, [], frac((p) => onProgress(`Training the Gaussian splats (${Q.label.toLowerCase()})`, p)), mem);
   } finally { awake(); }
   project.log?.(`Gaussian splats (${Q.label.toLowerCase()}): ${res.n.toLocaleString('en-GB')} from ${ims.length} photos at ${res.side || side} px, ${steps} steps, mean difference ${(res.loss * 100).toFixed(1)}%, in ${((performance.now() - t0) / 1000).toFixed(0)} s${res.note ? ` (${res.note})` : res.backward === 'reduce' ? ' (by the slower way: this GPU refused the quicker one)' : ''}.`);
   const tt = timingText(res.timing);

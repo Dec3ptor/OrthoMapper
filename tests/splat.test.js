@@ -2,7 +2,7 @@
 // pruning, the .ply file and the drawing order.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { SF, renderCPU, backwardCPU, quatRot, adamStep, learningRates, l1Grad, densify, writeSplatPLY, readSplatPLY, depthOrder, initSplats, sigmoid, quatFromZ } from '../js/splat.js';
+import { SF, renderCPU, backwardCPU, quatRot, adamStep, learningRates, l1Grad, densify, pruneLowest, writeSplatPLY, readSplatPLY, depthOrder, initSplats, sigmoid, quatFromZ } from '../js/splat.js';
 
 let seed = 7;
 const rnd = () => ((seed = (seed * 16807) % 2147483647) / 2147483647);
@@ -67,6 +67,35 @@ test('growing copies small splats and splits big ones the photos pull at; prunin
   assert.equal(halves, 2);
   const huge = densify(S, A, n, new Float32Array(n), { grow: 0, small: 0.1, big: 0.2 });
   assert.equal(huge.n, 3); // the three big ones go (one of them the clear one)
+});
+
+test('Speedy-Splat: the score, and pruning the lowest', () => {
+  // one splat alone on black: each pixel it shows on adds (opacity × its colour's sum)²
+  const S = scene(1), r = renderCPU(S, 1, cam), ones = new Float64Array(3 * cam.w * cam.h).fill(1);
+  const a0 = sigmoid(S[3]), c = S[12] + S[13] + S[14];
+  let px = 0;
+  for (let p = 0; p < cam.w * cam.h; p++) if (r.last[p]) px++;
+  assert.ok(px > 0);
+  const { score } = backwardCPU(S, 1, cam, r, ones);
+  assert.ok(Math.abs(score[0] - px * Math.min(8, (a0 * c) ** 2)) < 1e-9 * score[0], `${score[0]} vs ${px} px`);
+  // behind it, another counts less
+  const n = 2, S2 = scene(n);
+  for (let k = 0; k < 3; k++) S2[SF + k] = S2[k] + 3 * R[6 + k]; // (the second straight behind the first)
+  S2[3] = 4; S2[SF + 3] = 4;
+  const B = backwardCPU(S2, n, cam, renderCPU(S2, n, cam), ones);
+  assert.ok(B.score[1] < 0.1 * B.score[0], `${B.score[0]} ${B.score[1]}`);
+  // the lowest 40%, ties by index; and densify drops them, the room they leave counted
+  const sc = Float64Array.from([5, 1, 1, 3, 1, 9, 7, 2, 1, 6]);
+  assert.deepEqual(Array.from(pruneLowest(sc, 10, 0.4)), [0, 1, 1, 0, 1, 0, 0, 0, 1, 0]);
+  assert.deepEqual(Array.from(pruneLowest(sc, 10, 0.25)), [0, 1, 1, 0, 0, 0, 0, 0, 0, 0]);
+  assert.equal(pruneLowest(sc, 10, 0).reduce((a, b) => a + b), 0);
+  const m = 10, S3 = new Float32Array(SF * m), A3 = new Float32Array(2 * SF * m);
+  for (let i = 0; i < m; i++) { const o = i * SF; S3[o + 3] = 2; S3[o + 4] = S3[o + 5] = S3[o + 6] = Math.log(0.01); S3[o + 8] = 1; S3[o] = i; }
+  const D = densify(S3, A3, m, Float32Array.from(sc), { grow: 3, small: 0.1, big: 10, maxN: 10, drop: pruneLowest(sc, m, 0.4) });
+  assert.equal(D.pruned, 4);
+  assert.equal(D.cloned, 3); // (at the cap, but the four dropped leave room)
+  assert.equal(D.n, 9);
+  for (let i = 0; i < D.n; i++) assert.ok(![1, 2, 4, 8].includes(D.S[i * SF]));
 });
 
 test('first splats lie on the points as flat discs facing along the normals', () => {
