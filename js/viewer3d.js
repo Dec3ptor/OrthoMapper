@@ -86,21 +86,26 @@ struct PO { @builtin(position) p: vec4f, @location(0) c: vec3f, @location(1) q: 
 }
 `;
 
-// Gaussian splats (splat.js): each a quad over its 2D Gaussian (3σ along the axes of its covariance
-// as seen from here, the same projection as in training), furthest first, blended over what is behind
+// Gaussian splats (splat.js): each a quad over its 2D Gaussian (along the axes of its covariance as
+// seen from here, the same projection as in training), furthest first, blended over what is behind.
+// The quad reaches only as far as the splat still shows (its opacity × the Gaussian ≥ 1/255: 3σ
+// for an opaque one, less for a faint one), so faint splats cost fewer pixels; 4 corners each.
 const SPLAT_SHADER = /* wgsl */ `
 struct U { vp: mat4x4f, view: mat4x4f, px: vec4f }; // px: focal (px), viewport w, h
 @group(0) @binding(0) var<uniform> u: U;
 @group(0) @binding(1) var<storage, read> sp: array<vec4f>; // centre + opacity, Σ (xx xy xz yy), (yz zz), colour
 @group(0) @binding(2) var<storage, read> ord: array<u32>;
 struct SO { @builtin(position) p: vec4f, @location(0) c: vec4f, @location(1) q: vec2f };
-@vertex fn vsSplat(@builtin(vertex_index) vi: u32) -> SO {
-  var corner = array<vec2f, 6>(vec2f(-1.0, -1.0), vec2f(1.0, -1.0), vec2f(1.0, 1.0), vec2f(-1.0, -1.0), vec2f(1.0, 1.0), vec2f(-1.0, 1.0));
-  let i = ord[vi / 6u];
-  let q = corner[vi % 6u];
+@vertex fn vsSplat(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> SO {
+  var corner = array<vec2f, 4>(vec2f(-1.0, -1.0), vec2f(1.0, -1.0), vec2f(-1.0, 1.0), vec2f(1.0, 1.0));
+  let i = ord[ii];
+  let q = corner[vi];
   var o: SO;
   o.p = vec4f(0.0, 0.0, 2.0, 1.0); o.c = vec4f(0.0); o.q = q;
   let a = sp[4u * i]; let s0 = sp[4u * i + 1u]; let s1 = sp[4u * i + 2u]; let col = sp[4u * i + 3u];
+  // (how many σ it shows to: never past 3, as in training; not at all when fainter than 1/255)
+  if (a.w * 255.0 <= 1.0) { return o; }
+  let k = min(3.0, sqrt(2.0 * log(a.w * 255.0)));
   let t = (u.view * vec4f(a.xyz, 1.0)).xyz;
   let d = -t.z;
   if (d < 0.05) { return o; }
@@ -125,9 +130,10 @@ struct SO { @builtin(position) p: vec4f, @location(0) c: vec4f, @location(1) q: 
   if (dot(v1, v1) < 1e-12) { v1 = vec2f(1.0, 0.0); }
   v1 = normalize(v1);
   let v2 = vec2f(-v1.y, v1.x);
-  let off = q.x * 3.0 * sqrt(l1) * v1 + q.y * 3.0 * sqrt(l2) * v2;
+  let off = q.x * k * sqrt(l1) * v1 + q.y * k * sqrt(l2) * v2;
+  o.q = q * (k / 3.0);
   let ndc = clip.xy / clip.w;
-  let reach = 3.0 * sqrt(l1) / (0.5 * min(u.px.y, u.px.z));
+  let reach = k * sqrt(l1) / (0.5 * min(u.px.y, u.px.z));
   if (abs(ndc.x) > 1.0 + reach || abs(ndc.y) > 1.0 + reach) { return o; }
   o.p = vec4f(clip.xy + off / (0.5 * u.px.yz) * clip.w, clip.zw);
   o.c = vec4f(clamp(col.rgb, vec3f(0.0), vec3f(1.0)), a.w);
@@ -218,6 +224,7 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
     dev.lost.then((info) => {
       if (dev !== me) return;
       console.warn('3D view: the GPU device was lost:', info?.reason, info?.message);
+      G?.splats?.sorter?.terminate();
       dev = null; G = null; pipes = null; msaa = depth = out = rb = null; size = [0, 0]; copying = false;
       if (!open) return;
       if (!copyMode) { copyMode = true; setStatus('Starting the 3D view again…'); setupGPU().then((ok) => ok && load()); }
@@ -271,8 +278,9 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
       layout: dev.createPipelineLayout({ bindGroupLayouts: [pipes.sLayout] }),
       vertex: { module: smod, entryPoint: 'vsSplat' },
       fragment: { module: smod, entryPoint: 'fsSplat', targets: [{ format, blend: { color: over, alpha: over } }] },
-      primitive: { topology: 'triangle-list', cullMode: 'none' },
-      depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'always' }, multisample: { count: SAMPLES },
+      // (drawn on its own, one sample a pixel: soft splats gain nothing from multisampling, which
+      // would blend each of their many layers four times over)
+      primitive: { topology: 'triangle-strip', cullMode: 'none' },
     });
     sbuf = dev.createBuffer({ size: 144, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     ubuf = dev.createBuffer({ size: 144, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
@@ -313,7 +321,7 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
 
   function freeGPU() {
     if (!G) return;
-    G.mesh?.vb.destroy(); G.mesh?.ub.destroy(); G.mesh?.ib.destroy(); G.tex?.destroy(); G.points?.pb.destroy(); G.points?.cb.destroy(); G.splats?.sb.destroy(); G.splats?.ob.destroy();
+    G.mesh?.vb.destroy(); G.mesh?.ub.destroy(); G.mesh?.ib.destroy(); G.tex?.destroy(); G.points?.pb.destroy(); G.points?.cb.destroy(); dropSplats(G.splats);
     G = null;
   }
 
@@ -377,9 +385,12 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
     splatting = splatModel(project, quality, (what, p) => { if (view.show === 'splats') setStatus(`${what}… ${Math.round(p * 100)}%`); })
       .then((sp) => {
         if (!dev || G !== g || model?.origin !== origin || quality !== splatQuality.get()) return;
-        const D = splatData(sp.S, sp.n, origin), ord = new Uint32Array(Math.max(4, sp.n));
+        const D = splatData(sp.S, sp.n, origin), ord = new Uint32Array(Math.max(4, sp.n)), scratch = {}, v = viewKey();
+        // (the first order made here, so the first picture is right; the worker's after)
+        depthOrder(D, sp.n, v.e, v.fwd, ord, SF, scratch);
         const sb = buffer(D, GPUBufferUsage.STORAGE), ob = buffer(ord, GPUBufferUsage.STORAGE);
-        G.splats = { sb, ob, n: sp.n, D, ord, key: '', loss: sp.loss, bind: dev.createBindGroup({ layout: pipes.sLayout, entries: [{ binding: 0, resource: { buffer: sbuf } }, { binding: 1, resource: { buffer: sb } }, { binding: 2, resource: { buffer: ob } }] }) };
+        G.splats = { sb, ob, n: sp.n, D, ord, scratch, key: v.key, loss: sp.loss, sorter: null, busy: false, next: null, spare: null, bind: dev.createBindGroup({ layout: pipes.sLayout, entries: [{ binding: 0, resource: { buffer: sbuf } }, { binding: 1, resource: { buffer: sb } }, { binding: 2, resource: { buffer: ob } }] }) };
+        startSorter(G.splats);
         if (view.show === 'splats') { describe(); draw(); }
       })
       .catch((e) => {
@@ -438,6 +449,45 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
     return [t[0] - d * Math.sin(yaw) * c, t[1] - d * Math.cos(yaw) * c, t[2] + d * Math.sin(pitch)];
   }
 
+  // ---------------- the splats' order ----------------
+  /** The eye, the direction looked in and a key for both (the splats sorted again when it changes). */
+  function viewKey() {
+    const e = eye(), fwd = norm(sub(view.target, e));
+    return { e, fwd, key: [...e, ...fwd].map((v) => v.toFixed(3)).join(',') };
+  }
+  /** Sort the splats Z for view v: in their worker (one sort at a time, the latest view next), else here. */
+  function sortSplats(Z, v) {
+    if (!Z.sorter) { Z.key = v.key; depthOrder(Z.D, Z.n, v.e, v.fwd, Z.ord, SF, Z.scratch); dev.queue.writeBuffer(Z.ob, 0, Z.ord.buffer, 0, Z.n * 4); return; }
+    if (Z.busy) { Z.next = v; return; }
+    Z.busy = true; Z.key = v.key; Z.next = null;
+    const buf = Z.spare;
+    Z.spare = null;
+    Z.sorter.postMessage({ eye: v.e, fwd: v.fwd, key: v.key, buf }, buf ? [buf.buffer] : []);
+  }
+  /** The sort's worker for splats Z (their centres sent once); none where workers fail. */
+  function startSorter(Z) {
+    let w;
+    try { w = new Worker(new URL('./splatsort.js', import.meta.url), { type: 'module' }); } catch { return; }
+    const xyz = new Float32Array(3 * Z.n);
+    for (let i = 0; i < Z.n; i++) { xyz[3 * i] = Z.D[i * SF]; xyz[3 * i + 1] = Z.D[i * SF + 1]; xyz[3 * i + 2] = Z.D[i * SF + 2]; }
+    w.postMessage({ xyz, n: Z.n }, [xyz.buffer]);
+    w.onmessage = ({ data }) => {
+      if (G?.splats !== Z || !dev) return;
+      dev.queue.writeBuffer(Z.ob, 0, data.ord.buffer, 0, Z.n * 4);
+      Z.spare = data.ord; Z.busy = false;
+      if (Z.next && Z.next.key !== Z.key) sortSplats(Z, Z.next);
+      Z.next = null;
+      draw();
+    };
+    // (the worker failed: sorted here from now on)
+    w.onerror = (ev) => { ev.preventDefault?.(); w.terminate(); if (Z.sorter === w) { Z.sorter = null; Z.busy = false; Z.key = ''; draw(); } };
+    Z.sorter = w;
+  }
+  function dropSplats(Z) {
+    if (!Z) return;
+    Z.sb.destroy(); Z.ob.destroy(); Z.sorter?.terminate(); Z.sorter = null;
+  }
+
   function draw() {
     if (!open) return;
     els.root.dataset.drawing = 1; // until the picture is on screen (for tests)
@@ -465,30 +515,35 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
     const P = model.points, dense = P?.dense;
     u.set([dense ? P.cell * 1.4 * focal : 0, (dense ? 1.5 : 3) * dpr, w, h], 32);
     dev.queue.writeBuffer(ubuf, 0, u);
-    const enc = dev.createCommandEncoder();
-    const pass = enc.beginRenderPass({
-      colorAttachments: [{ view: msaa.createView(), resolveTarget: copyMode ? out.createView() : ctx.getCurrentTexture().createView(), clearValue: { r: 0.09, g: 0.11, b: 0.12, a: 1 }, loadOp: 'clear', storeOp: 'discard' }],
+    const enc = dev.createCommandEncoder(), bgc = { r: 0.09, g: 0.11, b: 0.12, a: 1 };
+    const target = copyMode ? out.createView() : ctx.getCurrentTexture().createView(), Z = view.show === 'splats' ? G.splats : null;
+    // (splats: one sample a pixel and no depth; the rest multisampled)
+    const pass = Z ? enc.beginRenderPass({ colorAttachments: [{ view: target, clearValue: bgc, loadOp: 'clear', storeOp: 'store' }] }) : enc.beginRenderPass({
+      colorAttachments: [{ view: msaa.createView(), resolveTarget: target, clearValue: bgc, loadOp: 'clear', storeOp: 'discard' }],
       depthStencilAttachment: { view: depth.createView(), depthClearValue: 1, depthLoadOp: 'clear', depthStoreOp: 'discard' },
     });
-    pass.setBindGroup(0, G.bind);
-    if (view.show === 'splats' && G.splats) {
-      // furthest first, sorted again when the eye has moved
-      const Z = G.splats, fwd = norm(sub(view.target, e)), key = [...e, ...fwd].map((v) => v.toFixed(3)).join(',');
-      if (key !== Z.key) { Z.key = key; depthOrder(Z.D, Z.n, e, fwd, Z.ord); dev.queue.writeBuffer(Z.ob, 0, Z.ord.buffer, 0, Z.n * 4); }
+    if (Z) {
+      // furthest first, sorted again when the eye has moved (in the sort's worker: drawn meanwhile
+      // in the last order)
+      const v = viewKey();
+      if (v.key !== Z.key) sortSplats(Z, v);
       const su = new Float32Array(36);
       su.set(vp, 0); su.set(lookAt(e, view.target, [0, 0, 1]), 16); su.set([focal, w, h, 0], 32);
       dev.queue.writeBuffer(sbuf, 0, su);
       pass.setPipeline(pipes.splats);
       pass.setBindGroup(0, Z.bind);
-      pass.draw(6 * Z.n);
-    } else if (view.show === 'points' && G.points) {
-      pass.setPipeline(pipes.points);
-      pass.setBindGroup(1, G.points.bind);
-      pass.draw(6 * G.points.n);
+      pass.draw(4, Z.n);
     } else {
-      pass.setPipeline(pipes.mesh);
-      pass.setVertexBuffer(0, G.mesh.vb); pass.setVertexBuffer(1, G.mesh.ub); pass.setIndexBuffer(G.mesh.ib, 'uint32');
-      pass.drawIndexed(G.mesh.count);
+      pass.setBindGroup(0, G.bind);
+      if (view.show === 'points' && G.points) {
+        pass.setPipeline(pipes.points);
+        pass.setBindGroup(1, G.points.bind);
+        pass.draw(6 * G.points.n);
+      } else {
+        pass.setPipeline(pipes.mesh);
+        pass.setVertexBuffer(0, G.mesh.vb); pass.setVertexBuffer(1, G.mesh.ub); pass.setIndexBuffer(G.mesh.ib, 'uint32');
+        pass.drawIndexed(G.mesh.count);
+      }
     }
     pass.end();
     if (copyMode) enc.copyTextureToBuffer({ texture: out }, { buffer: rb, bytesPerRow: bpr }, [w, h]);
@@ -610,7 +665,7 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
   $('v3Detail').addEventListener('change', (e) => { detail.set(e.target.value); if (open && dev) load(); });
   $('v3Splat').addEventListener('change', (e) => {
     splatQuality.set(e.target.value);
-    if (G?.splats) { G.splats.sb.destroy(); G.splats.ob.destroy(); G.splats = null; }
+    if (G?.splats) { dropSplats(G.splats); G.splats = null; }
     if (open && dev && view.show === 'splats' && model && G) { loadSplats(); describe(); draw(); }
   });
   $('v3Method').addEventListener('change', (e) => {

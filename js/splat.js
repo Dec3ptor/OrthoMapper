@@ -414,16 +414,22 @@ export function readSplatPLY(buf) {
 /**
  * The splats in drawing order for a view (furthest first): indices sorted by depth along the view
  * direction (dir, unit) from eye (a counting sort on 16 bits of depth). Reuses out when big enough.
+ * stride: floats from one splat's centre to the next (SF for splats, 3 for bare centres); scratch:
+ * an object whose arrays are kept and reused from one call to the next (no new arrays each time a
+ * view of millions turns).
  */
-export function depthOrder(S, n, eye, dir, out = null) {
-  const d = new Float32Array(n);
+export function depthOrder(S, n, eye, dir, out = null, stride = SF, scratch = null) {
+  const K = 65536, sc = scratch || {};
+  if (!sc.d || sc.d.length < n) { sc.d = new Float32Array(n); sc.key = new Uint16Array(n); }
+  if (!sc.cnt) sc.cnt = new Uint32Array(K + 1);
+  const d = sc.d, key = sc.key, cnt = sc.cnt.fill(0);
   let lo = Infinity, hi = -Infinity;
   for (let i = 0; i < n; i++) {
-    const o = i * SF, z = (S[o] - eye[0]) * dir[0] + (S[o + 1] - eye[1]) * dir[1] + (S[o + 2] - eye[2]) * dir[2];
+    const o = i * stride, z = (S[o] - eye[0]) * dir[0] + (S[o + 1] - eye[1]) * dir[1] + (S[o + 2] - eye[2]) * dir[2];
     // (the range of the depths as kept, 32-bit: the nearest's key must not wrap round to the furthest's)
     d[i] = z; if (d[i] < lo) lo = d[i]; if (d[i] > hi) hi = d[i];
   }
-  const K = 65536, cnt = new Uint32Array(K + 1), s = hi > lo ? (K - 1) / (hi - lo) : 0, key = new Uint16Array(n);
+  const s = hi > lo ? (K - 1) / (hi - lo) : 0;
   for (let i = 0; i < n; i++) { key[i] = K - 1 - Math.min(K - 1, Math.max(0, Math.floor((d[i] - lo) * s))); cnt[key[i] + 1]++; }
   for (let k = 0; k < K; k++) cnt[k + 1] += cnt[k];
   const ord = out && out.length >= n ? out : new Uint32Array(n);

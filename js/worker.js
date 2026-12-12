@@ -96,7 +96,7 @@ async function depth3d({ ref, nbs, halve = 0, dmin, dmax, zlo, zhi, minScore, ma
  * Gaussian splats (splat.js, gpusplat.js): each photo scaled to at most `side` pixels, undistorted
  * and masked to where the points are, the first splats from the points, then training on the GPU.
  */
-async function splat({ views, pts, init, side, steps, maxN, extent, box, budget = Infinity, prune = false }, progress) {
+async function splat({ views, pts, init, side, steps, maxN, extent, box, budget = Infinity, prune = false, errGrow = false }, progress) {
   // the photos as they are while all fit the budget; else each kept as a JPEG and its mask, made
   // whole when its turn comes (the last ones used kept, up to the budget)
   const Ks = views.map((v) => scaleIntrinsics(v.K, Math.min(1, side / Math.max(v.K.w, v.K.h))));
@@ -121,7 +121,7 @@ async function splat({ views, pts, init, side, steps, maxN, extent, box, budget 
   const prep = performance.now() - t0;
   let last = 0;
   freeGPUCaches(); // (what earlier jobs here kept on the GPU)
-  const r = await trainSplats(prepared, S, n, { steps, maxN, extent, box, prune: prune ? PRUNE : null, onProgress: (f) => { if (f - last >= 0.01 || f === 1) { last = f; progress(0.03 + 0.97 * f); } } });
+  const r = await trainSplats(prepared, S, n, { steps, maxN, extent, box, prune: prune ? PRUNE : null, errGrow, onProgress: (f) => { if (f - last >= 0.01 || f === 1) { last = f; progress(0.03 + 0.97 * f); } } });
   r.side = Math.max(...Ks.map((K) => Math.max(K.w, K.h)));
   if (r.timing) r.timing.prep = prep;
   return { result: r, transfer: [r.S.buffer] };

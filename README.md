@@ -326,6 +326,21 @@ not a surface, and nothing new is seen (the side no photo saw stays empty or blu
   (they grow many more splats than they need); this app grows a fixed share each time, so most of
   its splats count, and pruning them costs detail. Hence Speedy is a choice, not the default. The
   log says how long the scoring took and how many splats were pruned.
+- *Fast fine* (after EDGS, Kotovenko et al., and FastGS, Ren et al., 2025): Fine's photo size, with
+  three quarters of its splats and 70% of its steps. Two changes make up for the fewer steps. The
+  splats start denser: 60% of the most come straight from the points, against a third for the
+  others, so most of the scene is in place from the first step and less is left to grow. And the
+  splats grown are those where the pictures are most wrong: each step, each splat adds up, over the
+  pixels it shows on, its share of the pixel × how far the pixel is from the photo (past a small
+  allowance), and those with the most are copied or split, in place of those the photos pull at
+  most (no extra pass: it is summed with the gradients). On a test scene (6 photos; a Fine-like run
+  of 1,500 steps and 12,000 splats against Fast fine's 1,050 and 9,000) Fast fine came out as sharp
+  in views between the photos (PSNR 32.0 dB against 31.9, SSIM 0.948 against 0.947) in 69% of the
+  time, with a quarter fewer splats to draw and load. The dense start gives most of that: growing
+  where the pictures are wrong helped a little on a scene with one busy patch (+0.1 dB between the
+  photos, +0.5 dB in the photos' own views) and made no real difference on an even one. The test ran
+  on a software GPU, where the work for each pixel is a large share of a step; on a real GPU the
+  splats' share is bigger, so the time saved is likely more.
 - Coarse to fine (as DashGaussian): for the first tenth of the steps the photos are used 4 times
   smaller, then twice smaller till 35% of the way, then whole (never under 320 px across; the GPU
   makes the smaller photo). The early steps learn the broad shapes and colours, which need no fine
@@ -333,9 +348,11 @@ not a surface, and nothing new is seen (the side no photo saw stays empty or blu
 - *Splats* in the 3D view (and *Gaussian splats quality* by the downloads) sets how sharp they are
   close up: a splat can be no sharper than the photos it learns from, and fine detail needs many
   splats. On a computer *Standard* learns from the photos at 1280 px with 3000 steps and up to
-  750,000 splats, *Fine* 2000 px, 7000 steps and 2 million, *Finest* 2800 px, 12,000 steps and 3.5
-  million; on a phone 960 px, 3000 and 300,000, 1440 px, 6000 and 500,000, and 1800 px, 10,000 and
-  800,000. Fine takes about 5 times as long as Standard, Finest 10 to 20 times. *Speedy* is
+  750,000 splats, *Fast fine* 2000 px, 4900 steps and 1.5 million, *Fine* 2000 px, 7000 steps and 2
+  million, *Finest* 2800 px, 12,000 steps and 3.5 million; on a phone 960 px, 3000 and 300,000, 1440
+  px, 4200 and 375,000, 1440 px, 6000 and 500,000, and 1800 px, 10,000 and 800,000. Fine takes
+  about 5 times as long as Standard, Fast fine about two thirds of Fine's time (above), Finest 10
+  to 20 times. For the most detail without the wait, choose Fast fine. *Speedy* is
   Standard with Speedy-Splat's pruning (above): far fewer splats, so quicker to train, to turn in
   the view and to load, and a smaller file, but less fine detail. For the most detail
   in one place, draw the area to map first: the same splats then cover less ground. The photos are
@@ -373,7 +390,12 @@ not a surface, and nothing new is seen (the side no photo saw stays empty or blu
   wrong one step at a time and then on the CPU. The log says when training went on another way;
   if every try fails, the message lists each (the step, the part, the way) and the sizes.
 - The splats are made once and kept (as the model) until the map or the area changes. The 3D view
-  sorts them furthest first each time it turns, which a phone does for a few hundred thousand.
+  sorts them furthest first each time it turns, in a worker of its own: the view goes on turning
+  and drawing with the last order while the next is sorted (16 ms for 600,000 splats on a laptop
+  CPU, 50 ms for 2 million, which used to hold up every frame of a turn). Each splat is drawn as a
+  quad only as big as the part of it that still shows (smaller for faint splats), from 4 corners,
+  with one sample a pixel: soft splats gain nothing from the multisampling the surface uses, which
+  would blend each of their many layers four times over.
 - *Gaussian splats* under the exports downloads them as the standard splat `.ply` (as the original
   paper's code writes it: centre, colour, opacity, sizes and turn; colour only, no view-dependent
   shading), which splat viewers and editors open (SuperSplat, the Polycam and Luma web viewers,

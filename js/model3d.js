@@ -361,12 +361,16 @@ export function modelPoints(project, origin, maxN = 3e6, cloud = null) {
  * Gaussian splats' quality: the photos' size to learn from (long side, px), training steps and most
  * splats; `phone` the same on a phone or in low-memory mode. Finer: sharper close up, but slower.
  * Speedy: Standard with Speedy-Splat's pruning (gpusplat.js PRUNE): far fewer splats, quicker to
- * train, draw and load, but less fine detail where the scene is busy.
+ * train, draw and load, but less fine detail where the scene is busy. Fast fine: Fine's photo size
+ * with 75% of its splats and 70% of its steps, started denser (init: the share of the most made
+ * from the points) and grown where the pictures are wrong (errGrow): as sharp as Fine on the test
+ * scene in about two thirds of the time, and lighter to look at.
  */
 export const SPLATS = {
   speedy: { label: 'Speedy', side: 1280, steps: 3000, maxN: 7.5e5, prune: true, phone: { side: 960, steps: 3000, maxN: 3e5 } },
   standard: { label: 'Standard', side: 1280, steps: 3000, maxN: 7.5e5, phone: { side: 960, steps: 3000, maxN: 3e5 } },
   fine: { label: 'Fine', side: 2000, steps: 7000, maxN: 2e6, phone: { side: 1440, steps: 6000, maxN: 5e5 } },
+  fastfine: { label: 'Fast fine', side: 2000, steps: 4900, maxN: 1.5e6, init: 0.6, errGrow: true, phone: { side: 1440, steps: 4200, maxN: 3.75e5 } },
   finest: { label: 'Finest', side: 2800, steps: 12000, maxN: 3.5e6, phone: { side: 1800, steps: 10000, maxN: 8e5 } },
 };
 // (the photos kept as they are in memory up to this; past it, as JPEGs, made whole when used)
@@ -420,8 +424,9 @@ async function trainModel(project, quality, onProgress) {
   const diag = Math.hypot(b[3] - b[0], b[4] - b[1], b[5] - b[2]), m = 0.1 * diag;
   const box = [b[0] - m, b[1] - m, b[2] - m, b[3] + m, b[4] + m, b[5] + m];
   const extent = Math.max(1.1 * spread, diag / 2, 1);
-  // the first splats: an even share of the points
-  const first = Math.min(cloud.n, Math.floor(maxN / 3)), init = shareOf(cloud, first);
+  // the first splats: an even share of the points (a third of the most; Fast fine starts denser,
+  // as EDGS: most of the scene in place from the first step, less left to grow)
+  const first = Math.min(cloud.n, Math.floor(maxN * (Q.init || 1 / 3))), init = shareOf(cloud, first);
   const step = cloud.n / init.n, rgb = new Uint8Array(3 * init.n);
   for (let k = 0; k < init.n; k++) rgb.set(cloud.rgb.subarray(3 * Math.floor(k * step), 3 * Math.floor(k * step) + 3), 3 * k);
   init.rgb = rgb; init.spacing = cloud.spacing;
@@ -433,7 +438,7 @@ async function trainModel(project, quality, onProgress) {
   const awake = stayAwake();
   let res;
   try {
-    res = await project.pool.run('splat', { views, pts: init, init, side, steps, maxN, extent, box, budget, prune: !!Q.prune }, [], frac((p) => onProgress(`Training the Gaussian splats (${Q.label.toLowerCase()})`, p)), mem);
+    res = await project.pool.run('splat', { views, pts: init, init, side, steps, maxN, extent, box, budget, prune: !!Q.prune, errGrow: !!Q.errGrow }, [], frac((p) => onProgress(`Training the Gaussian splats (${Q.label.toLowerCase()})`, p)), mem);
   } finally { awake(); }
   project.log?.(`Gaussian splats (${Q.label.toLowerCase()}): ${res.n.toLocaleString('en-GB')} from ${ims.length} photos at ${res.side || side} px, ${steps} steps, mean difference ${(res.loss * 100).toFixed(1)}%, in ${((performance.now() - t0) / 1000).toFixed(0)} s${res.note ? ` (${res.note})` : res.backward === 'reduce' ? ' (by the slower way: this GPU refused the quicker one)' : ''}.`);
   const tt = timingText(res.timing);

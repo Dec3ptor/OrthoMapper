@@ -223,6 +223,7 @@
             <select id="splatQuality">
               <option value="speedy">Speedy: far fewer splats, quickest, less fine detail</option>
               <option value="standard" selected>Standard: soft close up</option>
+              <option value="fastfine">Fast fine: as sharp as Fine in about two thirds of the time, lighter to view</option>
               <option value="fine">Fine: sharper close up, about 5 times as long</option>
               <option value="finest">Finest: sharpest, 10 to 20 times as long</option>
             </select>
@@ -423,7 +424,7 @@
     <label>Height <input type="range" id="v3Exag" min="1" max="5" step="0.5" value="1"> <span id="v3ExagVal">×1</span></label>
     <label>Model <select id="v3Method"><option value="auto">Auto</option><option value="height">Height map</option><option value="full">Full 3D</option></select></label>
     <label>Detail <select id="v3Detail"><option value="low">Low</option><option value="medium">Medium</option><option value="high">High</option></select></label>
-    <label title="Photoreal: Gaussian splats' quality (finer: sharper close up, but slower to make)">Splats <select id="v3Splat"><option value="speedy">Speedy</option><option value="standard">Standard</option><option value="fine">Fine</option><option value="finest">Finest</option></select></label>
+    <label title="Photoreal: Gaussian splats' quality (finer: sharper close up, but slower to make)">Splats <select id="v3Splat"><option value="speedy">Speedy</option><option value="standard">Standard</option><option value="fastfine">Fast fine</option><option value="fine">Fine</option><option value="finest">Finest</option></select></label>
     <button id="v3Top" class="btn small">Top</button>
     <button id="v3Reset" class="btn small">Reset</button>
     <button id="v3Download" class="btn small">Download 3D model</button>

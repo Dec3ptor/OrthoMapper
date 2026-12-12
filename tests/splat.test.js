@@ -122,6 +122,13 @@ test('the .ply file reads back, and the drawing order runs furthest first', asyn
   const ord = depthOrder(S, n, cam.C, [R[6], R[7], R[8]]);
   const z = (i) => (S[i * SF] - cam.C[0]) * R[6] + (S[i * SF + 1] - cam.C[1]) * R[7] + (S[i * SF + 2] - cam.C[2]) * R[8];
   for (let k = 1; k < n; k++) assert.ok(z(ord[k - 1]) >= z(ord[k]) - 1e-3);
+  // bare centres (3 floats each, as the view's sort worker has them), arrays kept between calls
+  const xyz = new Float32Array(3 * n), sc = {};
+  for (let i = 0; i < n; i++) for (let k = 0; k < 3; k++) xyz[3 * i + k] = S[i * SF + k];
+  assert.deepEqual(Array.from(depthOrder(xyz, n, cam.C, [R[6], R[7], R[8]], null, 3, sc)), Array.from(ord));
+  const d0 = sc.d;
+  assert.deepEqual(Array.from(depthOrder(xyz, n, cam.C, [R[6], R[7], R[8]], null, 3, sc)), Array.from(ord));
+  assert.equal(sc.d, d0);
 });
 
 test('the CPU sort of the GPU\'s entries, and the check of a sort and its tiles\' lists', async () => {

@@ -509,6 +509,9 @@ const SC = 32768.0; // fixed point for the sums
 // Speedy-Splat's score (mode 3): a pixel's share is (opacity × the picture's sum's gradient by the
 // splat's alpha)², capped at 8 (no tile overflows its 32-bit sums) and × 16 (small shares kept)
 fn scoreOf(x: f32) -> f32 { return min(8.0, x * x) * 16.0; }
+// growth by error: how badly a pixel is drawn (its mean colour difference past 0.04, so that the
+// noise of a texture no splat could follow counts for little), × 16 as the score
+fn errShare(d: vec3<f32>) -> f32 { return max(0.0, (d.x + d.y + d.z) / 3.0 - 0.04) * 16.0; }
 
 // a tile's entries, start ≤ end ≤ all (a sort gone wrong cannot send a tile round 4 billion times)
 fn tileRange(tile: u32) -> vec2<u32> {
@@ -626,10 +629,14 @@ const BACK_START = /* wgsl */ `
   let inside = px < u.dim.x && py < u.dim.y;
   let pf = vec2<f32>(f32(px), f32(py));
   var T = 1.0; var last = 0u; var g = vec3<f32>(0.0);
+  // (growth by error, FastGS's idea: each splat's share of the badly drawn pixels, in the tenth sum)
+  let errGrow = (u.cnt.z & 4u) != 0u;
+  var perr = 0.0;
   if (inside) {
     let q = py * u.dim.x + px;
-    let a = PX[2u * q];
-    T = a.x; last = u32(a.y); g = PX[2u * q + 1u].xyz;
+    let a = PX[2u * q]; let b = PX[2u * q + 1u];
+    T = a.x; last = u32(a.y); g = b.xyz;
+    if (errGrow) { let ph = rgba(IMG[q]); if (ph.w > 0.5) { perr = errShare(abs(vec3<f32>(a.z, a.w, b.w) - ph.xyz)); } }
   }
   var behind = vec3<f32>(T * u.c.w);
   let nb = (r.y - r.x + BB - 1u) / BB;
@@ -667,6 +674,7 @@ ${BACK_START}
       behind += c * (al * Tb);
       T = Tb;
       if (score) { atomicAdd(&acc[10u * j + 9u], i32(round(scoreOf(a0 * dAl) * SC))); continue; }
+      if (errGrow) { atomicAdd(&acc[10u * j + 9u], i32(round(al * Tb * perr * SC))); }
       atomicAdd(&acc[10u * j + 6u], i32(round(dc.x * SC)));
       atomicAdd(&acc[10u * j + 7u], i32(round(dc.y * SC)));
       atomicAdd(&acc[10u * j + 8u], i32(round(dc.z * SC)));
@@ -676,7 +684,7 @@ ${BACK_START}
       let gu = dP * -(A.z * d.x + A.w * d.y); let gv = dP * -(Cc * d.y + A.w * d.x);
       atomicAdd(&acc[10u * j], i32(round(gu * SC)));
       atomicAdd(&acc[10u * j + 1u], i32(round(gv * SC)));
-      atomicAdd(&acc[10u * j + 9u], i32(round(length(vec2<f32>(gu, gv)) * SC)));
+      if (!errGrow) { atomicAdd(&acc[10u * j + 9u], i32(round(length(vec2<f32>(gu, gv)) * SC))); }
       // (the shape's, scaled to about one: × A, √(A Cc), Cc)
       atomicAdd(&acc[10u * j + 2u], i32(round(dP * -0.5 * d.x * d.x * A.z * SC)));
       atomicAdd(&acc[10u * j + 3u], i32(round(dP * -d.x * d.y * sqrt(A.z * Cc) * SC)));
@@ -719,12 +727,13 @@ ${BACK_START}
           behind += c * (al * Tb);
           T = Tb;
           v6 = dc.x; v7 = dc.y; v8 = dc.z;
+          if (errGrow) { v9 = al * Tb * perr; }
           if (score) { v9 = scoreOf(a0 * dAl); } else if (raw <= ALPHA_MAX) {
             let dP = dAl * a0 * G0;
             v5 = dAl * G0 * a0 * (1.0 - a0);
             v0 = dP * -(A.z * d.x + A.w * d.y);
             v1 = dP * -(Cc * d.y + A.w * d.x);
-            v9 = length(vec2<f32>(v0, v1));
+            if (!errGrow) { v9 = length(vec2<f32>(v0, v1)); }
             v2 = dP * -0.5 * d.x * d.x * A.z;
             v3 = dP * -d.x * d.y * sqrt(A.z * Cc);
             v4 = dP * -0.5 * d.y * d.y * Cc;
@@ -783,12 +792,13 @@ ${BACK_START}
           dc = g * (al * Tb);
           behind += c * (al * Tb);
           T = Tb;
+          if (errGrow) { shape = true; s59 = vec2<f32>(0.0, al * Tb * perr); }
           if (score) { shape = true; s59 = vec2<f32>(0.0, scoreOf(a0 * dAl)); } else if (raw <= ALPHA_MAX) {
             shape = true;
             let dP = dAl * a0 * G0;
             s01 = vec2<f32>(dP * -(A.z * d.x + A.w * d.y), dP * -(Cc * d.y + A.w * d.x));
             s234 = vec3<f32>(dP * -0.5 * d.x * d.x * A.z, dP * -d.x * d.y * sqrt(A.z * Cc), dP * -0.5 * d.y * d.y * Cc);
-            s59 = vec2<f32>(dAl * G0 * a0 * (1.0 - a0), length(s01));
+            s59 = vec2<f32>(dAl * G0 * a0 * (1.0 - a0), select(length(s01), s59.y, errGrow));
           }
         }
       }
@@ -865,6 +875,7 @@ ${BACK_START}
     T = Tb;
     let o = 20u * s;
     if (score) { addX(o + 18u, scoreOf(a0 * dAl) * SC); continue; }
+    if (errGrow) { addX(o + 18u, al * Tb * perr * SC); }
     addX(o + 12u, dc.x * SC); addX(o + 14u, dc.y * SC); addX(o + 16u, dc.z * SC);
     if (raw > ALPHA_MAX) { continue; }
     let dP = dAl * a0 * G0;
@@ -872,7 +883,7 @@ ${BACK_START}
     let gu = dP * -(A.z * d.x + A.w * d.y); let gv = dP * -(Cc * d.y + A.w * d.x);
     addX(o, gu * SC);
     addX(o + 2u, gv * SC);
-    addX(o + 18u, length(vec2<f32>(gu, gv)) * SC);
+    if (!errGrow) { addX(o + 18u, length(vec2<f32>(gu, gv)) * SC); }
     // (the shape's, scaled to about one: × A, √(A Cc), Cc)
     addX(o + 4u, dP * -0.5 * d.x * d.x * A.z * SC);
     addX(o + 6u, dP * -d.x * d.y * sqrt(A.z * Cc) * SC);
@@ -1086,7 +1097,7 @@ fn update(@builtin(global_invocation_id) gid: vec3<u32>) {
   // (for growing: the 2D position gradient's size; AbsGS: the sum of each pixel's share's size, so
   // shares that cancel out, where one splat covers detail, still count)
   var grow = length(vec2<f32>(gu, gv));
-  if ((u.cnt.z & 1u) != 0u) { grow = get64(20u * i + 18u); }
+  if ((u.cnt.z & 5u) != 0u) { grow = get64(20u * i + 18u); }
   ST[i] += vec2<f32>(grow, 1.0);
   if (u.lr1.w > 0.5) {
     GR[4u * i] = gpo; GR[4u * i + 1u] = gsz; GR[4u * i + 2u] = gqn; GR[4u * i + 3u] = gcol;
@@ -1153,12 +1164,12 @@ const passes = (count) => { const p = Math.ceil(Math.max(1, Math.ceil(Math.log2(
  * img: Uint32Array (RGBA8 per pixel, alpha 255 where the scene is, 0 elsewhere) }].
  */
 export class SplatGPU {
-  static async create(views, { bg = 0, backward = null, raster = 'shared', sort = 'gpu', maxN = Infinity, ssim = true, absgs = false, exposure = true } = {}) {
+  static async create(views, { bg = 0, backward = null, raster = 'shared', sort = 'gpu', maxN = Infinity, ssim = true, absgs = false, exposure = true, errGrow = false } = {}) {
     const device = await gpuDevice();
     const g = new SplatGPU();
     g.device = device; g.views = views; g.bg = bg;
     // the programs first, one at a time (each checked: a refusal names the step and the reason)
-    g.raster = raster; g.sortMode = sort; g.maxN = maxN; g.ssim = ssim; g.absgs = absgs; g.exposure = exposure;
+    g.raster = raster; g.sortMode = sort; g.maxN = maxN; g.ssim = ssim; g.absgs = absgs; g.exposure = exposure; g.errGrow = errGrow;
     const maxPix = Math.max(...views.map((v) => v.cam.w * v.cam.h)), maxTiles = Math.max(...views.map((v) => Math.ceil(v.cam.w / TILE) * Math.ceil(v.cam.h / TILE)));
     if (maxTiles >= 2 ** 24) { const e = new Error(`Gaussian splats: the photos are too large (${maxTiles} tiles of ${TILE} px)`); e.fatal = true; throw e; }
     const want = [['project', PROJECT], ['sortCount', RADIX], ['sortScatter', RADIX], ['scanReduce', SCAN], ['scanTop', SCAN], ['scanDown', SCAN],
@@ -1288,7 +1299,7 @@ export class SplatGPU {
       forward: B(p.forward, { 0: this.u, 1: this.PJ, 2: this.V, 3: this.rg, 4: this.img, 5: this.px, 6: this.cnt, 8: this.ex }),
       expoGrad: this.exposure && B(p.expoGrad, { 0: this.u, 1: this.px, 2: this.ex, 3: this.eg }), expoUpdate: this.exposure && B(p.expoUpdate, { 0: this.u, 2: this.ex, 3: this.eg }),
       ssimA: this.ssim && B(p.ssimA, [this.u, this.img, this.px, this.sm]), ssimB: this.ssim && B(p.ssimB, [this.u, this.img, this.px, this.sm]),
-      backward: B(p.backward, { 0: this.u, 1: this.PJ, 2: this.V, 3: this.rg, 5: this.px, 7: this.G }),
+      backward: B(p.backward, { 0: this.u, 1: this.PJ, 2: this.V, 3: this.rg, 4: this.img, 5: this.px, 7: this.G }),
       update: B(p.update, [this.u, this.S, this.M, this.PJ, this.G, this.ST, this.GR || (this.noGR ||= d.createBuffer({ size: 64, usage: STOR() }))]),
     };
     return this.binds;
@@ -1307,7 +1318,7 @@ export class SplatGPU {
   writeUniform(v, { t = 1, lr = null, mode = 0, k = 1 }) {
     const cam = this.camAt(v, k), R = cam.R, b = new ArrayBuffer(128), f = new Float32Array(b), u = new Uint32Array(b);
     f.set([R[0], R[1], R[2], cam.f, R[3], R[4], R[5], cam.cx, R[6], R[7], R[8], cam.cy, cam.C[0], cam.C[1], cam.C[2], this.bg]);
-    u.set([cam.w, cam.h, Math.ceil(cam.w / TILE), Math.ceil(cam.h / TILE), this.n, this.cap, (this.absgs ? 1 : 0) | (this.exposure ? 2 : 0), v], 16);
+    u.set([cam.w, cam.h, Math.ceil(cam.w / TILE), Math.ceil(cam.h / TILE), this.n, this.cap, (this.absgs ? 1 : 0) | (this.exposure ? 2 : 0) | (this.errGrow ? 4 : 0), v], 16);
     const L = lr || new Float32Array(SF);
     f.set([L[0], L[3], L[4], L[8], L[12], 1 - 0.9 ** t, 1 - 0.999 ** t, mode], 24);
     this.device.queue.writeBuffer(this.u, 0, b);
@@ -1600,6 +1611,9 @@ class MiniCache {
   clear() { for (const b of this.m.values()) b.destroy(); this.m.clear(); }
 }
 
+/** Speedy-Splat's pruning (trainSplats' prune, the Speedy splats' quality): see there. */
+export const PRUNE = { soft: 0.3, softAt: [0.2, 0.3, 0.4], hard: 0.3, hardAt: [0.65, 0.75, 0.85], regrow: false };
+
 /**
  * Train: steps over the views in random order, growing and pruning every 100 steps from step 300 to
  * 60% of the way (at most maxN splats), opacities lowered every 1000 steps (3000 in runs of 6000
@@ -1614,13 +1628,13 @@ class MiniCache {
  * drawing the simple way (no shared memory); a sort gone wrong, step by step, then on the CPU.
  * Options: ssim (the loss with D-SSIM), exposure (each photo's own gain and offset), coarse (the
  * early steps on smaller photos, never under coarseMin px across), absgs (growth by the pixels'
- * summed sizes of pull, AbsGS: off, as it did no better on views left out in our tests).
+ * summed sizes of pull, AbsGS: off, as it did no better on views left out in our tests), prune
+ * (Speedy-Splat's pruning: PRUNE, or null), errGrow (growth by error, as FastGS: the splats grown
+ * are those with the biggest share of the badly drawn pixels, by the weight each has in them,
+ * instead of those pulled at most).
  * Returns { S, n, loss, backward, note, timing } (note: how it went on after a try failed, or '').
  */
-/** Speedy-Splat's pruning (trainSplats' prune, the Speedy splats' quality): see there. */
-export const PRUNE = { soft: 0.3, softAt: [0.2, 0.3, 0.4], hard: 0.3, hardAt: [0.65, 0.75, 0.85], regrow: false };
-
-export async function trainSplats(views, S0, n0, { steps = 3000, extent = 10, maxN = 1e6, box = null, onProgress = () => {}, rnd = Math.random, bg = 0, waits = [1000, 3000, 6000, 10000], careful = false, backward = null, raster = 'shared', sort = 'gpu', ssim = true, absgs = false, coarse = true, coarseMin = 320, exposure = true, prune = null } = {}) {
+export async function trainSplats(views, S0, n0, { steps = 3000, extent = 10, maxN = 1e6, box = null, onProgress = () => {}, rnd = Math.random, bg = 0, waits = [1000, 3000, 6000, 10000], careful = false, backward = null, raster = 'shared', sort = 'gpu', ssim = true, absgs = false, coarse = true, coarseMin = 320, exposure = true, prune = null, errGrow = false } = {}) {
   const lr0 = learningRates(extent), lr = Float32Array.from(lr0), until = Math.floor(0.6 * steps);
   // Speedy-Splat's pruning (prune: PRUNE, or null for none): at each step of the schedule (a
   // fraction of the steps, to the nearest 100th step), each splat scored over the views (48 at most,
@@ -1645,7 +1659,7 @@ export async function trainSplats(views, S0, n0, { steps = 3000, extent = 10, ma
     const from = saved.t;
     try {
       const c00 = performance.now();
-      g = await SplatGPU.create(views, { bg, backward: how.backward, raster: how.raster, sort: how.sort, maxN, ssim, absgs, exposure });
+      g = await SplatGPU.create(views, { bg, backward: how.backward, raster: how.raster, sort: how.sort, maxN, ssim, absgs, exposure, errGrow });
       g.careful = how.careful; g.watch = how.careful ? 3 : 1;
       const backward = g.backwardKind;
       return await guarded(g.device, async () => {
