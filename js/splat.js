@@ -777,6 +777,33 @@ export function lossGrad(img, target, w, h, mask = null, ssim = true) {
 // ---------------- the photos ----------------
 
 /**
+ * The part of a photo (K: its whole size, w × h) to train on: the window round where the points fall
+ * in it (their 0.5 to 99.5% in each direction, so a few strays do not widen it), a margin added (a
+ * twentieth of the photo, for the splats' reach and the lens's distortion). The photo is then
+ * scaled to the training size from this window, not from the whole frame: where the area drawn is a
+ * small part of each photo, the same pixels hold up to several times the detail. Returns { sx, sy,
+ * cw, ch } (whole pixels), or null for the whole photo (the points fill most of it, or none fall in).
+ */
+export function cropWindow(K, R, C, pts, { keep = 0.7 } = {}) {
+  const { f, cx, cy, w, h } = K, step = Math.max(1, Math.floor(pts.n / 50000)), us = [], vs = [];
+  for (let i = 0; i < pts.n; i += step) {
+    const dx = pts.xyz[3 * i] - C[0], dy = pts.xyz[3 * i + 1] - C[1], dz = pts.xyz[3 * i + 2] - C[2];
+    const z = R[6] * dx + R[7] * dy + R[8] * dz;
+    if (z <= 0.2) continue;
+    const u = (f * (R[0] * dx + R[1] * dy + R[2] * dz)) / z + cx, v = (f * (R[3] * dx + R[4] * dy + R[5] * dz)) / z + cy;
+    if (u < 0 || v < 0 || u >= w || v >= h) continue;
+    us.push(u); vs.push(v);
+  }
+  if (us.length < 16) return null;
+  us.sort((a, b) => a - b); vs.sort((a, b) => a - b);
+  const q = (a, t) => a[Math.min(a.length - 1, Math.floor(t * a.length))], m = 0.05 * Math.max(w, h);
+  const sx = Math.max(0, Math.floor(q(us, 0.005) - m)), sy = Math.max(0, Math.floor(q(vs, 0.005) - m));
+  const ex = Math.min(w, Math.ceil(q(us, 0.995) + m)), ey = Math.min(h, Math.ceil(q(vs, 0.995) + m));
+  const cw = ex - sx, ch = ey - sy;
+  return cw * ch > keep * w * h || cw < 32 || ch < 32 ? null : { sx, sy, cw, ch };
+}
+
+/**
  * A photo ready to fit splats to: rgba (w × h, the photo scaled to the camera K, which has its lens
  * distortion) redrawn as the undistorted pinhole camera with the same f, cx, cy, and a mask of where
  * the scene is (alpha 255): cells of `cell` px that some of the points pts (xyz, n) fall in, grown by

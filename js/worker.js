@@ -25,7 +25,7 @@ import { depthMap, half } from './mvs.js';
 import { pointsMesh } from './mesh3d.js';
 import { faceViews, mergeViews, faceNeighbours, chooseLabels, atlasPlan } from './texture3d.js';
 import { scaleIntrinsics } from './camera.js';
-import { initSplats, prepareView, depthGuide } from './splat.js';
+import { initSplats, prepareView, depthGuide, cropWindow } from './splat.js';
 import { trainSplats, PRUNE } from './gpusplat.js';
 import { mapLimit } from './pool.js';
 
@@ -96,17 +96,25 @@ async function depth3d({ ref, nbs, halve = 0, dmin, dmax, zlo, zhi, minScore, ma
  * Gaussian splats (splat.js, gpusplat.js): each photo scaled to at most `side` pixels, undistorted
  * and masked to where the points are, the first splats from the points, then training on the GPU.
  */
-async function splat({ views, pts, init, side, steps, maxN, extent, box, budget = Infinity, prune = false, errGrow = false, depth = 0, sh = false }, progress) {
+async function splat({ views, pts, init, side, steps, maxN, extent, box, budget = Infinity, prune = false, errGrow = false, depth = 0, sh = false, crop = true }, progress) {
   // the photos as they are while all fit the budget; else each kept as a JPEG and its mask, made
   // whole when its turn comes (the last ones used kept, up to the budget)
-  const Ks = views.map((v) => scaleIntrinsics(v.K, Math.min(1, side / Math.max(v.K.w, v.K.h))));
+  // (each photo cropped to the area's window, splat.js cropWindow, then scaled to the size: the
+  // window's position taken off the principal point, the lens's distortion the same)
+  const wins = views.map((v) => (crop ? cropWindow(v.K, v.R, v.C, pts) : null));
+  const Ks = views.map((v, i) => {
+    const c = wins[i];
+    if (!c) return scaleIntrinsics(v.K, Math.min(1, side / Math.max(v.K.w, v.K.h)));
+    return scaleIntrinsics({ ...v.K, w: c.cw, h: c.ch, cx: v.K.cx - c.sx, cy: v.K.cy - c.sy }, Math.min(1, side / Math.max(c.cw, c.ch)));
+  });
   const store = Ks.reduce((a, K) => a + K.w * K.h * 4, 0) > budget ? new PhotoStore(budget) : null;
   // (three photos decoded at a time where memory allows: a drone photo takes a while to decode)
   const t0 = performance.now();
   let ready = 0;
   const prepared = await mapLimit(views, budget >= 512e6 ? 3 : 1, async (v, i) => {
     const K = Ks[i], w = K.w, h = K.h;
-    const bmp = await createImageBitmap(v.file, { resizeWidth: w, resizeHeight: h, resizeQuality: 'high', colorSpaceConversion: 'none', premultiplyAlpha: 'none' });
+    const win = wins[i], o = { resizeWidth: w, resizeHeight: h, resizeQuality: 'high', colorSpaceConversion: 'none', premultiplyAlpha: 'none' };
+    const bmp = await (win ? createImageBitmap(v.file, win.sx, win.sy, win.cw, win.ch, o) : createImageBitmap(v.file, o));
     const [c, ctx] = canvas2d(w, h);
     ctx.drawImage(bmp, 0, 0);
     bmp.close();
@@ -125,6 +133,9 @@ async function splat({ views, pts, init, side, steps, maxN, extent, box, budget 
   const guide = depth > 0 ? depthGuide(init.xyz, init.n, prepared.map((v) => v.cam), { spacing: init.spacing || 0.05, weight: depth }) : null;
   const r = await trainSplats(prepared, S, n, { steps, maxN, extent, box, prune: prune ? PRUNE : null, errGrow, depth: guide, sh, onProgress: (f) => { if (f - last >= 0.01 || f === 1) { last = f; progress(0.03 + 0.97 * f); } } });
   r.side = Math.max(...Ks.map((K) => Math.max(K.w, K.h)));
+  // (how much more detail the crops gave: the photos' pixels a metre against the whole frames scaled)
+  const gain = views.map((v, i) => Ks[i].f / (v.K.f * Math.min(1, side / Math.max(v.K.w, v.K.h))));
+  r.cropGain = wins.some(Boolean) ? gain.reduce((a, b) => a + b, 0) / gain.length : 1;
   if (r.timing) r.timing.prep = prep;
   return { result: r, transfer: [r.S.buffer, ...(r.H ? [r.H.buffer] : [])] };
 }

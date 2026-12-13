@@ -2,7 +2,7 @@
 // pruning, the .ply file and the drawing order.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { SF, renderCPU, backwardCPU, bakeFilter, depthPriors, depthLossCPU, depthGuide, HF, bakeSH, quatRot, adamStep, learningRates, l1Grad, densify, pruneLowest, writeSplatPLY, readSplatPLY, depthOrder, initSplats, sigmoid, quatFromZ } from '../js/splat.js';
+import { SF, renderCPU, backwardCPU, bakeFilter, depthPriors, depthLossCPU, depthGuide, HF, bakeSH, cropWindow, quatRot, adamStep, learningRates, l1Grad, densify, pruneLowest, writeSplatPLY, readSplatPLY, depthOrder, initSplats, sigmoid, quatFromZ } from '../js/splat.js';
 
 let seed = 7;
 const rnd = () => ((seed = (seed * 16807) % 2147483647) / 2147483647);
@@ -304,4 +304,21 @@ test('angle term (degree-1 harmonics): colours by direction, gradients agree wit
   let db = 0;
   for (let p = 0; p < R0.img.length; p++) db = Math.max(db, Math.abs(Rb.img[p] - R0.img[p]));
   assert.ok(db < 1e-6, `baked, the picture moved by ${db}`);
+});
+
+test('crop to the area: the window round the points, with a margin; the whole photo when they fill it', () => {
+  const K = { f: 3000, cx: 1999.5, cy: 1499.5, w: 4000, h: 3000 }, R = [1, 0, 0, 0, 1, 0, 0, 0, 1], C = [0, 0, 0];
+  // points on a 10 × 6 m patch 100 m ahead, off centre: u 2100..2400, v 1500..1680 (× 3000 / 100)
+  const xyz = [];
+  for (let y = 0; y <= 6; y += 0.1) for (let x = 3.3; x <= 13.3; x += 0.1) xyz.push(x, y, 100);
+  xyz.push(60, 40, 100); // (a stray far off: left out)
+  const pts = { xyz: Float32Array.from(xyz), n: xyz.length / 3 }, c = cropWindow(K, R, C, pts);
+  assert.ok(c, 'cropped');
+  const m = 0.05 * 4000;
+  assert.ok(Math.abs(c.sx - (2098.5 - m)) < 4 && Math.abs(c.sy - (1499.5 - m)) < 4, `start ${c.sx}, ${c.sy}`);
+  assert.ok(Math.abs(c.sx + c.cw - (2398.5 + m)) < 4 && Math.abs(c.sy + c.ch - (1679.5 + m)) < 4, `end ${c.sx + c.cw}, ${c.sy + c.ch}`);
+  // (a point's pixel in the window is its pixel less the window's start: the principal point moved)
+  const wide = []; for (let y = -48; y <= 48; y += 2) for (let x = -64; x <= 64; x += 2) wide.push(x, y, 100);
+  assert.equal(cropWindow(K, R, C, { xyz: Float32Array.from(wide), n: wide.length / 3 }), null, 'whole photo when the points fill it');
+  assert.equal(cropWindow(K, R, C, { xyz: new Float32Array(0), n: 0 }), null, 'whole photo when none fall in it');
 });

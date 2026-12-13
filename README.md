@@ -391,7 +391,12 @@ not a surface, and nothing new is seen (the side no photo saw stays empty or blu
   to 20 times. For the most detail without the wait, choose Fast fine. *Speedy* is
   Standard with Speedy-Splat's pruning (above): far fewer splats, so quicker to train, to turn in
   the view and to load, and a smaller file, but less fine detail. For the most detail
-  in one place, draw the area to map first: the same splats then cover less ground. The photos are
+  in one place, draw the area to map first: the same splats then cover less ground, and each photo
+  is cropped to the area (with a margin) before it is scaled to the training size, so the same
+  pixels hold more of the photo's own detail: an area a third of a photo across trains at up to
+  three times the detail of the whole photo scaled down, in the same time (the log says how much
+  more). Zooming in past what the photos show still blurs: the splats can only hold what the
+  photos saw, and a person or car that moved between photos comes out as a faint ghost. The photos are
   kept in memory as they are when they fit (160 MB on a phone, 1 GB otherwise); past that, each is
   kept as a JPEG and made whole when its turn comes. Each step the GPU sorts the splats by depth
   (their exact depths), lists each one's 16 px tiles nearest first, and sorts that list by tile
