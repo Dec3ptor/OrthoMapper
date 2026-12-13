@@ -182,6 +182,18 @@ with *Moderate* filtering and 1.2 million with *Mild*. On a phone (emulated), *L
 295,000 points in 45 s. The dense surface is kept between builds while the alignment, density and filtering stay the
 same.
 
+**Photo size.** Large photos (a 48 or 50 MP drone camera's are 15 to 50 MB each) are fine to load:
+no step works on a photo at its full size unless it needs to. The matching uses copies 1000 to 2400
+px across (by the quality), the 3D model's depth maps 640 to 1280 px, the splats 960 to 2800 px;
+only the map at *High* and *Max* and the 3D model's texture use the photos whole. *Photo size* (in
+the options) caps all of these at 4000, 3000 or 2000 px across, for a quicker build that needs less
+memory, with coarser detail: at 2000 px the map's pixel is twice the photos' own on 4000 px photos
+(the note under it gives the photos' size and what the cap does to them, and the map's estimate
+follows it). Changing it makes the texture and splats again; the map changes at the next build. On
+the drone, a 12 MP mode (where the camera has one) gives smaller files with most of the detail a
+map or 3D model can use; the full 48 or 50 MP mode adds detail in good light, at four times the
+size.
+
 **GPU or CPU.** *Advanced → Processing* chooses where the heavy work runs. *Auto* (the default) uses
 the graphics processor through WebGPU when the browser offers one (Chrome and Edge on computers and
 Android, Safari 26 on iPhone, iPad and Mac), and the CPU otherwise; *GPU* and *CPU only* force one.

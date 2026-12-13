@@ -34,9 +34,9 @@ L.control.scale({ imperial: false, maxWidth: 160 }).addTo(map);
 
 // ---------------- state ----------------
 const logLines = [];
-const CRUMB = 'om.buildRunning', LOWMEM = 'om.lowMem', PROC = 'om.processing'; // see crumbCheck
+const CRUMB = 'om.buildRunning', LOWMEM = 'om.lowMem', PROC = 'om.processing', PHOTOCAP = 'om.photoCap'; // see crumbCheck
 // shown in each build's log and in the report after a crash, to tell which version of the app ran
-const APP_VERSION = '2026-12-13b';
+const APP_VERSION = '2026-12-13c';
 let project = newProject();
 let viewer3d = null; // the 3D view (set up further down)
 let preset = localStorage.getItem('om.preset') || 'high';
@@ -52,6 +52,7 @@ function newProject() {
   p.logLines = logLines;
   if (localStorage.getItem(LOWMEM) === '1') p.setLowMemory(true);
   p.processing = localStorage.getItem(PROC) || 'auto';
+  p.photoCap = +(localStorage.getItem(PHOTOCAP) || 0) || 0;
   $('workerCount').textContent = p.poolSize;
   return p;
 }
@@ -414,6 +415,7 @@ async function addFiles(files) {
   try {
     await project.readMetadata();
     showInputSummary();
+    photoNote();
     drawPhotoLayers();
     fitToPhotos();
     $('inputActions').hidden = false;
@@ -683,6 +685,29 @@ function mapOptsChanged() {
 try { const o = JSON.parse(localStorage.getItem(MAPOPTS) || '{}'); if (o.edges) $('optEdges').value = o.edges; if (o.gaps) $('optGaps').value = o.gaps; if (o.gapColor) $('optGapColor').value = o.gapColor; if (o.seams === false) $('optSeams').checked = false; if (o.dense != null) $('optDense').value = o.dense; if (o.trueOrtho === false) $('optTrueOrtho').checked = false; if (o.filter) $('optFilter').value = o.filter; if (o.drawOn) $('optDrawOn').value = o.drawOn; } catch {}
 for (const id of ['optEdges', 'optGaps', 'optGapColor', 'optSeams', 'optDense', 'optFilter', 'optDrawOn', 'optTrueOrtho']) $(id).addEventListener('input', mapOptsChanged);
 mapOptsChanged();
+
+// ---- photo size: the longest side the photos are used at (kept between visits) ----
+$('optPhotoSize').value = String(project.photoCap || 0);
+function photoNote() {
+  const im = (project.ds?.images || []).find((x) => x.meta?.width > 0), cap = project.photoCap || 0;
+  let t = cap
+    ? `Every step uses the photos at most ${cap} px across: the map, the matching, the 3D model's texture and the splats. Quicker and lighter on memory, with less fine detail.`
+    : "Each step scales the photos to what it needs: the matching to 1000–2400 px, the 3D model's depth maps to 640–1280 px, the splats to 960–2800 px. Only the map (High and Max) and the 3D model's texture use them whole. Large photos cost loading time, not much else.";
+  if (im) {
+    const w = im.meta.width, h = im.meta.height, big = Math.max(w, h);
+    t = `These photos: ${w} × ${h} px (${Math.round((w * h) / 1e6)} MP). ${t}`;
+    if (cap && big > cap) t += ` The map's finest detail is ${(big / cap).toFixed(1)} times coarser than the photos'.`;
+    else if (cap) t += ' These photos are already smaller than that: nothing changes.';
+  }
+  $('photoNote').textContent = t;
+}
+$('optPhotoSize').addEventListener('input', () => {
+  project.photoCap = +$('optPhotoSize').value || 0;
+  try { localStorage.setItem(PHOTOCAP, String(project.photoCap)); } catch { /* ignore */ }
+  photoNote();
+  fillZoomOptions(); // (the map's pixel and size estimate follow the cap)
+});
+photoNote();
 
 // ---- processing: GPU or CPU (kept between visits) ----
 $('optProc').value = project.processing;
@@ -1509,6 +1534,7 @@ async function openProjectFile(file, handle = null) {
 /** The project's photos, tick boxes, map and results on screen (after opening a project file). */
 function showProject() {
   showInputSummary();
+  photoNote();
   drawPhotoLayers();
   fitToPhotos();
   $('inputActions').hidden = false;

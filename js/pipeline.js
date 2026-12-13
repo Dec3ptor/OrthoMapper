@@ -111,6 +111,9 @@ export class Project {
     this.scratchOK = !!globalThis.navigator?.storage?.getDirectory;
     this.scratch = null;
     this.processing = 'auto'; // 'auto' | 'gpu' | 'cpu' (see chooseGPU)
+    // the longest side the photos are used at (px; 0: as taken): caps the map's detail, the matching,
+    // the 3D model's texture and the splats (each step otherwise takes what it needs, up to full size)
+    this.photoCap = 0;
     this.reset();
   }
 
@@ -212,7 +215,7 @@ export class Project {
   /** Decode every photo once: match-size copy, keypoints, sharpness, exposure, thumbnail. Then analyse. */
   async preparePhotos(preset) {
     this.cancelled = false;
-    const P = PRESETS[preset];
+    const P = this.capped(PRESETS[preset]);
     const ims = enabledImages(this.ds);
     const need = () => enabledImages(this.ds).filter((im) => { const p = this.prep.get(im.id); return !p || p.matchSize !== P.matchSize; });
     // grey copies of every photo at match size: kept on the device's storage instead of in memory
@@ -494,7 +497,7 @@ export class Project {
     if (!grey) return;
     const todo = ims.filter((im) => !this.hasGrey(im.id));
     if (!todo.length) return;
-    const P0 = PRESETS[(this.alignKey || '').split(':')[0]] || PRESETS.high;
+    const P0 = this.capped(PRESETS[(this.alignKey || '').split(':')[0]] || PRESETS.high);
     const size = this.prep.get(todo[0].id)?.size;
     this.spill = !!this.scratch && this.mobile;
     this.cancelled = false;
@@ -713,11 +716,19 @@ export class Project {
     if (fixed) this.log(`Heading check: turned ${fixed} photo(s) on ${lines} flight line(s) by ${[...new Set(offs)].map((d) => (d > 0 ? '+' : '') + d + '°').join(', ')} to match the photos (the recorded heading was wrong).`, 'warn');
   }
 
+  /** The photos' scale under the photo size cap (photoCap) for a w × h photo: 1 when not capped. */
+  capScale(w, h) { return this.photoCap > 0 ? Math.min(1, this.photoCap / Math.max(w, h)) : 1; }
+
+  /** A preset with its matching size under the photo size cap. */
+  capped(P) { return this.photoCap > 0 && P.matchSize > this.photoCap ? { ...P, matchSize: this.photoCap } : P; }
+
   /** Output zoom for a preset (or an explicit zoom). */
   zoomFor(preset, zOverride) {
     const ims = enabledImages(this.ds);
-    // photo GSD: from the footprints once computed, else from the height above the estimated ground
-    const gsd = median(ims.map((im) => (im.gsd > 0 ? im.gsd : aglOf(im, this.ds.groundZ ?? 0) / this.ds.cameras[im.cam].K.f)).filter((g) => g > 0));
+    // photo GSD: from the footprints once computed, else from the height above the estimated ground;
+    // coarser by the photo size cap, when the photos are used smaller
+    const sz = median(ims.map((im) => this.capScale(im.meta.width || 0, im.meta.height || 0)).filter((k) => k > 0)) || 1;
+    const gsd = median(ims.map((im) => (im.gsd > 0 ? im.gsd : aglOf(im, this.ds.groundZ ?? 0) / this.ds.cameras[im.cam].K.f)).filter((g) => g > 0)) / sz;
     if (!(gsd > 0)) return { z: NaN, gsd: NaN, pixel: NaN };
     const lat = this.ds.frame.lat0;
     const zf = Math.log2((2 * Math.PI * 6378137 * Math.cos(lat * Math.PI / 180)) / (256 * gsd));

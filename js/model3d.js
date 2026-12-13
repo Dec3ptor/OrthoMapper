@@ -263,8 +263,8 @@ export function drawClipped(g, img, sx, sy, sw, sh, dx, dy, dw, dh) {
  * copied where pieces meet), canvas, w, h }.
  */
 export async function fullTexture(project, mesh, { side }, onProgress = () => {}) {
-  const c = project.cache3d?.fullTex;
-  if (c && c.mesh === mesh && c.side === side) return c.tex;
+  const c = project.cache3d?.fullTex, cap = project.photoCap || 0;
+  if (c && c.mesh === mesh && c.side === side && (c.cap ?? cap) === cap) return c.tex;
   // (opened from a project file without its photos: the texture it has, at the size it has)
   if (c && c.mesh === mesh && project.opened && enabledImages(project.ds).some((im) => im.aligned && !project.files.get(im.id))) return c.tex;
   const ds = project.ds, ims = await photos3D(project, 'Texturing the full 3D model', false), small = project.mobile || project.lowMem;
@@ -289,7 +289,7 @@ export async function fullTexture(project, mesh, { side }, onProgress = () => {}
   g.imageSmoothingEnabled = true; g.imageSmoothingQuality = 'high';
   let n = 0;
   for (const [ci, list] of A.draws) {
-    const im = ims[ci], K = cams[ci].K, f = Math.min(1, A.scale * 1.25);
+    const im = ims[ci], K = cams[ci].K, f = Math.min(1, A.scale * 1.25, project.capScale?.(K.w, K.h) ?? 1);
     const opt = { colorSpaceConversion: 'none', premultiplyAlpha: 'none' };
     const bmp = await createImageBitmap(project.files.get(im.id), f < 0.95 ? { ...opt, resizeWidth: Math.max(1, Math.round(K.w * f)), resizeHeight: Math.max(1, Math.round(K.h * f)), resizeQuality: 'high' } : opt);
     const fx = bmp.width / K.w, fy = bmp.height / K.h;
@@ -299,7 +299,7 @@ export async function fullTexture(project, mesh, { side }, onProgress = () => {}
   }
   const tex = { mesh: { ...mesh, pos: A.pos, idx: A.idx, uv: A.uv, nv: A.nv, nt: A.nt, pieces: A.pieces }, canvas, w: A.W, h: A.H };
   if (c) c.tex.canvas.width = c.tex.canvas.height = 0;
-  (project.cache3d ||= {}).fullTex = { mesh, side, tex };
+  (project.cache3d ||= {}).fullTex = { mesh, side, tex, cap };
   return tex;
 }
 
@@ -385,16 +385,17 @@ const PHOTO_BUDGET = { phone: 160 * MB, other: 1024 * MB };
 export function splatModel(project, quality = 'standard', onProgress = () => {}) {
   if (!SPLATS[quality]) quality = 'standard';
   // (each quality's splats are kept, and saved with the project: see projectfile.js)
-  const done = project.cache3d?.splats?.[quality];
-  if (done && done.r === project.recon) return Promise.resolve(done.res);
+  // (made at another photo size cap: made again; those from a project file are kept)
+  const done = project.cache3d?.splats?.[quality], cap = project.photoCap || 0;
+  if (done && done.r === project.recon && (done.cap ?? cap) === cap) return Promise.resolve(done.res);
   // (one training at a time: a second ask, from the view or a download, waits for the first)
   const c = project.cache3d?.splatRun;
-  if (c && c.r === project.recon && c.quality === quality) { c.listeners.add(onProgress); return c.p; }
-  const run = { r: project.recon, quality, listeners: new Set([onProgress]) };
+  if (c && c.r === project.recon && c.quality === quality && c.cap === cap) { c.listeners.add(onProgress); return c.p; }
+  const run = { r: project.recon, quality, cap, listeners: new Set([onProgress]) };
   // (another quality asked for while one trains: after it, never two at once)
   const before = c?.p ? c.p.catch(() => {}) : Promise.resolve();
   run.p = before.then(() => trainModel(project, quality, (what, f) => { for (const fn of run.listeners) fn(what, f); })).then((res) => {
-    if (project.recon === run.r) ((project.cache3d ||= {}).splats ||= {})[quality] = { r: run.r, res };
+    if (project.recon === run.r) ((project.cache3d ||= {}).splats ||= {})[quality] = { r: run.r, res, cap };
     return res;
   });
   (project.cache3d ||= {}).splatRun = run;
@@ -411,7 +412,7 @@ async function trainModel(project, quality, onProgress) {
   // training adds the rest)
   const cc = project.cache3d?.cloud, ak = '|' + areaKey(project.areaENU?.() || null);
   const cloud = cc && cc.r === project.recon && cc.key.endsWith(ak) ? cc.cloud : await fullCloud(project, 'medium', onProgress);
-  const side = D.side, steps = project.splatSteps || D.steps, maxN = D.maxN, budget = project.splatBudget ?? (small ? PHOTO_BUDGET.phone : PHOTO_BUDGET.other);
+  const side = Math.min(D.side, project.photoCap || Infinity), steps = project.splatSteps || D.steps, maxN = D.maxN, budget = project.splatBudget ?? (small ? PHOTO_BUDGET.phone : PHOTO_BUDGET.other);
   const ims = await photos3D(project, 'Training Gaussian splats', false), ds = project.ds;
   const views = ims.map((im) => ({ file: project.files.get(im.id), K: ds.cameras[im.cam].K, R: im.R, C: im.C }));
   // the scene's size: how far the cameras are spread (or the points, for one spot)

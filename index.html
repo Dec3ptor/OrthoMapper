@@ -113,6 +113,15 @@
         <label class="check" id="trueOrthoRow"><input type="checkbox" id="optTrueOrtho" checked> True ortho: in each spot, use only photos that see the ground there, not the side of a tree or building in front of it</label>
         <label class="field" id="gapColorRow" hidden>Gap colour<input type="color" id="optGapColor" value="#ffffff"></label>
         <p class="muted small" id="edgeNote"></p>
+        <label class="field">Photo size
+          <select id="optPhotoSize">
+            <option value="0">As taken: each step uses what it needs (most detail)</option>
+            <option value="4000">Up to 4000 px across (about 12 MP)</option>
+            <option value="3000">Up to 3000 px across (about 7 MP): quicker</option>
+            <option value="2000">Up to 2000 px across (about 3 MP): quickest, least memory</option>
+          </select>
+        </label>
+        <p class="muted small" id="photoNote"></p>
         <details>
           <summary>Advanced</summary>
           <label class="field">Output resolution
