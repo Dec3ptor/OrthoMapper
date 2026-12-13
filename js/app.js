@@ -13,7 +13,7 @@ import { initAreaDraw } from './areadraw.js';
 import { geojsonArea } from './aoi.js';
 import { readAreaFile } from './mission/wpml.js';
 import { initViewer3d } from './viewer3d.js';
-import { dropModel, resolveMethod, fullCloud, stayAwake } from './model3d.js';
+import { dropModel, resolveMethod, fullCloud, stayAwake, splatKeyName } from './model3d.js';
 import { saveProject, loadProject } from './projectfile.js';
 import { canRemember, recentProjects, rememberProject, forgetProject, fileOf } from './recent.js';
 
@@ -36,7 +36,7 @@ L.control.scale({ imperial: false, maxWidth: 160 }).addTo(map);
 const logLines = [];
 const CRUMB = 'om.buildRunning', LOWMEM = 'om.lowMem', PROC = 'om.processing', PHOTOCAP = 'om.photoCap', SHORTEN = 'om.splatShorten'; // see crumbCheck
 // shown in each build's log and in the report after a crash, to tell which version of the app ran
-const APP_VERSION = '2026-12-13e';
+const APP_VERSION = '2026-12-13f';
 let project = newProject();
 let viewer3d = null; // the 3D view (set up further down)
 let preset = localStorage.getItem('om.preset') || 'high';
@@ -1470,7 +1470,7 @@ function photosHere(what) {
 function projectUI() {
   return {
     app: APP_VERSION, preset, mapOpts: mapOpts(), zoom: $('zoomSel').value,
-    export3d: Object.fromEntries(KEPT3D.map((id) => [id, $(id).value])),
+    export3d: Object.fromEntries(KEPT3D.map((id) => [id, $(id).value])), shorten: !!project.splatShorten,
     view3d: viewer3d?.state() || null,
   };
 }
@@ -1487,6 +1487,7 @@ function applyProjectUI(ui) {
   }
   for (const id of KEPT3D) { const v = ui.export3d?.[id]; if (v && [...$(id).options].some((op) => op.value === v)) $(id).value = v; }
   save3d();
+  if (typeof ui.shorten === 'boolean') setShorten(ui.shorten);
 }
 /** Ask where to save first (while the click still counts), then make the file. */
 async function pickSaveTarget(name) {
@@ -1511,7 +1512,7 @@ async function saveProjectFile(say = setProjectStatus) {
     if (r.classes.length) console.warn('Project file: kept as plain data:', r.classes.join(', '));
     say('Saving the file…');
     if (target) { const w = await target.createWritable(); await w.write(r.blob); await w.close(); rememberProject(target).then(renderRecent); } else X.download(r.blob, name);
-    const c = project.cache3d || {}, has = [c.mesh || c.fullMesh ? '3D model' : '', c.cloud ? '3D points' : '', ...Object.keys(c.splats || {}).map((q) => `${q} splats`)].filter(Boolean);
+    const c = project.cache3d || {}, has = [c.mesh || c.fullMesh ? '3D model' : '', c.cloud ? '3D points' : '', ...Object.keys(c.splats || {}).map(splatKeyName)].filter(Boolean);
     const msg = `Saved ${target?.name || name}: ${fmt(r.size / 1048576, 1)} MB, ${fmt(r.tiles)} map tiles${has.length ? `, ${has.join(', ')}` : ''}, in ${fmt((performance.now() - t0) / 1000, 1)} s. Open it again with Open project (the photos are not in it).`;
     addLog(msg, 'ok');
     say(msg);
@@ -1530,7 +1531,7 @@ async function openProjectFile(file, handle = null) {
     applyProjectUI(ui);
     showProject();
     if (ui.zoom && [...$('zoomSel').options].some((op) => op.value === ui.zoom)) $('zoomSel').value = ui.zoom;
-    const c = project.cache3d || {}, has = [c.mesh || c.fullMesh ? '3D model' : '', ...Object.keys(c.splats || {}).map((q) => `${q} splats`)].filter(Boolean);
+    const c = project.cache3d || {}, has = [c.mesh || c.fullMesh ? '3D model' : '', ...Object.keys(c.splats || {}).map(splatKeyName)].filter(Boolean);
     const msg = `Opened ${file.name} (saved ${new Date(r.head.saved).toLocaleString()}): ${fmt(r.head.photos)} photos, ${fmt(project.store.count)} map tiles${has.length ? `, ${has.join(', ')}` : ''}, in ${fmt((performance.now() - t0) / 1000, 1)} s.`;
     addLog(msg, 'ok');
     setProjectStatus(msg);

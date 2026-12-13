@@ -385,12 +385,18 @@ const PHOTO_BUDGET = { phone: 160 * MB, other: 1024 * MB };
  * the processing option asks for the GPU: it is very slow). Returns { S (SF floats a splat, local
  * metres), n, loss }. onProgress(what, fraction).
  */
+/** The name the splats of a quality are kept under (needles shortened: '+short'). */
+export const splatKey = (quality, short) => `${quality}${short ? '+short' : ''}`;
+/** Its words: 'Fast fine splats (needles shortened)'. */
+export const splatKeyName = (key) => { const [q, sh] = key.split('+'); return `${SPLATS[q]?.label || q} splats${sh ? ' (needles shortened)' : ''}`; };
 export function splatModel(project, quality = 'standard', onProgress = () => {}) {
   if (!SPLATS[quality]) quality = 'standard';
   // (each quality's splats are kept, and saved with the project: see projectfile.js)
   // (made at another photo size cap: made again; those from a project file are kept)
-  // (likewise with needles shortened or not)
-  const done = project.cache3d?.splats?.[quality], cap = project.photoCap || 0, short = project.splatShorten ? 1 : 0;
+  // (with needles shortened, kept apart: 'standard+short' beside 'standard', both saved, either shown
+  // again without training)
+  const short = project.splatShorten ? 1 : 0, key = splatKey(quality, short), cap = project.photoCap || 0;
+  const done = project.cache3d?.splats?.[key];
   if (done && done.r === project.recon && (done.cap ?? cap) === cap && (done.short ?? short) === short) return Promise.resolve(done.res);
   // (one training at a time: a second ask, from the view or a download, waits for the first)
   const c = project.cache3d?.splatRun;
@@ -399,7 +405,7 @@ export function splatModel(project, quality = 'standard', onProgress = () => {})
   // (another quality asked for while one trains: after it, never two at once)
   const before = c?.p ? c.p.catch(() => {}) : Promise.resolve();
   run.p = before.then(() => trainModel(project, quality, (what, f) => { for (const fn of run.listeners) fn(what, f); })).then((res) => {
-    if (project.recon === run.r) ((project.cache3d ||= {}).splats ||= {})[quality] = { r: run.r, res, cap, short };
+    if (project.recon === run.r) ((project.cache3d ||= {}).splats ||= {})[key] = { r: run.r, res, cap, short };
     return res;
   });
   (project.cache3d ||= {}).splatRun = run;
