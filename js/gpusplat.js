@@ -18,7 +18,7 @@
 // Growing and pruning happen in JavaScript (splat.js densify) every so many steps.
 
 import { gpuDevice, gpuLoss, pipelineChecked, readBack, guarded } from './gpu.js';
-import { SF, densify, pruneLowest, logit, learningRates, SSIM_W, SSIM_WEIGHT } from './splat.js';
+import { SF, SH1, HF, densify, pruneLowest, logit, learningRates, bakeFilter, bakeSH, SSIM_W, SSIM_WEIGHT } from './splat.js';
 
 const TILE = 16, QPAIRS = 64, BLOCK = 4096, SB = 2048, SLOT = 256;
 
@@ -30,9 +30,26 @@ struct U {
   cnt: vec4<u32>, // splats, room for entries, flags (1: grow by AbsGS's statistic; 2: each photo's exposure), the photo
   lr0: vec4<f32>, // learning rates: centre, opacity, size, turn
   lr1: vec4<f32>, // colour, 1 − β1^t, 1 − β2^t, mode (0 train, 1 keep the gradients)
+  x0: vec4<f32>,  // how many times smaller the photo is than its full size, ln(the most stretch), depth guide: weight, tolerance
+  x1: vec4<u32>,  // depth guide: this photo's blocks' start, blocks across, down, block size (px, full size)
+  x2: vec4<f32>,  // x: depth guide: the tolerance in metres (the points' error); y: the far fade's start (flag 64)
 };
 const NEAR = 0.2;
-const LOWPASS = 0.3;
+// against aliasing (splat.js): the 3D filter, Σ + s² I with s² = MIP3 / ν² (ν: the most pixels a metre
+// a photo gives the splat, kept in its sizes' fourth number), the opacity × √(det before / det after);
+// then the 2D blur, + DILATE px²
+const MIP3 = 0.2;
+const DILATE = 0.3;
+// the 3D filter's factor for the opacity, squared: Π e² / (e² + s²)
+fn k3of(e: vec3<f32>, s2: f32) -> f32 {
+  if (s2 <= 0.0) { return 1.0; }
+  let e2 = e * e;
+  return (e2.x / (e2.x + s2)) * (e2.y / (e2.y + s2)) * (e2.z / (e2.z + s2));
+}
+// the angle term (degree-1 harmonics, splat.js shBasis; flag 32): its basis for the direction from
+// the camera c to the splat at p
+const SH1 = ${SH1};
+fn shY(p: vec3<f32>, c: vec3<f32>) -> vec3<f32> { let d = normalize(p - c); return SH1 * vec3<f32>(-d.y, d.z, -d.x); }
 const ALPHA_MIN = 0.00392156862745098;
 const ALPHA_MAX = 0.99;
 const T_MIN = 0.0001;
@@ -111,6 +128,7 @@ const PROJECT = PRELUDE + ELLIPSE + /* wgsl */ `
 @group(0) @binding(3) var<storage, read_write> TL: array<vec4<u32>>;
 @group(0) @binding(4) var<storage, read_write> DK: array<u32>;
 @group(0) @binding(5) var<storage, read_write> DV: array<u32>;
+@group(0) @binding(6) var<storage, read> SH: array<vec4<f32>>; // the angle term: 3 (r, g, b, 0) a splat
 
 @compute @workgroup_size(256)
 fn project(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -125,18 +143,31 @@ fn project(@builtin(global_invocation_id) gid: vec3<u32>) {
   let d = p.xyz - u.c.xyz;
   let X = dot(R0, d); let Y = dot(R1, d); let Z = dot(R2, d);
   if (Z < NEAR) { return; }
-  let c = cov3(S[4u * i + 1u], S[4u * i + 2u]);
+  let sv = S[4u * i + 1u];
+  let c = cov3(sv, S[4u * i + 2u]);
   let W = f32(u.dim.x); let H = f32(u.dim.y);
   let limx = 1.3 * (W / 2.0 / f); let limy = 1.3 * (H / 2.0 / f);
   let xz = clamp(X / Z, -limx, limx); let yz = clamp(Y / Z, -limy, limy);
   let T0 = (f / Z) * R0 - (f * xz / Z) * R2;
   let T1 = (f / Z) * R1 - (f * yz / Z) * R2;
   let P0 = mt(c, T0); let P1 = mt(c, T1);
-  let a = dot(P0, P0) + LOWPASS; let b = dot(P0, P1); let cc = dot(P1, P1) + LOWPASS;
+  // (the filters: 3D, then 2D)
+  var s2 = 0.0;
+  if (sv.w > 0.0) { s2 = MIP3 / (sv.w * sv.w); }
+  let a0 = dot(P0, P0) + s2 * dot(T0, T0); let b = dot(P0, P1) + s2 * dot(T0, T1); let c0 = dot(P1, P1) + s2 * dot(T1, T1);
+  let a = a0 + DILATE; let cc = c0 + DILATE;
   let det = a * cc - b * b;
   if (!(det > 0.0)) { return; }
   let uu = f * (X / Z) + cx; let vv = f * (Y / Z) + cy;
-  let op = 1.0 / (1.0 + exp(-p.w));
+  var op = sqrt(k3of(c.e, s2)) / (1.0 + exp(-p.w));
+  // (flag 64, drawing only, as the 3D view: from over M times (x2.y, viewFit) as far as the photos saw a
+  // baked splat (ν kept as −ν), m times, its opacity × √(det with the blur (M / m)² as big / det): as
+  // trained till then, from far off as Mip-Splatting's 2D filter, so splats finer than a pixel do not
+  // add up too bright)
+  if ((u.cnt.z & 64u) != 0u && sv.w < 0.0) {
+    let M = max(1.0, u.x2.y); let m = -sv.w * Z / f;
+    if (m > M) { let e = DILATE * (M * M) / (m * m); op *= sqrt(max(0.0, (a0 + e) * (c0 + e) - b * b) / det); }
+  }
   if (!(finite(uu) && finite(vv) && finite(det) && finite(a) && finite(cc) && finite(p.w)) || op < CUT) { return; }
   // its tiles (ELLIPSE): counted here row by row, listed the same way (emit) from the same numbers
   let pa = vec4<f32>(uu, vv, cc / det, -b / det); let pb = vec4<f32>(a / det, op, Z, 0.0);
@@ -146,10 +177,12 @@ fn project(@builtin(global_invocation_id) gid: vec3<u32>) {
   var n = 0u;
   for (var y = rows.x; y < rows.y; y++) { let sp = ellSpan(e, y, u.dim.z); if (sp.y > sp.x) { n += sp.y - sp.x; } }
   if (n == 0u) { return; }
-  let col = S[4u * i + 3u];
+  // its colour from here (with the angle term)
+  var col = S[4u * i + 3u].xyz;
+  if ((u.cnt.z & 32u) != 0u) { let y = shY(p.xyz, u.c.xyz); let h0 = SH[3u * i]; let h1 = SH[3u * i + 1u]; let h2 = SH[3u * i + 2u]; col += h0.xyz * (y.x - h0.w) + h1.xyz * (y.y - h1.w) + h2.xyz * (y.z - h2.w); }
   PJ[3u * i] = pa;
   PJ[3u * i + 1u] = vec4<f32>(pb.x, op, Z, max(e.hx, e.hy)); // (w: its reach, px; 0: not seen)
-  PJ[3u * i + 2u] = vec4<f32>(col.xyz, 0.0);
+  PJ[3u * i + 2u] = vec4<f32>(col, 0.0);
   TL[i] = vec4<u32>(0u, n, rows.x, rows.y);
   DK[i] = bitcast<u32>(Z); // (a positive float's bits sort as the float does)
 }
@@ -503,6 +536,9 @@ const rasterBase = PRELUDE + /* wgsl */ `
 @group(0) @binding(6) var<storage, read_write> CNT: array<atomic<u32>>;
 @group(0) @binding(7) var<storage, read_write> G: array<atomic<u32>>;
 @group(0) @binding(8) var<storage, read> EX: array<vec4<f32>>; // each photo's exposure (EXPO)
+// the depth guide (flag 16): each pixel's Σ weight × depth (forward), each block's gradient and target (DEPTH)
+@group(0) @binding(9) var<storage, read_write> DZ: array<f32>;
+@group(0) @binding(10) var<storage, read> DG: array<vec2<f32>>;
 
 const BB = 128u; // the backward pass's batch
 const SC = 32768.0; // fixed point for the sums
@@ -551,12 +587,13 @@ var<workgroup> sA: array<vec4<f32>, ${N}>; // u, v, A, B
 var<workgroup> sB: array<vec4<f32>, ${N}>; // Cc, opacity, red, green
 var<workgroup> sb: array<f32, ${N}>;       // blue
 var<workgroup> sE: array<u32, ${N}>;
+var<workgroup> sZ: array<f32, ${N}>;       // depth (the depth guide's)
 
 fn load(e: u32, end: u32, li: u32) {
   if (e < end) {
     let s = V[e];
     let b = PJ[3u * s + 1u]; let c = PJ[3u * s + 2u];
-    sE[li] = s; sA[li] = PJ[3u * s]; sB[li] = vec4<f32>(b.x, b.y, c.x, c.y); sb[li] = c.z;
+    sE[li] = s; sA[li] = PJ[3u * s]; sB[li] = vec4<f32>(b.x, b.y, c.x, c.y); sb[li] = c.z; sZ[li] = b.z;
   }
 }
 `;
@@ -583,6 +620,7 @@ const FORWARD_END = /* wgsl */ `
   }
   PX[2u * q] = vec4<f32>(T, f32(last), out.x, out.y);
   PX[2u * q + 1u] = vec4<f32>(g, out.z);
+  if ((u.cnt.z & 16u) != 0u) { DZ[q] = z; }
   if (u.lr1.w > 1.5 && u.lr1.w < 2.5) { PX[2u * q] = vec4<f32>(raw, T); }
 `;
 
@@ -595,7 +633,7 @@ fn forward(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) l
   let px = wg.x * 16u + l.x; let py = wg.y * 16u + l.y;
   let inside = px < u.dim.x && py < u.dim.y;
   let pf = vec2<f32>(f32(px), f32(py));
-  var T = 1.0; var col = vec3<f32>(0.0); var last = 0u; var done = !inside;
+  var T = 1.0; var col = vec3<f32>(0.0); var z = 0.0; var last = 0u; var done = !inside;
   let nb = (r.y - r.x + 255u) / 256u;
   for (var b = 0u; b < nb; b++) {
     workgroupBarrier();
@@ -612,6 +650,7 @@ fn forward(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) l
       let Tn = T * (1.0 - al);
       if (Tn < T_MIN) { done = true; continue; }
       col += vec3<f32>(sB[j].z, sB[j].w, sb[j]) * (al * T);
+      z += sZ[j] * (al * T);
       T = Tn;
       last = b * 256u + j + 1u;
     }
@@ -639,6 +678,15 @@ const BACK_START = /* wgsl */ `
     if (errGrow) { let ph = rgba(IMG[q]); if (ph.w > 0.5) { perr = errShare(abs(vec3<f32>(a.z, a.w, b.w) - ph.xyz)); } }
   }
   var behind = vec3<f32>(T * u.c.w);
+  // (the depth guide: a fourth colour, each splat's (depth − P) / P against its block's target P,
+  // nothing behind; gz its gradient, 0 where there is no guide)
+  var gz = 0.0; var Pz = 1.0; var az = 0.0;
+  if (inside && (u.cnt.z & 16u) != 0u && rgba(IMG[py * u.dim.x + px]).w > 0.5) {
+    let kb = u.x0.x / f32(u.x1.w);
+    let bx = min(u32((f32(px) + 0.5) * kb), u.x1.y - 1u); let by = min(u32((f32(py) + 0.5) * kb), u.x1.z - 1u);
+    let dg = DG[by * u.x1.y + bx];
+    if (dg.y > 0.0) { gz = dg.x; Pz = dg.y; }
+  }
   let nb = (r.y - r.x + BB - 1u) / BB;
   // (mode 3: only the score, in the tenth sum: see SCORE)
   let score = u.lr1.w > 2.5;
@@ -669,7 +717,8 @@ ${BACK_START}
       if (al < ALPHA_MIN) { continue; }
       let Tb = T / (1.0 - al);
       let c = vec3<f32>(sB[j].z, sB[j].w, sb[j]);
-      let dAl = dot(g, c * Tb - behind / (1.0 - al));
+      var dAl = dot(g, c * Tb - behind / (1.0 - al));
+      if (gz != 0.0) { let cz = (sZ[j] - Pz) / Pz; dAl += gz * (cz * Tb - az / (1.0 - al)); az += cz * (al * Tb); }
       let dc = g * (al * Tb);
       behind += c * (al * Tb);
       T = Tb;
@@ -680,7 +729,7 @@ ${BACK_START}
       atomicAdd(&acc[10u * j + 8u], i32(round(dc.z * SC)));
       if (raw > ALPHA_MAX) { continue; }
       let dP = dAl * a0 * G0;
-      atomicAdd(&acc[10u * j + 5u], i32(round(dAl * G0 * a0 * (1.0 - a0) * SC)));
+      atomicAdd(&acc[10u * j + 5u], i32(round(dAl * G0 * SC)));
       let gu = dP * -(A.z * d.x + A.w * d.y); let gv = dP * -(Cc * d.y + A.w * d.x);
       atomicAdd(&acc[10u * j], i32(round(gu * SC)));
       atomicAdd(&acc[10u * j + 1u], i32(round(gv * SC)));
@@ -722,7 +771,8 @@ ${BACK_START}
         if (al >= ALPHA_MIN) {
           let Tb = T / (1.0 - al);
           let c = vec3<f32>(sB[j].z, sB[j].w, sb[j]);
-          let dAl = dot(g, c * Tb - behind / (1.0 - al));
+          var dAl = dot(g, c * Tb - behind / (1.0 - al));
+          if (gz != 0.0) { let cz = (sZ[j] - Pz) / Pz; dAl += gz * (cz * Tb - az / (1.0 - al)); az += cz * (al * Tb); }
           let dc = g * (al * Tb);
           behind += c * (al * Tb);
           T = Tb;
@@ -730,7 +780,7 @@ ${BACK_START}
           if (errGrow) { v9 = al * Tb * perr; }
           if (score) { v9 = scoreOf(a0 * dAl); } else if (raw <= ALPHA_MAX) {
             let dP = dAl * a0 * G0;
-            v5 = dAl * G0 * a0 * (1.0 - a0);
+            v5 = dAl * G0;
             v0 = dP * -(A.z * d.x + A.w * d.y);
             v1 = dP * -(Cc * d.y + A.w * d.x);
             if (!errGrow) { v9 = length(vec2<f32>(v0, v1)); }
@@ -788,7 +838,8 @@ ${BACK_START}
           hit = true;
           let Tb = T / (1.0 - al);
           let c = vec3<f32>(sB[j].z, sB[j].w, sb[j]);
-          let dAl = dot(g, c * Tb - behind / (1.0 - al));
+          var dAl = dot(g, c * Tb - behind / (1.0 - al));
+          if (gz != 0.0) { let cz = (sZ[j] - Pz) / Pz; dAl += gz * (cz * Tb - az / (1.0 - al)); az += cz * (al * Tb); }
           dc = g * (al * Tb);
           behind += c * (al * Tb);
           T = Tb;
@@ -798,7 +849,7 @@ ${BACK_START}
             let dP = dAl * a0 * G0;
             s01 = vec2<f32>(dP * -(A.z * d.x + A.w * d.y), dP * -(Cc * d.y + A.w * d.x));
             s234 = vec3<f32>(dP * -0.5 * d.x * d.x * A.z, dP * -d.x * d.y * sqrt(A.z * Cc), dP * -0.5 * d.y * d.y * Cc);
-            s59 = vec2<f32>(dAl * G0 * a0 * (1.0 - a0), select(length(s01), s59.y, errGrow));
+            s59 = vec2<f32>(dAl * G0, select(length(s01), s59.y, errGrow));
           }
         }
       }
@@ -835,7 +886,7 @@ fn forward(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) l
   let px = wg.x * 16u + l.x; let py = wg.y * 16u + l.y;
   let inside = px < u.dim.x && py < u.dim.y;
   let pf = vec2<f32>(f32(px), f32(py));
-  var T = 1.0; var col = vec3<f32>(0.0); var last = 0u;
+  var T = 1.0; var col = vec3<f32>(0.0); var z = 0.0; var last = 0u;
   if (inside) {
     for (var e = r.x; e < r.y; e++) {
       let s = V[e];
@@ -848,6 +899,7 @@ fn forward(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) l
       let Tn = T * (1.0 - al);
       if (Tn < T_MIN) { break; }
       col += PJ[3u * s + 2u].xyz * (al * T);
+      z += B.z * (al * T);
       T = Tn;
       last = e - r.x + 1u;
     }
@@ -869,7 +921,8 @@ ${BACK_START}
     if (al < ALPHA_MIN) { continue; }
     let Tb = T / (1.0 - al);
     let c = PJ[3u * s + 2u].xyz;
-    let dAl = dot(g, c * Tb - behind / (1.0 - al));
+    var dAl = dot(g, c * Tb - behind / (1.0 - al));
+    if (gz != 0.0) { let cz = (B.z - Pz) / Pz; dAl += gz * (cz * Tb - az / (1.0 - al)); az += cz * (al * Tb); }
     let dc = g * (al * Tb);
     behind += c * (al * Tb);
     T = Tb;
@@ -879,7 +932,7 @@ ${BACK_START}
     addX(o + 12u, dc.x * SC); addX(o + 14u, dc.y * SC); addX(o + 16u, dc.z * SC);
     if (raw > ALPHA_MAX) { continue; }
     let dP = dAl * a0 * G0;
-    addX(o + 10u, dAl * G0 * a0 * (1.0 - a0) * SC);
+    addX(o + 10u, dAl * G0 * SC);
     let gu = dP * -(A.z * d.x + A.w * d.y); let gv = dP * -(Cc * d.y + A.w * d.x);
     addX(o, gu * SC);
     addX(o + 2u, gv * SC);
@@ -892,8 +945,10 @@ ${BACK_START}
 }
 `;
 
-const RASTER = rasterHead(256) + FORWARD + BACKWARD_ATOMIC;
+// (the forward pass with batches of 256; the backward kinds 128, BB: within 16 KB of shared memory)
+const RASTER = rasterHead(256) + FORWARD;
 const BB_N = 128;
+const RASTER1 = rasterHead(BB_N) + BACKWARD_ATOMIC;
 const RASTER2 = rasterHead(BB_N) + BACKWARD_REDUCE;
 const RASTER3 = rasterBase + FORWARD_SIMPLE + BACKWARD_SIMPLE;
 // (subgroups switched on, and the check that their calls are where all a subgroup's pixels make
@@ -1018,6 +1073,47 @@ fn ssimB(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) l: 
 }
 `;
 
+// the depth guide's gradient (splat.js depthLossCPU), after the forward pass: a thread per block of
+// the photo (B px at full size: at this size those pixels whose full-size centre falls in it), its
+// mean of Σ weight × (depth − P) / P over the pixels in the mask, against the target P, past the
+// tolerance (the larger of x0.w and x2.x / P). Out: (gradient, P) per block, the gradient 0 where
+// there is none. Counts: CNT[6] blocks with a target, CNT[5] those past the tolerance
+const DEPTH = PRELUDE + /* wgsl */ `
+@group(0) @binding(0) var<uniform> u: U;
+@group(0) @binding(1) var<storage, read> IMG: array<u32>;
+@group(0) @binding(2) var<storage, read> PX: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read> DZ: array<f32>;
+@group(0) @binding(4) var<storage, read> PRIOR: array<f32>;
+@group(0) @binding(5) var<storage, read_write> DG: array<vec2<f32>>;
+@group(0) @binding(6) var<storage, read_write> CNT: array<atomic<u32>>;
+@compute @workgroup_size(64)
+fn depthGrad(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let gw = u.x1.y; let c = gid.x;
+  if (c >= gw * u.x1.z) { return; }
+  let P = PRIOR[u.x1.x + c];
+  DG[c] = vec2<f32>(0.0, P);
+  if (P <= 0.0) { return; }
+  // (pixel x is in block floor((x + ½) k / B): from ceil(b B / k − ½) to before ceil((b + 1) B / k − ½))
+  let Bk = f32(u.x1.w) / u.x0.x; let bx = f32(c % gw); let by = f32(c / gw);
+  let x0 = u32(max(0.0, ceil(bx * Bk - 0.5))); let x1 = min(u.dim.x, u32(max(0.0, ceil((bx + 1.0) * Bk - 0.5))));
+  let y0 = u32(max(0.0, ceil(by * Bk - 0.5))); let y1 = min(u.dim.y, u32(max(0.0, ceil((by + 1.0) * Bk - 0.5))));
+  var sum = 0.0; var N = 0u;
+  for (var y = y0; y < y1; y++) {
+    for (var x = x0; x < x1; x++) {
+      let q = y * u.dim.x + x;
+      if ((IMG[q] >> 24u) < 128u) { continue; }
+      sum += (DZ[q] - (1.0 - PX[2u * q].x) * P) / P; N++;
+    }
+  }
+  if (N == 0u) { return; }
+  atomicAdd(&CNT[6], 1u);
+  let R = sum / f32(N); let t = max(u.x0.w, u.x2.x / P); let a = abs(R);
+  if (a <= t) { return; }
+  atomicAdd(&CNT[5], 1u);
+  DG[c] = vec2<f32>(u.x0.z * sign(R) * min(1.0, (a - t) / t), P);
+}
+`;
+
 const UPDATE = PRELUDE + /* wgsl */ `
 @group(0) @binding(0) var<uniform> u: U;
 @group(0) @binding(1) var<storage, read_write> S: array<vec4<f32>>;
@@ -1026,6 +1122,8 @@ const UPDATE = PRELUDE + /* wgsl */ `
 @group(0) @binding(4) var<storage, read> G: array<u32>;
 @group(0) @binding(5) var<storage, read_write> ST: array<vec2<f32>>;
 @group(0) @binding(6) var<storage, read_write> GR: array<vec4<f32>>;
+@group(0) @binding(7) var<storage, read_write> SH: array<vec4<f32>>;  // the angle term (3 a splat)
+@group(0) @binding(8) var<storage, read_write> SHM: array<vec4<f32>>; // its Adam state (6 a splat)
 
 // the 2D gradient sums (64-bit fixed point: low, high word) as numbers
 fn get64(i: u32) -> f32 {
@@ -1054,7 +1152,8 @@ fn update(@builtin(global_invocation_id) gid: vec3<u32>) {
   let p = S[4u * i];
   let dd = p.xyz - u.c.xyz;
   let X = dot(R0, dd); let Y = dot(R1, dd); let Z = dot(R2, dd);
-  let c = cov3(S[4u * i + 1u], S[4u * i + 2u]);
+  let sv = S[4u * i + 1u];
+  let c = cov3(sv, S[4u * i + 2u]);
   let W = f32(u.dim.x); let H = f32(u.dim.y);
   let limx = 1.3 * (W / 2.0 / f); let limy = 1.3 * (H / 2.0 / f);
   let cxz = clamp(X / Z, -limx, limx); let cyz = clamp(Y / Z, -limy, limy);
@@ -1062,12 +1161,20 @@ fn update(@builtin(global_invocation_id) gid: vec3<u32>) {
   let T0 = (f / Z) * R0 - (f * cxz / Z) * R2;
   let T1 = (f / Z) * R1 - (f * cyz / Z) * R2;
   let P0 = mt(c, T0); let P1 = mt(c, T1);
-  let a = dot(P0, P0) + LOWPASS; let b = dot(P0, P1); let cc = dot(P1, P1) + LOWPASS;
+  var s2 = 0.0;
+  if (sv.w > 0.0) { s2 = MIP3 / (sv.w * sv.w); }
+  let a = dot(P0, P0) + s2 * dot(T0, T0) + DILATE; let b = dot(P0, P1) + s2 * dot(T0, T1); let cc = dot(P1, P1) + s2 * dot(T1, T1) + DILATE;
   let det = a * cc - b * b; let d2 = det * det;
   let ga = (-cc * cc * gA + b * cc * gB - b * b * gC) / d2;
   let gb = (2.0 * b * cc * gA - (det + 2.0 * b * b) * gB + 2.0 * a * b * gC) / d2;
   let gc = (-b * b * gA + a * b * gB - a * a * gC) / d2;
-  let ST0 = mm(c, P0); let ST1 = mm(c, P1);
+  // the opacity drawn: sigmoid × k, k the 3D filter's factor (splat.js projectBackward; dL/d ln k
+  // with the sizes below)
+  let sg = 1.0 / (1.0 + exp(-p.w));
+  let k = sqrt(k3of(c.e, s2));
+  let gop = get64(20u * i + 10u);
+  let gk = gop * sg * k;
+  let ST0 = mm(c, P0) + s2 * T0; let ST1 = mm(c, P1) + s2 * T1;
   let gT0 = 2.0 * ga * ST0 + gb * ST1; let gT1 = 2.0 * gc * ST1 + gb * ST0;
   let h0 = 2.0 * ga * P0 + gb * P1; let h1 = gb * P0 + 2.0 * gc * P1;
   let gM0 = T0.x * h0 + T1.x * h1; let gM1 = T0.y * h0 + T1.y * h1; let gM2 = T0.z * h0 + T1.z * h1;
@@ -1078,7 +1185,8 @@ fn update(@builtin(global_invocation_id) gid: vec3<u32>) {
   if (freeX) { gX += gJ02 * (-f / Z2); gZ += gJ02 * (2.0 * f * X / (Z2 * Z)); } else { gZ += gJ02 * (f * cxz / Z2); }
   if (freeY) { gY += gJ12 * (-f / Z2); gZ += gJ12 * (2.0 * f * Y / (Z2 * Z)); } else { gZ += gJ12 * (f * cyz / Z2); }
   let gp = R0 * gX + R1 * gY + R2 * gZ;
-  let gs = c.e * (c.q0 * gM0 + c.q1 * gM1 + c.q2 * gM2);
+  var gs = c.e * (c.q0 * gM0 + c.q1 * gM1 + c.q2 * gM2);
+  if (s2 > 0.0) { gs += gk * s2 / (c.e * c.e + vec3<f32>(s2)); }
   let r0 = gM0 * c.e; let r1 = gM1 * c.e; let r2 = gM2 * c.e;
   let q4 = S[4u * i + 2u];
   var qn = length(q4);
@@ -1091,7 +1199,7 @@ fn update(@builtin(global_invocation_id) gid: vec3<u32>) {
   let gz = 2.0 * (-2.0 * qz * r0.x - qw * r0.y + qx * r0.z + qw * r1.x - 2.0 * qz * r1.y + qy * r1.z + qx * r2.x + qy * r2.y);
   let gq = vec4<f32>(gw, gx, gy, gz);
   let gqn = (gq - q * dot(q, gq)) / qn;
-  let gpo = vec4<f32>(gp, get64(20u * i + 10u));
+  let gpo = vec4<f32>(gp, gop * k * sg * (1.0 - sg));
   let gsz = vec4<f32>(gs, 0.0);
   let gcol = vec4<f32>(get64(20u * i + 12u), get64(20u * i + 14u), get64(20u * i + 16u), 0.0);
   // (for growing: the 2D position gradient's size; AbsGS: the sum of each pixel's share's size, so
@@ -1107,11 +1215,41 @@ fn update(@builtin(global_invocation_id) gid: vec3<u32>) {
   adam(4u * i + 1u, gsz, vec4<f32>(u.lr0.z, u.lr0.z, u.lr0.z, 0.0));
   adam(4u * i + 2u, gqn, vec4<f32>(u.lr0.w));
   adam(4u * i + 3u, gcol, vec4<f32>(u.lr1.x, u.lr1.x, u.lr1.x, 0.0));
+  // the angle term (flag 32): its gradient the colour's × its basis less the splat's mean of it (the
+  // direction held; splat.js), a twentieth the colour's rate (as the paper's). The means (w; flag 128,
+  // from the start: settled by the time the term is learned) move a fiftieth of the way to this
+  // photo's each time it sees the splat.
+  if ((u.cnt.z & 160u) != 0u) {
+    let y = shY(p.xyz, u.c.xyz);
+    for (var k = 0u; k < 3u; k++) {
+      let j = 3u * i + k; var h = SH[j];
+      if ((u.cnt.z & 32u) != 0u) {
+        let gh = vec4<f32>(gcol.xyz * (y[k] - h.w), 0.0);
+        let m = 0.9 * SHM[2u * j] + 0.1 * gh;
+        let v = 0.999 * SHM[2u * j + 1u] + 0.001 * gh * gh;
+        SHM[2u * j] = m; SHM[2u * j + 1u] = v;
+        h = vec4<f32>(h.xyz - (u.lr1.x / 20.0) * (m.xyz / u.lr1.y) / (sqrt(v.xyz / u.lr1.z) + 1e-15), h.w);
+      }
+      if ((u.cnt.z & 128u) != 0u) { h.w += 0.02 * (y[k] - h.w); }
+      SH[j] = h;
+    }
+  }
+  var sz = S[4u * i + 1u];
+  // no needles: the longest size at most the stretch (x0.y, its log) times the middle one (a flat
+  // disc keeps its thinness: only a splat long one way and thin the other two is cut short)
+  if (u.x0.y > 0.0) {
+    let mx = max(sz.x, max(sz.y, sz.z)); let mn = min(sz.x, min(sz.y, sz.z)); let md = sz.x + sz.y + sz.z - mx - mn;
+    let top = md + u.x0.y;
+    if (mx > top) { if (sz.x == mx) { sz.x = top; } else if (sz.y == mx) { sz.y = top; } else { sz.z = top; } }
+  }
+  // the 3D filter's ν: the most pixels a metre any photo has given it (at the photos' full size)
+  if ((u.cnt.z & 8u) != 0u) { sz.w = max(sz.w, f * u.x0.x / Z); }
+  S[4u * i + 1u] = sz;
 }
 `;
 
 /** The shaders (for checking them with other compilers). */
-export const WGSL = { PROJECT, LIST, RADIX, SCAN, RANGES, SHRINK, RASTER, RASTER2, RASTER3, RASTER4, SSIM, EXPO, UPDATE };
+export const WGSL = { PROJECT, LIST, RADIX, SCAN, RANGES, SHRINK, RASTER, RASTER1, RASTER2, RASTER3, RASTER4, SSIM, EXPO, DEPTH, UPDATE };
 
 const STOR = () => GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC;
 
@@ -1164,17 +1302,23 @@ const passes = (count) => { const p = Math.ceil(Math.max(1, Math.ceil(Math.log2(
  * img: Uint32Array (RGBA8 per pixel, alpha 255 where the scene is, 0 elsewhere) }].
  */
 export class SplatGPU {
-  static async create(views, { bg = 0, backward = null, raster = 'shared', sort = 'gpu', maxN = Infinity, ssim = true, absgs = false, exposure = true, errGrow = false } = {}) {
+  static async create(views, { bg = 0, backward = null, raster = 'shared', sort = 'gpu', maxN = Infinity, ssim = true, absgs = false, exposure = true, errGrow = false, mip3 = false, stretch = 0, depth = null, sh = false } = {}) {
     const device = await gpuDevice();
     const g = new SplatGPU();
     g.device = device; g.views = views; g.bg = bg;
     // the programs first, one at a time (each checked: a refusal names the step and the reason)
-    g.raster = raster; g.sortMode = sort; g.maxN = maxN; g.ssim = ssim; g.absgs = absgs; g.exposure = exposure; g.errGrow = errGrow;
+    g.raster = raster; g.sortMode = sort; g.maxN = maxN; g.ssim = ssim; g.absgs = absgs; g.exposure = exposure; g.errGrow = errGrow; g.mip3 = mip3; g.stretch = stretch;
+    // the angle term (sh: its buffers, and each splat's mean direction kept from the start; shOn: the
+    // term used and learned, from when the trainer says)
+    g.sh = !!sh; g.shOn = false;
+    // the depth guide (depth: { grids: per view { d, gw, gh, B } (depthPriors), tau, tolM }): all the
+    // views' targets in one buffer, each view's start
+    g.depth = depth && depth.grids?.some((p) => p && p.d.some((x) => x > 0)) ? depth : null;
     const maxPix = Math.max(...views.map((v) => v.cam.w * v.cam.h)), maxTiles = Math.max(...views.map((v) => Math.ceil(v.cam.w / TILE) * Math.ceil(v.cam.h / TILE)));
     if (maxTiles >= 2 ** 24) { const e = new Error(`Gaussian splats: the photos are too large (${maxTiles} tiles of ${TILE} px)`); e.fatal = true; throw e; }
     const want = [['project', PROJECT], ['sortCount', RADIX], ['sortScatter', RADIX], ['scanReduce', SCAN], ['scanTop', SCAN], ['scanDown', SCAN],
       ['gather', LIST], ['emit', LIST], ['setup', LIST], ['ranges', RANGES], ['shrink', SHRINK], ['forward', raster === 'simple' ? RASTER3 : RASTER], ['update', UPDATE],
-      ...(ssim ? [['ssimA', SSIM], ['ssimB', SSIM]] : []), ...(exposure ? [['expoGrad', EXPO], ['expoUpdate', EXPO]] : [])];
+      ...(ssim ? [['ssimA', SSIM], ['ssimB', SSIM]] : []), ...(exposure ? [['expoGrad', EXPO], ['expoUpdate', EXPO]] : []), ...(g.depth ? [['depthGrad', DEPTH]] : [])];
     g.p = {};
     const bad = [];
     for (const [entry, code] of want) {
@@ -1185,7 +1329,7 @@ export class SplatGPU {
     const sg = device.features?.has('subgroups') ? ['subgroup'] : [];
     const kinds = raster === 'simple' ? ['simple'] : backward ? [backward] : [...sg, 'atomic', 'reduce'], why = [];
     for (const kind of kinds) {
-      try { g.p.backward = await pipelineChecked(device, { subgroup: RASTER4, atomic: RASTER, reduce: RASTER2, simple: RASTER3 }[kind], 'backward'); g.backwardKind = kind; break; } catch (e) { why.push(e.message); }
+      try { g.p.backward = await pipelineChecked(device, { subgroup: RASTER4, atomic: RASTER1, reduce: RASTER2, simple: RASTER3 }[kind], 'backward'); g.backwardKind = kind; break; } catch (e) { why.push(e.message); }
     }
     if (!g.p.backward) bad.push(...why);
     if (bad.length) { const e = new Error(`Gaussian splats: ${bad.join('; ')}`); e.fatal = !device.isLost; throw e; }
@@ -1193,6 +1337,21 @@ export class SplatGPU {
     g.img = device.createBuffer({ size: Math.max(16, maxPix * 4), usage: STOR() });
     g.imgView = -1;
     g.px = device.createBuffer({ size: maxPix * 32, usage: STOR() });
+    if (g.depth) {
+      const grids = g.depth.grids, at = [];
+      let total = 0;
+      for (const p of grids) { at.push(total); total += p ? p.d.length : 0; }
+      const all = new Float32Array(Math.max(4, total));
+      grids.forEach((p, i) => p && all.set(p.d, at[i]));
+      g.depthAt = at;
+      g.prior = device.createBuffer({ size: all.byteLength, usage: STOR() | GPUBufferUsage.COPY_DST });
+      device.queue.writeBuffer(g.prior, 0, all);
+      g.dz = device.createBuffer({ size: maxPix * 4, usage: STOR() });
+      g.dg = device.createBuffer({ size: Math.max(16, Math.max(...grids.map((p) => (p ? p.d.length : 0))) * 8), usage: STOR() });
+    } else g.dz = g.dg = device.createBuffer({ size: 16, usage: STOR() });
+    g.depthStats = { guided: 0, pulled: 0 };
+    // (stand-ins without it: two, as a step may not write one buffer through two bindings)
+    g.noSH = device.createBuffer({ size: 16, usage: STOR() }); g.noSHM = device.createBuffer({ size: 16, usage: STOR() });
     if (ssim) g.sm = device.createBuffer({ size: maxPix * 20, usage: STOR() });
     // each photo's exposure (none to start with), and a step's gradients by it
     g.ex = device.createBuffer({ size: Math.max(1, views.length) * 96, usage: STOR() });
@@ -1204,7 +1363,7 @@ export class SplatGPU {
     // 3 the tile sort (the GPU's own), 4 its counts) and the GPU's own dispatches' sizes
     g.info = device.createBuffer({ size: 5 * SLOT, usage: STOR() });
     g.ind = device.createBuffer({ size: 64, usage: STOR() | GPUBufferUsage.INDIRECT });
-    g.u = device.createBuffer({ size: 128, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    g.u = device.createBuffer({ size: 176, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     g.rp = [0, 8, 16, 24].map((shift) => {
       const b = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
       device.queue.writeBuffer(b, 0, Uint32Array.of(shift, 0, 0, 0));
@@ -1219,11 +1378,14 @@ export class SplatGPU {
     return g;
   }
 
-  /** The splats (S: SF floats each) and their Adam state (A: 2·SF each, zeros when null). */
-  setSplats(S, n, A = null) {
+  /**
+   * The splats (S: SF floats each) and their Adam state (A: 2·SF each, zeros when null); with the
+   * angle term (sh), its values (H: HF each) and Adam state (HA: 2·HF each), zeros when null.
+   */
+  setSplats(S, n, A = null, H = null, HA = null) {
     const d = this.device;
     if (n > this.ncap) {
-      for (const b of [this.S, this.M, this.PJ, this.TL, this.G, this.ST, this.GR, this.DK, this.DV, this.DK2, this.DV2, this.OFF]) b?.destroy();
+      for (const b of [this.S, this.M, this.PJ, this.TL, this.G, this.ST, this.GR, this.DK, this.DV, this.DK2, this.DV2, this.OFF, this.SHB, this.SHM]) b?.destroy();
       // (room to grow, but never past the most there can be)
       const c = Math.min(Math.ceil(n * 1.3), Math.max(n, this.maxN || Infinity)) + 1024;
       this.ncap = c;
@@ -1234,6 +1396,7 @@ export class SplatGPU {
       this.G = d.createBuffer({ size: c * 80, usage: STOR() });
       this.ST = d.createBuffer({ size: c * 8, usage: STOR() });
       for (const k of ['DK', 'DV', 'DK2', 'DV2', 'OFF']) this[k] = d.createBuffer({ size: c * 4, usage: STOR() });
+      if (this.sh) { this.SHB = d.createBuffer({ size: c * HF * 4, usage: STOR() }); this.SHM = d.createBuffer({ size: c * HF * 8, usage: STOR() }); }
       this.GR = null; // (the gradients kept: only when a step asks, mode 1)
       this.binds = null;
       this.scratch();
@@ -1244,6 +1407,11 @@ export class SplatGPU {
     d.queue.writeBuffer(this.S, 0, S.buffer, S.byteOffset, n * SF * 4);
     const M = A || new Float32Array(2 * SF * n);
     d.queue.writeBuffer(this.M, 0, M.buffer, M.byteOffset, n * SF * 8);
+    if (this.sh) {
+      const h = H || new Float32Array(HF * n), hm = HA || new Float32Array(2 * HF * n);
+      d.queue.writeBuffer(this.SHB, 0, h.buffer, h.byteOffset, n * HF * 4);
+      d.queue.writeBuffer(this.SHM, 0, hm.buffer, hm.byteOffset, n * HF * 8);
+    }
     // the depth sort's and the splats' places' sizes
     const blocks = Math.ceil(n / BLOCK);
     d.queue.writeBuffer(this.info, 0, Uint32Array.of(n, blocks, 0, 0));
@@ -1287,7 +1455,7 @@ export class SplatGPU {
     const way = (a, b) => [a, b, a, b].map((_, k) => (k & 1 ? [...b, ...a] : [...a, ...b]));
     const depth = way([this.DK, this.DV], [this.DK2, this.DV2]), tile = way([this.K, this.V], [this.K2, this.V2]);
     this.binds = {
-      project: B(p.project, [this.u, this.S, this.PJ, this.TL, this.DK, this.DV]),
+      project: B(p.project, [this.u, this.S, this.PJ, this.TL, this.DK, this.DV, this.SHB || this.noSH]),
       depth: depth.map((bufs, k) => radix(slot(0), k, bufs)), depthScan: scan(slot(1), this.H),
       gather: B(p.gather, { 0: this.u, 1: this.TL, 2: this.DV, 3: this.OFF }), offScan: scan(slot(2), this.OFF),
       setup: B(p.setup, { 0: this.u, 1: this.TL, 2: this.DV, 3: this.OFF, 6: this.cnt, 7: this.info, 8: this.ind }),
@@ -1296,11 +1464,12 @@ export class SplatGPU {
       ranges: B(p.ranges, [slot(3), this.K, this.rg]),
       // (the photo whole in the pixels' buffer first: free before the drawing)
       shrink: B(p.shrink, [this.shU, this.px, this.img]),
-      forward: B(p.forward, { 0: this.u, 1: this.PJ, 2: this.V, 3: this.rg, 4: this.img, 5: this.px, 6: this.cnt, 8: this.ex }),
+      forward: B(p.forward, { 0: this.u, 1: this.PJ, 2: this.V, 3: this.rg, 4: this.img, 5: this.px, 6: this.cnt, 8: this.ex, 9: this.dz }),
+      depthGrad: this.depth && B(p.depthGrad, { 0: this.u, 1: this.img, 2: this.px, 3: this.dz, 4: this.prior, 5: this.dg, 6: this.cnt }),
       expoGrad: this.exposure && B(p.expoGrad, { 0: this.u, 1: this.px, 2: this.ex, 3: this.eg }), expoUpdate: this.exposure && B(p.expoUpdate, { 0: this.u, 2: this.ex, 3: this.eg }),
       ssimA: this.ssim && B(p.ssimA, [this.u, this.img, this.px, this.sm]), ssimB: this.ssim && B(p.ssimB, [this.u, this.img, this.px, this.sm]),
-      backward: B(p.backward, { 0: this.u, 1: this.PJ, 2: this.V, 3: this.rg, 4: this.img, 5: this.px, 7: this.G }),
-      update: B(p.update, [this.u, this.S, this.M, this.PJ, this.G, this.ST, this.GR || (this.noGR ||= d.createBuffer({ size: 64, usage: STOR() }))]),
+      backward: B(p.backward, { 0: this.u, 1: this.PJ, 2: this.V, 3: this.rg, 4: this.img, 5: this.px, 7: this.G, 10: this.dg }),
+      update: B(p.update, [this.u, this.S, this.M, this.PJ, this.G, this.ST, this.GR || (this.noGR ||= d.createBuffer({ size: 64, usage: STOR() })), this.SHB || this.noSH, this.SHM || this.noSHM]),
     };
     return this.binds;
   }
@@ -1315,12 +1484,18 @@ export class SplatGPU {
     return s;
   }
 
-  writeUniform(v, { t = 1, lr = null, mode = 0, k = 1 }) {
-    const cam = this.camAt(v, k), R = cam.R, b = new ArrayBuffer(128), f = new Float32Array(b), u = new Uint32Array(b);
+  writeUniform(v, { t = 1, lr = null, mode = 0, k = 1, dw = 0 }) {
+    const cam = this.camAt(v, k), R = cam.R, b = new ArrayBuffer(176), f = new Float32Array(b), u = new Uint32Array(b);
     f.set([R[0], R[1], R[2], cam.f, R[3], R[4], R[5], cam.cx, R[6], R[7], R[8], cam.cy, cam.C[0], cam.C[1], cam.C[2], this.bg]);
-    u.set([cam.w, cam.h, Math.ceil(cam.w / TILE), Math.ceil(cam.h / TILE), this.n, this.cap, (this.absgs ? 1 : 0) | (this.exposure ? 2 : 0) | (this.errGrow ? 4 : 0), v], 16);
+    // (the depth guide this step: training, a weight, and targets for this photo)
+    const grid = this.depth && mode <= 1 && dw > 0 ? this.depth.grids[v] : null;
+    u.set([cam.w, cam.h, Math.ceil(cam.w / TILE), Math.ceil(cam.h / TILE), this.n, this.cap, (this.absgs ? 1 : 0) | (this.exposure ? 2 : 0) | (this.errGrow ? 4 : 0) | (this.mip3 ? 8 : 0) | (grid ? 16 : 0) | (this.shOn ? 32 : 0) | (this.viewFit ? 64 : 0) | (this.sh ? 128 : 0), v], 16);
     const L = lr || new Float32Array(SF);
     f.set([L[0], L[3], L[4], L[8], L[12], 1 - 0.9 ** t, 1 - 0.999 ** t, mode], 24);
+    f.set([k, this.stretch > 1 ? Math.log(this.stretch) : 0, grid ? dw : 0, grid ? this.depth.tau ?? 0.01 : 0], 32);
+    if (grid) { u.set([this.depthAt[v], grid.gw, grid.gh, grid.B], 36); f.set([this.depth.tolM || 0], 40); }
+    f[41] = this.viewFit ? +this.viewFit : 0;
+    this.depthOn = !!grid;
     this.device.queue.writeBuffer(this.u, 0, b);
   }
 
@@ -1331,7 +1506,7 @@ export class SplatGPU {
    * length stays on the GPU (its own dispatches sized from it): a step is sent and the next made
    * while the GPU works, two at most ahead.
    */
-  async step(v, { t = 1, lr = null, mode = 0, time = null, scale = 1 } = {}) {
+  async step(v, { t = 1, lr = null, mode = 0, time = null, scale = 1, dw = 0 } = {}) {
     const d = this.device, { img } = this.views[v], n = this.n, ks = scale > 1 ? scale : 1, cam = this.camAt(v, ks), full = this.views[v].cam;
     // timed (time: { gpu: { stage: ms } } to add to): by the GPU's timestamps, else each part waited for
     const qs = time && this.qs, labels = [];
@@ -1361,7 +1536,7 @@ export class SplatGPU {
       if (ks > 1) d.queue.writeBuffer(this.shU, 0, Uint32Array.of(full.w, full.h, ks, cam.w));
       this.imgView = `${v}|${ks}`;
     }
-    this.writeUniform(v, { t, lr, mode, k: ks });
+    this.writeUniform(v, { t, lr, mode, k: ks, dw });
     // watched steps (each try's first; a careful try's first three): each part waited for, so a
     // part the GPU fails on is named, and the sort checked. Careful: each part a GPU job of its own
     const watch = this.watch > 0;
@@ -1417,11 +1592,13 @@ export class SplatGPU {
       if (!parted) send();
       const total = new Uint32Array(await this.probe(watch ? 'listing the splats by tile' : null, 'total'))[0];
       this.lastTotal = total;
+      const fresh = !this.ratio[ks];
       this.noteLength(total, ks);
       // (room for this photo's list and a third more, and for the longest list a splat has had at
-      // this size: the photo that sees the most of the scene has the longest)
-      if (!this.sized && this.ensureEntries(Math.ceil(Math.max(total * 1.3, (this.ratio[ks] || 0) * n * 1.1)))) {
-        this.writeUniform(v, { t, lr, mode, k: ks });
+      // this size: the photo that sees the most of the scene has the longest. At a size not drawn at
+      // yet, three fifths more, till the counts read every 25 steps show the longest)
+      if (!this.sized && this.ensureEntries(Math.ceil(Math.max(total * (fresh ? 1.6 : 1.3), (this.ratio[ks] || 0) * n * 1.1)))) {
+        this.writeUniform(v, { t, lr, mode, k: ks, dw });
         B = this.bindings();
         enc.clearBuffer(this.cnt, 12, 8);
         await part('listing the splats by tile', (p) => run(p, this.p.setup, B.setup, [1, 1]), 'listing');
@@ -1459,6 +1636,7 @@ export class SplatGPU {
     if (mode < 2 && this.ssim) await part('comparing', (p) => { run(p, this.p.ssimA, B.ssimA, [tx, ty]); run(p, this.p.ssimB, B.ssimB, [tx, ty]); }, 'ssim');
     if (mode < 2 && this.exposure) await part('the photo\'s exposure', (p) => run(p, this.p.expoGrad, B.expoGrad, groups(cam.w * cam.h)), 'exposure');
     if (mode === 3) await part('the gradients', (p) => run(p, this.p.backward, B.backward, [tx, ty]), 'gradients');
+    if (this.depthOn) { const gr = this.depth.grids[v]; await part('the depth guide', (p) => run(p, this.p.depthGrad, B.depthGrad, wg2(Math.ceil((gr.gw * gr.gh) / 64))), 'depth'); }
     if (mode < 2) {
       await part('the gradients', (p) => run(p, this.p.backward, B.backward, [tx, ty]), 'gradients');
       await part('the update', (p) => { run(p, this.p.update, B.update, groups(n)); if (this.exposure && mode === 0) run(p, this.p.expoUpdate, B.expoUpdate, [1, 1]); }, 'update');
@@ -1515,12 +1693,13 @@ export class SplatGPU {
     const d = this.device, rb = d.createBuffer({ size: 32, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
     const enc = d.createCommandEncoder();
     enc.copyBufferToBuffer(this.cnt, 0, rb, 0, 32);
-    enc.clearBuffer(this.cnt, 4, 16);
+    enc.clearBuffer(this.cnt, 4, 24);
     d.queue.submit([enc.finish()]);
     return rb.mapAsync(GPUMapMode.READ).then(() => {
       const c = new Uint32Array(rb.getMappedRange().slice(0));
       rb.destroy();
       this.lastTotal = c[0]; this.over += c[4];
+      this.depthStats.pulled += c[5]; this.depthStats.guided += c[6];
       this.noteLength(c[3], this.lastScale || 1);
       if (c[3] > 0.85 * this.cap) this.wantCap = Math.ceil(c[3] * 1.4);
       return c[2] ? c[1] / 64 / (3 * c[2]) : 0;
@@ -1585,12 +1764,13 @@ export class SplatGPU {
     return {
       S: new Float32Array(await readBack(d, this.S, n * SF * 4, this.rb, 's')), A: new Float32Array(await readBack(d, this.M, n * SF * 8, this.rb, 'm')),
       st: new Float32Array(await readBack(d, this.ST, n * 8, this.rb, 'st')), n,
+      ...(this.sh ? { H: new Float32Array(await readBack(d, this.SHB, n * HF * 4, this.rb, 'h')), HA: new Float32Array(await readBack(d, this.SHM, n * HF * 8, this.rb, 'ha')) } : {}),
     };
   }
 
   destroy() {
     for (const b of [this.S, this.M, this.PJ, this.TL, this.G, this.ST, this.GR, this.noGR, this.DK, this.DV, this.DK2, this.DV2, this.OFF, this.shU,
-      this.K, this.V, this.K2, this.V2, this.H, this.P, this.img, this.px, this.sm, this.ex, this.eg, this.rg, this.cnt, this.info, this.ind, this.u, this.qsBuf, ...(this.rp || [])]) b?.destroy();
+      this.K, this.V, this.K2, this.V2, this.H, this.P, this.img, this.px, this.sm, this.ex, this.eg, this.rg, this.prior, this.dz, this.dg, this.SHB, this.SHM, this.noSH, this.noSHM, this.cnt, this.info, this.ind, this.u, this.qsBuf, ...(this.rp || [])]) b?.destroy();
     this.qs?.destroy();
     this.rb?.clear();
   }
@@ -1631,10 +1811,16 @@ export const PRUNE = { soft: 0.3, softAt: [0.2, 0.3, 0.4], hard: 0.3, hardAt: [0
  * summed sizes of pull, AbsGS: off, as it did no better on views left out in our tests), prune
  * (Speedy-Splat's pruning: PRUNE, or null), errGrow (growth by error, as FastGS: the splats grown
  * are those with the biggest share of the badly drawn pixels, by the weight each has in them,
- * instead of those pulled at most).
- * Returns { S, n, loss, backward, note, timing } (note: how it went on after a try failed, or '').
+ * instead of those pulled at most), mip3 (the 3D filter against aliasing, splat.js: each splat no
+ * sharper than the photos could show it; baked into the splats at the end), stretch (the longest of
+ * a splat's sizes at most this many times the middle one: no needles; 0 for no limit), depth (the
+ * depth guide, splat.js: { grids: each view's targets from depthPriors, weight, tau, tolM (the
+ * tolerance, relative and in metres) }, or null; timing.depth counts its blocks), sh (the angle
+ * term, degree-1 harmonics: colours that change with the direction they are seen from, learned from
+ * shFrom of the way; returned as H, HF floats a splat).
+ * Returns { S, H, n, loss, backward, note, timing } (note: how it went on after a try failed, or '').
  */
-export async function trainSplats(views, S0, n0, { steps = 3000, extent = 10, maxN = 1e6, box = null, onProgress = () => {}, rnd = Math.random, bg = 0, waits = [1000, 3000, 6000, 10000], careful = false, backward = null, raster = 'shared', sort = 'gpu', ssim = true, absgs = false, coarse = true, coarseMin = 320, exposure = true, prune = null, errGrow = false } = {}) {
+export async function trainSplats(views, S0, n0, { steps = 3000, extent = 10, maxN = 1e6, box = null, onProgress = () => {}, rnd = Math.random, bg = 0, waits = [1000, 3000, 6000, 10000], careful = false, backward = null, raster = 'shared', sort = 'gpu', ssim = true, absgs = false, coarse = true, coarseMin = 320, exposure = true, prune = null, errGrow = false, mip3 = true, stretch = 10, depth = null, sh = false, shFrom = 0.3 } = {}) {
   const lr0 = learningRates(extent), lr = Float32Array.from(lr0), until = Math.floor(0.6 * steps);
   // Speedy-Splat's pruning (prune: PRUNE, or null for none): at each step of the schedule (a
   // fraction of the steps, to the nearest 100th step), each splat scored over the views (48 at most,
@@ -1646,6 +1832,9 @@ export async function trainSplats(views, S0, n0, { steps = 3000, extent = 10, ma
   // coarse to fine (as DashGaussian): the photos 4 times smaller for the first tenth, twice till 35%,
   // whole after (never under coarseMin px across): the early steps, which learn the broad shapes, cheaper
   const side = Math.max(...views.map((v) => Math.max(v.cam.w, v.cam.h)));
+  // the depth guide (depth: { grids, weight, tau, tolM }; see SplatGPU.create): its weight whole while
+  // the splats grow, then fading to a quarter by the end (the photos' fine detail last word)
+  const depthAt = (t) => (!depth ? 0 : (depth.weight ?? 0.5) * (t <= until ? 1 : 1 - (0.75 * (t - until)) / Math.max(1, steps - until)));
   const scaleAt = (t) => { let k = !coarse ? 1 : t <= 0.1 * steps ? 4 : t <= 0.35 * steps ? 2 : 1; while (k > 1 && side / k < coarseMin) k /= 2; return k; };
   let saved = { S: S0, A: null, n: n0, t: 0 }, last = { loss: 0, n: n0 }, tries = 0, savedAt = performance.now();
   // where the time goes (see timingText): GPU stages on sampled steps, waits, the work every 100 steps
@@ -1659,11 +1848,11 @@ export async function trainSplats(views, S0, n0, { steps = 3000, extent = 10, ma
     const from = saved.t;
     try {
       const c00 = performance.now();
-      g = await SplatGPU.create(views, { bg, backward: how.backward, raster: how.raster, sort: how.sort, maxN, ssim, absgs, exposure, errGrow });
+      g = await SplatGPU.create(views, { bg, backward: how.backward, raster: how.raster, sort: how.sort, maxN, ssim, absgs, exposure, errGrow, mip3, stretch, depth, sh });
       g.careful = how.careful; g.watch = how.careful ? 3 : 1;
       const backward = g.backwardKind;
       return await guarded(g.device, async () => {
-        g.setSplats(saved.S, saved.n, saved.A);
+        g.setSplats(saved.S, saved.n, saved.A, saved.H, saved.HA);
         timing.setup += performance.now() - c00;
         let order = [], lossP = null;
         for (let t = saved.t + 1; t <= steps; t++) {
@@ -1680,7 +1869,9 @@ export async function trainSplats(views, S0, n0, { steps = 3000, extent = 10, ma
           // (every 20th step timed: by the GPU's timestamps, else every 50th, each part waited for)
           const timed = !(g.watch > 0) && t % (g.qs ? 20 : 50) === 7;
           if (timed) { timing.sampled++; timing.how = g.qs ? 'timestamps' : 'waits'; }
-          await g.step(v, { t, lr, time: timed ? timing : null, scale: scaleAt(t) });
+          // (the angle term from shFrom of the way: the broad colours first)
+          g.shOn = sh && t > shFrom * steps;
+          await g.step(v, { t, lr, time: timed ? timing : null, scale: scaleAt(t), dw: depthAt(t) });
           if (t % 25 === 0 || t === steps) {
             // (read when the GPU gets there: the page goes on sending steps)
             const at = t, n = g.n;
@@ -1703,7 +1894,7 @@ export async function trainSplats(views, S0, n0, { steps = 3000, extent = 10, ma
             }
             c0 = performance.now();
             const s = await g.splats();
-            let { S, A, n } = s;
+            let { S, A, n, H, HA } = s;
             timing.back[0] += performance.now() - c0; timing.back[1]++;
             if (grow || cut) {
               c0 = performance.now();
@@ -1714,14 +1905,14 @@ export async function trainSplats(views, S0, n0, { steps = 3000, extent = 10, ma
               // (while growing, as many again grown as were pruned: the weakest swapped for new ones
               // where the photos pull, as the paper's growth, which grows wherever they pull, would)
               const more = grow ? Math.max(1000, Math.floor(0.15 * n)) + (prune?.regrow === false ? 0 : gone) : 0;
-              const D = densify(S, A, n, mean, { grow: more, small: 0.01 * extent, big: 0.1 * extent, box, maxN, rnd, drop });
+              const D = densify(S, A, n, mean, { grow: more, small: 0.01 * extent, big: 0.1 * extent, box, maxN, rnd, drop, H, HA });
               timing.pruned += gone;
-              ({ S, A, n } = D);
+              ({ S, A, n, H, HA } = D);
               timing.grow[0] += performance.now() - c0; timing.grow[1]++;
             }
             if (reset) { const lo = logit(0.01); for (let i = 0; i < n; i++) if (S[i * SF + 3] > lo) S[i * SF + 3] = lo; }
-            if (grow || reset || cut) { c0 = performance.now(); g.setSplats(S, n, A); timing.send[0] += performance.now() - c0; timing.send[1]++; }
-            saved = { S, A, n, t };
+            if (grow || reset || cut) { c0 = performance.now(); g.setSplats(S, n, A, H, HA); timing.send[0] += performance.now() - c0; timing.send[1]++; }
+            saved = { S, A, n, t, H, HA };
             savedAt = performance.now();
             tries = 0;
           }
@@ -1732,7 +1923,11 @@ export async function trainSplats(views, S0, n0, { steps = 3000, extent = 10, ma
         const s = await g.splats();
         const h0 = history[0], note = !h0 ? '' : `${h0.sortWrong ? 'the GPU sorted wrongly' : `the GPU stopped${h0.stage ? ` in ${h0.stage}` : ''}`}${history.length > 1 ? ` (${history.length} tries)` : ''}; went on ${way({ ...how, kind: backward })}`;
         timing.ms = performance.now() - t00; timing.over = (timing.over || 0) + g.over;
-        return { S: s.S, n: s.n, loss: last.loss, backward, note, timing };
+        if (g.depth) { let a = 0, b = 0; for (const p of g.depth.grids) { b += p.d.length; for (const x of p.d) if (x > 0) a++; } timing.depth = { ...g.depthStats, share: b ? a / b : 0 }; }
+        // (the 3D filter baked in: standard splats, drawn the same with no filter)
+        // (and the angle term's mean directions: standard splats)
+        if (s.H) bakeSH(s.S, s.H, s.n);
+        return { S: bakeFilter(s.S, s.n), H: s.H || null, n: s.n, loss: last.loss, backward, note, timing };
       });
     } catch (e) {
       if (e.fatal) throw e;

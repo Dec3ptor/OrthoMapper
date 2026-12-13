@@ -7,7 +7,7 @@
 // software GPU (Chrome with graphics acceleration off, or a headless browser) starts that way.
 import { hasWebGPU } from './gpu.js';
 import { model3D, modelPoints, modelSurface, resolveMethod, splatModel, DETAIL } from './model3d.js';
-import { SF, quatRot, sigmoid, depthOrder } from './splat.js';
+import { SF, SH1, HF, quatRot, sigmoid, depthOrder } from './splat.js';
 import { heightFn, quantile } from './surface.js';
 import { RAMPS } from './measure.js';
 
@@ -87,14 +87,16 @@ struct PO { @builtin(position) p: vec4f, @location(0) c: vec3f, @location(1) q: 
 `;
 
 // Gaussian splats (splat.js): each a quad over its 2D Gaussian (along the axes of its covariance as
-// seen from here, the same projection as in training), furthest first, blended over what is behind.
+// seen from here, the same projection and blur as in training, faded from further than the photos
+// saw it; the 3D filter is baked into the splats), furthest first, blended over what is behind.
 // The quad reaches only as far as the splat still shows (its opacity × the Gaussian ≥ 1/255: 3σ
 // for an opaque one, less for a faint one), so faint splats cost fewer pixels; 4 corners each.
 const SPLAT_SHADER = /* wgsl */ `
-struct U { vp: mat4x4f, view: mat4x4f, px: vec4f }; // px: focal (px), viewport w, h
+struct U { vp: mat4x4f, view: mat4x4f, px: vec4f }; // px: focal (px), viewport w, h, 1 with the angle term
 @group(0) @binding(0) var<uniform> u: U;
-@group(0) @binding(1) var<storage, read> sp: array<vec4f>; // centre + opacity, Σ (xx xy xz yy), (yz zz), colour
+@group(0) @binding(1) var<storage, read> sp: array<vec4f>; // centre + opacity, Σ (xx xy xz yy), (yz zz ν), colour
 @group(0) @binding(2) var<storage, read> ord: array<u32>;
+@group(0) @binding(3) var<storage, read> sh: array<vec4f>; // the angle term (splat.js): 3 (r, g, b, 0) a splat
 struct SO { @builtin(position) p: vec4f, @location(0) c: vec4f, @location(1) q: vec2f };
 @vertex fn vsSplat(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> SO {
   var corner = array<vec2f, 4>(vec2f(-1.0, -1.0), vec2f(1.0, -1.0), vec2f(-1.0, 1.0), vec2f(1.0, 1.0));
@@ -103,9 +105,7 @@ struct SO { @builtin(position) p: vec4f, @location(0) c: vec4f, @location(1) q: 
   var o: SO;
   o.p = vec4f(0.0, 0.0, 2.0, 1.0); o.c = vec4f(0.0); o.q = q;
   let a = sp[4u * i]; let s0 = sp[4u * i + 1u]; let s1 = sp[4u * i + 2u]; let col = sp[4u * i + 3u];
-  // (how many σ it shows to: never past 3, as in training; not at all when fainter than 1/255)
   if (a.w * 255.0 <= 1.0) { return o; }
-  let k = min(3.0, sqrt(2.0 * log(a.w * 255.0)));
   let t = (u.view * vec4f(a.xyz, 1.0)).xyz;
   let d = -t.z;
   if (d < 0.05) { return o; }
@@ -121,7 +121,18 @@ struct SO { @builtin(position) p: vec4f, @location(0) c: vec4f, @location(1) q: 
   let S0 = vec3f(s0.x, s0.y, s0.z); let S1 = vec3f(s0.y, s0.w, s1.x); let S2 = vec3f(s0.z, s1.x, s1.y);
   let ST0 = vec3f(dot(S0, T0), dot(S1, T0), dot(S2, T0));
   let ST1 = vec3f(dot(S0, T1), dot(S1, T1), dot(S2, T1));
-  let A = dot(T0, ST0) + 0.3; let B = dot(T0, ST1); let C = dot(T1, ST1) + 0.3;
+  let A0 = dot(T0, ST0); let B = dot(T0, ST1); let C0 = dot(T1, ST1);
+  // (the 2D blur, as in training: + 0.3 px². From over twice as far as the photos saw it, m times (s1.z:
+  // ν, the photos' pixels a metre there), the opacity × √(det with the blur (2 / m)² as big / det), as
+  // Mip-Splatting's 2D filter: splats finer than a pixel do not add up too bright from far off. From
+  // nearer, as trained: the photos see a splat from up to twice as far as the nearest does)
+  let A = A0 + 0.3; let C = C0 + 0.3;
+  var op = a.w;
+  let m = s1.z * d / f;
+  if (m > 2.0) { let e = 1.2 / (m * m); op *= sqrt(max(0.0, (A0 + e) * (C0 + e) - B * B) / max(1e-12, A * C - B * B)); }
+  // (how many σ it shows to: never past 3, as in training; not at all when fainter than 1/255)
+  if (op * 255.0 <= 1.0) { return o; }
+  let k = min(3.0, sqrt(2.0 * log(op * 255.0)));
   let mid = 0.5 * (A + C); let disc = sqrt(max(0.0, mid * mid - (A * C - B * B)));
   let l1 = mid + disc; let l2 = max(0.1, mid - disc);
   // too big to be useful here (close up): left out
@@ -136,7 +147,15 @@ struct SO { @builtin(position) p: vec4f, @location(0) c: vec4f, @location(1) q: 
   let reach = k * sqrt(l1) / (0.5 * min(u.px.y, u.px.z));
   if (abs(ndc.x) > 1.0 + reach || abs(ndc.y) > 1.0 + reach) { return o; }
   o.p = vec4f(clip.xy + off / (0.5 * u.px.yz) * clip.w, clip.zw);
-  o.c = vec4f(clamp(col.rgb, vec3f(0.0), vec3f(1.0)), a.w);
+  // (its colour as seen from here: with the angle term, along the direction from the eye)
+  var rgb = col.rgb;
+  if (u.px.w > 0.5) {
+    let R = mat3x3f(u.view[0].xyz, u.view[1].xyz, u.view[2].xyz);
+    let dd = normalize(a.xyz + transpose(R) * u.view[3].xyz);
+    let y = ${SH1} * vec3f(-dd.y, dd.z, -dd.x);
+    rgb += sh[3u * i].xyz * y.x + sh[3u * i + 1u].xyz * y.y + sh[3u * i + 2u].xyz * y.z;
+  }
+  o.c = vec4f(clamp(rgb, vec3f(0.0), vec3f(1.0)), op);
   return o;
 }
 @fragment fn fsSplat(i: SO) -> @location(0) vec4f {
@@ -146,7 +165,7 @@ struct SO { @builtin(position) p: vec4f, @location(0) c: vec4f, @location(1) q: 
 }
 `;
 
-/** Splats as the view draws them (SF floats each): centre less origin, opacity, Σ, colour. */
+/** Splats as the view draws them (SF floats each): centre less origin, opacity, Σ, ν (or 0), colour. */
 function splatData(S, n, origin) {
   const D = new Float32Array(SF * n), Rq = new Float64Array(9);
   for (let i = 0; i < n; i++) {
@@ -155,7 +174,7 @@ function splatData(S, n, origin) {
     const e = [Math.exp(S[o + 4]), Math.exp(S[o + 5]), Math.exp(S[o + 6])];
     const M = [0, 1, 2, 3, 4, 5, 6, 7, 8].map((j) => Rq[j] * e[j % 3]);
     const sg = (a, b) => M[3 * a] * M[3 * b] + M[3 * a + 1] * M[3 * b + 1] + M[3 * a + 2] * M[3 * b + 2];
-    D.set([S[o] - origin[0], S[o + 1] - origin[1], S[o + 2], sigmoid(S[o + 3]), sg(0, 0), sg(0, 1), sg(0, 2), sg(1, 1), sg(1, 2), sg(2, 2), 0, 0, S[o + 12], S[o + 13], S[o + 14], 0], o);
+    D.set([S[o] - origin[0], S[o + 1] - origin[1], S[o + 2], sigmoid(S[o + 3]), sg(0, 0), sg(0, 1), sg(0, 2), sg(1, 1), sg(1, 2), sg(2, 2), S[o + 7] < 0 ? -S[o + 7] : 0, 0, S[o + 12], S[o + 13], S[o + 14], 0], o);
   }
   return D;
 }
@@ -272,6 +291,7 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
       { binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: 'uniform' } },
       { binding: 1, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
       { binding: 2, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
+      { binding: 3, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
     ] });
     const over = { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' };
     pipes.splats = dev.createRenderPipeline({
@@ -389,7 +409,9 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
         // (the first order made here, so the first picture is right; the worker's after)
         depthOrder(D, sp.n, v.e, v.fwd, ord, SF, scratch);
         const sb = buffer(D, GPUBufferUsage.STORAGE), ob = buffer(ord, GPUBufferUsage.STORAGE);
-        G.splats = { sb, ob, n: sp.n, D, ord, scratch, key: v.key, loss: sp.loss, sorter: null, busy: false, next: null, spare: null, bind: dev.createBindGroup({ layout: pipes.sLayout, entries: [{ binding: 0, resource: { buffer: sbuf } }, { binding: 1, resource: { buffer: sb } }, { binding: 2, resource: { buffer: ob } }] }) };
+        // (the angle term, where the splats have one: else a stand-in, unread)
+        const hb = buffer(sp.H ? sp.H.subarray(0, HF * sp.n) : new Float32Array(4), GPUBufferUsage.STORAGE);
+        G.splats = { sb, ob, hb, sh: !!sp.H, n: sp.n, D, ord, scratch, key: v.key, loss: sp.loss, sorter: null, busy: false, next: null, spare: null, bind: dev.createBindGroup({ layout: pipes.sLayout, entries: [{ binding: 0, resource: { buffer: sbuf } }, { binding: 1, resource: { buffer: sb } }, { binding: 2, resource: { buffer: ob } }, { binding: 3, resource: { buffer: hb } }] }) };
         startSorter(G.splats);
         if (view.show === 'splats') { describe(); draw(); }
       })
@@ -485,7 +507,7 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
   }
   function dropSplats(Z) {
     if (!Z) return;
-    Z.sb.destroy(); Z.ob.destroy(); Z.sorter?.terminate(); Z.sorter = null;
+    Z.sb.destroy(); Z.ob.destroy(); Z.hb?.destroy(); Z.sorter?.terminate(); Z.sorter = null;
   }
 
   function draw() {
@@ -528,7 +550,7 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
       const v = viewKey();
       if (v.key !== Z.key) sortSplats(Z, v);
       const su = new Float32Array(36);
-      su.set(vp, 0); su.set(lookAt(e, view.target, [0, 0, 1]), 16); su.set([focal, w, h, 0], 32);
+      su.set(vp, 0); su.set(lookAt(e, view.target, [0, 0, 1]), 16); su.set([focal, w, h, Z.sh ? 1 : 0], 32);
       dev.queue.writeBuffer(sbuf, 0, su);
       pass.setPipeline(pipes.splats);
       pass.setBindGroup(0, Z.bind);

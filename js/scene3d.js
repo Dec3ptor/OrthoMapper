@@ -10,7 +10,7 @@
 import { writeZip, readZip } from './zip.js';
 import { LocalFrame, fromUTM, toUTM, utmZone, lonLatToPx } from './geo.js';
 import { readGLB } from './meshio.js';
-import { SF, SH0 } from './splat.js';
+import { SF, SH0, HF, turnSH } from './splat.js';
 import { projectionFor } from './proj.js';
 
 export const SCENE_FORMAT = 'orthomapper-3d-scene';
@@ -26,7 +26,7 @@ const view = (T, u8) => {
 /**
  * A scene to a .om3d file. s: { name, frame: { lat0, lon0, h0 } | null, heights ('takeoff' | 'gcp' |
  * 'file'), kind, mesh?: { pos, uv, idx, nv, nt, bounds, origin, step, tolerance }, texJPEG?
- * (Uint8Array), points?: { pos, col, n, dense, full, cell, origin }, splats?: { S, n }, surface?:
+ * (Uint8Array), points?: { pos, col, n, dense, full, cell, origin }, splats?: { S, n, H? (the angle term) }, surface?:
  * { x0, y0, cell, w, h, z }, ortho?: { jpeg, alpha (Uint8Array w × h, or null), w, h, grid: { x0,
  * y0, x1, y1, n, uv }, name } }. Returns a Blob.
  */
@@ -46,8 +46,9 @@ export async function writeScene(s) {
     files.push({ name: 'points/pos.f32', data: bytesOf(P.pos.subarray(0, 3 * P.n)) }, { name: 'points/col.u8', data: bytesOf(P.col.subarray(0, 4 * P.n)) });
   }
   if (s.splats) {
-    m.splats = { n: s.splats.n, floats: SF, quality: s.splats.quality || null };
+    m.splats = { n: s.splats.n, floats: SF, quality: s.splats.quality || null, sh: !!s.splats.H };
     files.push({ name: 'splats/splats.f32', data: bytesOf(s.splats.S.subarray(0, SF * s.splats.n)) });
+    if (s.splats.H) files.push({ name: 'splats/sh.f32', data: bytesOf(s.splats.H.subarray(0, HF * s.splats.n)) });
   }
   const H = s.surface;
   if (H) {
@@ -86,7 +87,7 @@ export async function readScene(buffer) {
   if (m.points) out.points = { ...m.points, pos: view(Float32Array, z.get('points/pos.f32')), col: view(Uint8Array, z.get('points/col.u8')) };
   if (m.splats) {
     if (m.splats.floats !== SF) throw new Error('These splats were saved in a different layout: reload the page to update the app');
-    out.splats = { n: m.splats.n, S: view(Float32Array, z.get('splats/splats.f32')), quality: m.splats.quality };
+    out.splats = { n: m.splats.n, S: view(Float32Array, z.get('splats/splats.f32')), quality: m.splats.quality, H: (m.splats.sh && view(Float32Array, z.get('splats/sh.f32'))) || null };
   }
   if (m.surface) out.surface = { ...m.surface, z: view(Float32Array, z.get('surface/z.f32')) };
   if (m.ortho) {
@@ -290,10 +291,17 @@ export function readPLYFile(buf, name = 'model', maxPoints = 6e6) {
     const S = new Float32Array(SF * n), at = (k) => cols[k] || null;
     const src = ['x', 'y', 'z', 'opacity', 'scale_0', 'scale_1', 'scale_2', null, 'rot_0', 'rot_1', 'rot_2', 'rot_3', 'f_dc_0', 'f_dc_1', 'f_dc_2'].map((k) => (k ? at(k) : null));
     for (let i = 0; i < n; i++) for (let k = 0; k < 15; k++) if (src[k]) S[SF * i + k] = k >= 12 ? src[k][i] * SH0 + 0.5 : src[k][i];
-    const frame = placeSplats(S, n, notes);
+    // (the angle term: f_rest by colour, the first three of each, degree 1)
+    const rest = vp.filter((p) => /^f_rest_\d+$/.test(p)).length, per = rest / 3;
+    let H = null;
+    if (rest >= 9 && Number.isInteger(per)) {
+      H = new Float32Array(HF * n);
+      for (let ch = 0; ch < 3; ch++) for (let j = 0; j < 3; j++) { const c = at(`f_rest_${ch * per + j}`); if (c) for (let i = 0; i < n; i++) H[HF * i + 4 * j + ch] = c[i]; }
+    }
+    const frame = placeSplats(S, n, notes, H);
     let b = boundsOf(S, n, SF);
     const origin = [Math.round((b[0] + b[2]) / 2), Math.round((b[1] + b[3]) / 2)];
-    return { name, kind: 'splats', frame, heights: frame ? notes.heights : 'file', splats: { S, n }, origin, bounds: b };
+    return { name, kind: 'splats', frame, heights: frame ? notes.heights : 'file', splats: { S, n, H }, origin, bounds: b };
   }
   const hasCol = !!(cols.red && cols.green && cols.blue);
   const colour = (i, out, q) => { out[q] = hasCol ? cols.red[i] : 200; out[q + 1] = hasCol ? cols.green[i] : 200; out[q + 2] = hasCol ? cols.blue[i] : 200; out[q + 3] = 255; };
@@ -329,7 +337,7 @@ function pointsFrom(pos, n, colour, maxN) {
 }
 
 /** Splats from the app's .ply (UTM less an offset, turned to the grid) back to a local frame. */
-function placeSplats(S, n, notes) {
+function placeSplats(S, n, notes, H = null) {
   const proj = notes.epsg ? projectionFor(notes.epsg) : null;
   if (!proj?.inv || proj.geographic) return null;
   const pos = new Float64Array(3 * n);
@@ -343,6 +351,7 @@ function placeSplats(S, n, notes) {
   // a metre east in the grid is (e1 - e0) in the frame: the frame's east is turned by -angle in the grid
   const turn = -Math.atan2(e1[1] - e0[1], e1[0] - e0[0]), lk = -Math.log(Math.hypot(e1[0] - e0[0], e1[1] - e0[1]));
   const cw = Math.cos(-turn / 2), sw = Math.sin(-turn / 2);
+  if (H) H.set(turnSH(H, n, -turn)); // (the angle term turned the same way)
   for (let i = 0; i < n; i++) {
     const o = SF * i;
     S[o] = pos[3 * i]; S[o + 1] = pos[3 * i + 1];

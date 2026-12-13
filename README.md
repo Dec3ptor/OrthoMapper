@@ -345,6 +345,42 @@ not a surface, and nothing new is seen (the side no photo saw stays empty or blu
   smaller, then twice smaller till 35% of the way, then whole (never under 320 px across; the GPU
   makes the smaller photo). The early steps learn the broad shapes and colours, which need no fine
   detail, at a fraction of the cost.
+- No splat sharper than the photos could show it (the 3D filter of Mip-Splatting, Yu et al., CVPR
+  2024): each splat keeps the most pixels a metre any photo gave it, and while training its shape is
+  blurred by a fifth of such a pixel (its opacity lowered to match), so it cannot shrink into a thin
+  needle or a speck that only shows when you look closer than the photos did. When training ends the
+  blur is put into its sizes and opacity, so the file holds standard splats. And no splat is more than
+  10 times as long as its middle size: long thin needles across the scene are a common fault where few
+  photos saw a place. On two test scenes (6 photos, 900 steps, views between the photos scored
+  against the truth), the filter changed views from between the photos by under 0.05 dB, made views
+  from twice as close 0.1 and 0.3 dB better, views from a much lower angle 0.15 dB better on one and
+  0.5 dB worse on the other, and the photos' own views 0.3 to 0.5 dB worse (it keeps the splats from
+  copying each photo's every pixel, as meant); the length limit changed nothing there
+  (it is for the needles real scenes show). Mip-Splatting's 2D filter was tried in training too: on
+  the even scene it made views from twice as far 2.6 dB better, but on the scene with a patch of
+  busy, grass-like detail finer than a pixel it made views between the photos 0.5 dB worse, as no
+  small splat could be wholly opaque. So training keeps the usual 0.3 px² blur, and the 3D view uses
+  the 2D filter only for splats seen from over twice as far as the photos saw them (then the
+  opacity is lowered so that many specks finer than a pixel do not add up too bright): views from
+  about twice as far gained 0.76 dB on the even scene and 0.16 dB on the busy one, and nearer views
+  were unchanged (starting it at the photos' own distance gained more from far off, but cost up to
+  0.9 dB in views like the photos'). It needs each splat's sampling, which the app keeps with the
+  splats it trains (and in saved projects and scenes) but a `.ply` has no place for: splats opened
+  from a `.ply` are drawn as trained.
+- Tried and left off (in the code, not used by any quality yet): a depth guide and colour by angle.
+  The depth guide compares, block by block of each photo, the splats' depth with the surface the
+  points show (only where the points are sure of one, and only fading splats, never moving them).
+  On the test scenes it changed views between the photos by −0.17 to +0.11 dB, a little better
+  where the points lay on plain ground and a little worse where they lay in busy, bumpy detail
+  (there the points' mean depth is not what the photos see first), so it does not earn its place;
+  a check that the points lie on a plane (keeping it off grass and hedges) is in but not yet
+  measured. Colour by angle (degree-1 spherical harmonics, as the original paper's first band) made
+  a scene with shiny surfaces 0.3 dB better between the photos, but a plain scene 0.6 dB worse
+  from a much lower angle: a drone's photos all look down at about the same angle, so that part of
+  the term learns what the colour already holds and tints views from lower down. Measuring the
+  term from each splat's mean direction (as now in the code) should stop that, but is not yet
+  measured either. The 3D view and the `.ply` reader do show colour by angle in splat files from
+  other tools (their first band).
 - *Splats* in the 3D view (and *Gaussian splats quality* by the downloads) sets how sharp they are
   close up: a splat can be no sharper than the photos it learns from, and fine detail needs many
   splats. On a computer *Standard* learns from the photos at 1280 px with 3000 steps and up to
@@ -364,6 +400,10 @@ not a surface, and nothing new is seen (the side no photo saw stays empty or blu
   splat's ellipse is smaller), worked out row of tiles by row, as Speedy-Splat (Hanson et al.,
   2025) does, not in every tile of a square round it: the same picture, from 2 to 3 times fewer
   splat-tile pairs at 1280 to 2800 px, so less to sort and less for each tile to go through. The list's
+  room is sized from its length; when the photos first come at a new size (coarse to fine) it now keeps
+  three fifths more room, not a third, till the counts show the longest: the photo seen first at a
+  size is not always the one that sees the most, and a list past its room leaves its furthest splats
+  out of that step (a phone's Fine run logged 24 such steps). The list's
   length stays on the GPU, which sizes its own later work from it, so the page never waits for it:
   each step is sent while the GPU works on the one before. Where the GPU has subgroups (Chrome
   and Edge 134 on), the gradients are summed across each subgroup's pixels (32 on most PC GPUs)
@@ -397,8 +437,8 @@ not a surface, and nothing new is seen (the side no photo saw stays empty or blu
   with one sample a pixel: soft splats gain nothing from the multisampling the surface uses, which
   would blend each of their many layers four times over.
 - *Gaussian splats* under the exports downloads them as the standard splat `.ply` (as the original
-  paper's code writes it: centre, colour, opacity, sizes and turn; colour only, no view-dependent
-  shading), which splat viewers and editors open (SuperSplat, the Polycam and Luma web viewers,
+  paper's code writes it: centre, colour, opacity, sizes and turn; colour by angle too, as `f_rest`,
+  when the splats have it), which splat viewers and editors open (SuperSplat, the Polycam and Luma web viewers,
   Blender add-ons, PostShot…). Coordinates as for the 3D model: UTM metres less a whole-metre offset
   (noted in the file's comments), z up, so in a viewer that expects y up turn it upright.
 

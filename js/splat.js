@@ -6,19 +6,43 @@
 //
 // This file: the maths in plain JavaScript (the GPU trainer, gpusplat.js, does the same in WGSL and
 // is checked against it), the first splats from the full-3D points, growing and pruning them, and the
-// standard .ply file. A splat is SF floats: [x y z opacity] [log sx, sy, sz, 0] [qw qx qy qz] [r g b 0]
-// (opacity before the sigmoid, sizes in metres before exp, colour 0..1).
+// standard .ply file. A splat is SF floats: [x y z opacity] [log sx, sy, sz, ν] [qw qx qy qz] [r g b 0]
+// (opacity before the sigmoid, sizes in metres before exp, colour 0..1; ν: the most pixels a metre
+// any photo gives it, for the 3D filter below, 0 when not known; −ν once the filter is baked in).
 //
 // Drawing (as in the original paper): each splat's ellipsoid seen from the camera is a 2D Gaussian
 // (its covariance J W Σ Wᵀ Jᵀ, J the projection's derivative there, plus 0.3 px² so none is thinner
-// than a pixel); the picture is cut into 16 × 16 tiles, each splat listed in the tiles its 3σ box
-// touches, nearest first; each pixel takes alpha = min(0.99, opacity · exp(−½ dᵀ Σ⁻¹ d)) from each in
-// turn (skipping those under 1/255) until what light is left drops under 1e−4.
+// than a pixel); the picture is cut into 16 × 16 tiles, each splat listed in the tiles its ellipse
+// reaches, nearest first; each pixel takes alpha = min(0.99, opacity · exp(−½ dᵀ Σ⁻¹ d)) from each in
+// turn (skipping those under 1/255) until what light is left drops under 1e−4. Against aliasing, the
+// 3D filter of Mip-Splatting (Yu et al. 2024): Σ + s² I with s² = 0.2 / ν², the opacity scaled so the
+// splat's total stays the same (√(det before / det after)): no splat sharper than the photos could
+// show it, so no thin, spiky splats when looking closer than the photos did. It is baked into the
+// sizes and opacities when training ends (bakeFilter: standard splats). Mip-Splatting's 2D filter
+// (0.1 px² with the opacity scaled likewise, in place of the 0.3 px²) was tried and left out of
+// training: it kept small splats from being opaque, so busy texture finer than a pixel (grass) came
+// out worse; the 3D view uses it only when looking from further than the photos did (see viewer3d.js).
 
 export const SF = 16; // floats per splat
 export const TILE = 16;
 export const SH0 = 0.28209479177387814; // the 0th spherical harmonic (the .ply's colour)
-const ALPHA_MIN = 1 / 255, ALPHA_MAX = 0.99, T_MIN = 1e-4, LOWPASS = 0.3, NEAR = 0.2;
+// the angle term (degree-1 spherical harmonics): a splat's colour as seen along d (the unit direction
+// from the camera to it) is its colour + Σ_k h_k Y_k(d), Y = SH1 (−d_y, d_z, −d_x) (the paper's code's
+// order); h: HF floats a splat, three (r, g, b, Ȳ_k) by k, kept apart from the splats (H), when used.
+// While training, the term is about the splat's mean direction: h_k (Y_k − Ȳ_k), Ȳ_k the running mean
+// of Y_k over the photos that see it. Else a part all the photos share (a drone's photos all look
+// down at about the same angle) would learn as the colour did, drift, and tint views from elsewhere
+// (from lower down); about the mean, that part is the colour's alone. Baked in at the end (bakeSH):
+// the colour less Σ h_k Ȳ_k, Ȳ 0, so the splats are standard ones.
+export const SH1 = 0.4886025119029199, HF = 12;
+/** The angle term's basis for splat o (SF floats) seen from C: [Y0, Y1, Y2]. */
+export function shBasis(S, o, C) {
+  const dx = S[o] - C[0], dy = S[o + 1] - C[1], dz = S[o + 2] - C[2], L = Math.hypot(dx, dy, dz) || 1;
+  return [(-SH1 * dy) / L, (SH1 * dz) / L, (-SH1 * dx) / L];
+}
+const ALPHA_MIN = 1 / 255, ALPHA_MAX = 0.99, T_MIN = 1e-4, NEAR = 0.2;
+/** The 3D filter's variance at the photos' sampling rate (px²); the 2D blur (px², as the paper's). */
+export const MIP3 = 0.2, DILATE = 0.3;
 
 export const sigmoid = (x) => 1 / (1 + Math.exp(-x));
 export const logit = (p) => Math.log(p / (1 - p));
@@ -53,8 +77,8 @@ export function splatCamera(f, cx, cy, w, h, R, C) { return { f, cx, cy, w, h, R
  * (opacity), rect (its tiles' box x0, y0, x1, y1, end exclusive: the rows y0 to y1, each row's own
  * tiles by ellipseSpan), n }.
  */
-export function projectSplats(S, n, cam) {
-  const P = { u: new Float64Array(n), v: new Float64Array(n), A: new Float64Array(n), B: new Float64Array(n), Cc: new Float64Array(n), depth: new Float64Array(n), radius: new Float64Array(n), a0: new Float64Array(n), rect: new Int32Array(4 * n), n };
+export function projectSplats(S, n, cam, H = null) {
+  const P = { col: new Float64Array(3 * n), u: new Float64Array(n), v: new Float64Array(n), A: new Float64Array(n), B: new Float64Array(n), Cc: new Float64Array(n), depth: new Float64Array(n), radius: new Float64Array(n), a0: new Float64Array(n), rect: new Int32Array(4 * n), n };
   const { f, cx, cy, w, h, R, C } = cam, tx = Math.ceil(w / TILE), ty = Math.ceil(h / TILE);
   const limx = 1.3 * (w / 2 / f), limy = 1.3 * (h / 2 / f), Rq = new Float64Array(9), Sg = new Float64Array(6);
   for (let i = 0; i < n; i++) {
@@ -66,9 +90,9 @@ export function projectSplats(S, n, cam) {
     // T = J R (2 × 3), J = [[f/Z, 0, −f xz/Z], [0, f/Z, −f yz/Z]]
     const T0 = [], T1 = [];
     for (let b = 0; b < 3; b++) { T0[b] = (f / Z) * R[b] - ((f * xz) / Z) * R[6 + b]; T1[b] = (f / Z) * R[3 + b] - ((f * yz) / Z) * R[6 + b]; }
-    const a = quad(T0, Sg, T0) + LOWPASS, bb = quad(T0, Sg, T1), c = quad(T1, Sg, T1) + LOWPASS, det = a * c - bb * bb;
+    const F = filtered(S, o, Sg, T0, T1), a = F.a, bb = F.b, c = F.c, det = F.det;
     if (!(det > 0)) continue;
-    const u = f * (X / Z) + cx, v = f * (Y / Z) + cy, a0 = sigmoid(S[o + 3]);
+    const u = f * (X / Z) + cx, v = f * (Y / Z) + cy, a0 = sigmoid(S[o + 3]) * F.k;
     if (!(a0 >= ALPHA_MIN)) continue;
     // its tiles (as the GPU's: ellipse below), row by row
     const e = ellipseOf(u, v, c / det, -bb / det, a / det, a0), [y0, y1] = ellipseRows(e, ty);
@@ -77,6 +101,9 @@ export function projectSplats(S, n, cam) {
     if (!cnt) continue;
     P.u[i] = u; P.v[i] = v; P.A[i] = c / det; P.B[i] = -bb / det; P.Cc[i] = a / det; P.depth[i] = Z; P.radius[i] = Math.max(e.hx, e.hy); P.a0[i] = a0;
     P.rect[4 * i] = x0; P.rect[4 * i + 1] = y0; P.rect[4 * i + 2] = x1; P.rect[4 * i + 3] = y1;
+    // its colour from here (with the angle term, H)
+    for (let ch = 0; ch < 3; ch++) P.col[3 * i + ch] = S[o + 12 + ch];
+    if (H) { const Y = shBasis(S, o, C); for (let k = 0; k < 3; k++) for (let ch = 0; ch < 3; ch++) P.col[3 * i + ch] += H[HF * i + 4 * k + ch] * (Y[k] - H[HF * i + 4 * k + 3]); }
   }
   return P;
 }
@@ -120,6 +147,16 @@ function cov3(S, o, Rq, Sg) {
   Sg[3] = M[3] * M[3] + M[4] * M[4] + M[5] * M[5]; Sg[4] = M[3] * M[6] + M[4] * M[7] + M[5] * M[8]; Sg[5] = M[6] * M[6] + M[7] * M[7] + M[8] * M[8];
   return M;
 }
+// The 2D covariance (a, b, c) with the 3D filter and the 2D blur, its determinant, the opacity's
+// factor k (the 3D filter's), and s2 (the 3D filter's variance).
+function filtered(S, o, Sg, T0, T1) {
+  const nu = S[o + 7], s2 = nu > 0 ? MIP3 / (nu * nu) : 0;
+  const a = quad(T0, Sg, T0) + s2 * dot3(T0, T0) + DILATE, b = quad(T0, Sg, T1) + s2 * dot3(T0, T1), c = quad(T1, Sg, T1) + s2 * dot3(T1, T1) + DILATE;
+  let k3 = 1;
+  if (s2 > 0) for (let k = 4; k < 7; k++) { const e2 = Math.exp(2 * S[o + k]); k3 *= e2 / (e2 + s2); }
+  return { s2, a, b, c, det: a * c - b * b, k: Math.sqrt(k3) };
+}
+const dot3 = (p, q) => p[0] * q[0] + p[1] * q[1] + p[2] * q[2];
 // pᵀ Σ q for the symmetric Σ in six entries
 function quad(p, s, q) {
   return p[0] * (s[0] * q[0] + s[1] * q[1] + s[2] * q[2]) + p[1] * (s[1] * q[0] + s[3] * q[1] + s[4] * q[2]) + p[2] * (s[2] * q[0] + s[4] * q[1] + s[5] * q[2]);
@@ -143,14 +180,16 @@ export function tileLists(P, cam) {
 
 /**
  * Draw the splats (CPU). Returns { img (rgb, Float32), T (light left), last (how many of the tile's
- * list each pixel went through), P, lists }.
+ * list each pixel went through), dz (Σ weight × depth: the depth guide's), P, lists }. zHeld: each
+ * splat's depth for dz instead of its own (as the guide's gradients take it: held, not moved); H:
+ * the angle term (HF floats a splat), or null.
  */
-export function renderCPU(S, n, cam, bg = [0, 0, 0]) {
-  const P = projectSplats(S, n, cam), { lists, tx } = tileLists(P, cam), { w, h } = cam;
-  const img = new Float64Array(3 * w * h), Tl = new Float64Array(w * h), last = new Int32Array(w * h);
+export function renderCPU(S, n, cam, bg = [0, 0, 0], zHeld = null, H = null) {
+  const P = projectSplats(S, n, cam, H), { lists, tx } = tileLists(P, cam), { w, h } = cam;
+  const img = new Float64Array(3 * w * h), Tl = new Float64Array(w * h), last = new Int32Array(w * h), dz = new Float64Array(w * h);
   for (let py = 0; py < h; py++) for (let px = 0; px < w; px++) {
     const L = lists[Math.floor(py / TILE) * tx + Math.floor(px / TILE)];
-    let T = 1, r = 0, g = 0, b = 0, k = 0, end = 0;
+    let T = 1, r = 0, g = 0, b = 0, k = 0, end = 0, z = 0;
     for (; k < L.length; k++) {
       const i = L[k], dx = P.u[i] - px, dy = P.v[i] - py;
       const power = -0.5 * (P.A[i] * dx * dx + P.Cc[i] * dy * dy) - P.B[i] * dx * dy;
@@ -159,46 +198,163 @@ export function renderCPU(S, n, cam, bg = [0, 0, 0]) {
       if (al < ALPHA_MIN) continue;
       const Tn = T * (1 - al);
       if (Tn < T_MIN) break;
-      const o = i * SF, wgt = al * T;
-      r += S[o + 12] * wgt; g += S[o + 13] * wgt; b += S[o + 14] * wgt;
+      const wgt = al * T;
+      r += P.col[3 * i] * wgt; g += P.col[3 * i + 1] * wgt; b += P.col[3 * i + 2] * wgt; z += (zHeld ? zHeld[i] : P.depth[i]) * wgt;
       T = Tn; end = k + 1;
     }
     const p = py * w + px;
     img[3 * p] = r + T * bg[0]; img[3 * p + 1] = g + T * bg[1]; img[3 * p + 2] = b + T * bg[2];
-    Tl[p] = T; last[p] = end;
+    Tl[p] = T; last[p] = end; dz[p] = z;
   }
-  return { img, T: Tl, last, P, lists };
+  return { img, T: Tl, last, dz, P, lists };
+}
+
+// ---------------- the depth guide ----------------
+//
+// Full 3D's points say where the surface is; the splats learn only from the photos, and with few
+// photos many arrangements match them, some with splats floating off the surface (fuzz in front of
+// things, seen from between the photos). The guide fades such splats, and only them: each photo is
+// cut into blocks (B px), and only where the points show a surface surely (enough of them, none
+// much behind, the nearest on a plane: no edges, no trees, no grass) is the block's mean drawn depth
+// compared with it, past a
+// tolerance (the points' own error). The comparison is through the splats' weights only (a splat's
+// depth is not moved to the surface): a block drawn too near fades its near splats, so fine detail
+// the points missed is left to the photos, and the weight fades late in training.
+
+/**
+ * The guide's targets: for each camera, the depth (m, along its axis) of the surface the points show
+ * in each B × B block of its photo, where they show one surely: the mean of the nearest (those within
+ * 3 spacings and 1% of the nearest), where at least `min` fall, at most a quarter lie further, and
+ * the nearest lie on a plane (their rms off the plane that fits them best, depth against the pixel,
+ * at most `flat` spacings; else 0: no guide there). The plane keeps the guide off bumpy things
+ * (grass, a hedge, gravel): there the points' mean is not the depth the photos see first.
+ * Returns [{ d: Float32Array (gw × gh), gw, gh, B }].
+ */
+export function depthPriors(xyz, n, cams, { B = 16, spacing = 0.1, min = 3, flat = 0.5 } = {}) {
+  const cell = new Int32Array(n), zs = new Float32Array(n), qx = new Float32Array(n), qy = new Float32Array(n);
+  return cams.map(({ f, cx, cy, w, h, R, C }) => {
+    const gw = Math.ceil(w / B), gh = Math.ceil(h / B), N = gw * gh, zmin = new Float32Array(N).fill(Infinity);
+    for (let i = 0; i < n; i++) {
+      cell[i] = -1;
+      const dx = xyz[3 * i] - C[0], dy = xyz[3 * i + 1] - C[1], dz = xyz[3 * i + 2] - C[2];
+      const Z = R[6] * dx + R[7] * dy + R[8] * dz;
+      if (!(Z > NEAR)) continue;
+      // (pixel centres at whole numbers)
+      const px = Math.floor((f * (R[0] * dx + R[1] * dy + R[2] * dz)) / Z + cx + 0.5), py = Math.floor((f * (R[3] * dx + R[4] * dy + R[5] * dz)) / Z + cy + 0.5);
+      if (px < 0 || py < 0 || px >= w || py >= h) continue;
+      const c = Math.floor(py / B) * gw + Math.floor(px / B);
+      cell[i] = c; zs[i] = Z; qx[i] = px % B; qy[i] = py % B;
+      if (Z < zmin[c]) zmin[c] = Z;
+    }
+    // (per block, of the nearest: count, and sums of x, y (px in the block), z (m past the nearest)
+    // and their products, for the plane z = a + b x + c y that fits them best)
+    const all = new Uint32Array(N), front = new Uint32Array(N), sum = new Float64Array(N), M = new Float64Array(9 * N);
+    for (let i = 0; i < n; i++) {
+      const c = cell[i];
+      if (c < 0) continue;
+      all[c]++;
+      if (zs[i] <= zmin[c] * 1.01 + 3 * spacing) {
+        front[c]++; sum[c] += zs[i];
+        const x = qx[i], y = qy[i], z = zs[i] - zmin[c], o = 9 * c;
+        M[o] += x; M[o + 1] += y; M[o + 2] += z; M[o + 3] += x * x; M[o + 4] += x * y; M[o + 5] += y * y; M[o + 6] += x * z; M[o + 7] += y * z; M[o + 8] += z * z;
+      }
+    }
+    const d = new Float32Array(N), lim = (flat * spacing) ** 2;
+    for (let c = 0; c < N; c++) {
+      const k = front[c];
+      if (k < min || 4 * (all[c] - k) > all[c]) continue;
+      // (the spread about the plane: with fewer than 5 points, or all in a line, about their mean)
+      const o = 9 * c, mx = M[o] / k, my = M[o + 1] / k, mz = M[o + 2] / k;
+      const xx = M[o + 3] / k - mx * mx, xy = M[o + 4] / k - mx * my, yy = M[o + 5] / k - my * my, xz = M[o + 6] / k - mx * mz, yz = M[o + 7] / k - my * mz, zz = M[o + 8] / k - mz * mz;
+      const det = xx * yy - xy * xy;
+      let v = zz;
+      if (k >= 5 && det > 1e-6 * (xx + yy + 1e-12) ** 2) { const b = (xz * yy - yz * xy) / det, cc = (yz * xx - xz * xy) / det; v = zz - b * xz - cc * yz; }
+      if (v <= lim) d[c] = sum[c] / k;
+    }
+    return { d, gw, gh, B };
+  });
 }
 
 /**
- * Gradients (CPU) of a loss with dL/d(picture) = gImg (rgb per pixel), through the drawing above.
- * Returns { grad (SF per splat, as the splats), g2 (2D: |dL/d centre|, px, per splat), d2 (the 2D
- * gradients: u, v, A, B, Cc, opacity logit, r, g, b; 9 per splat), abs2 (AbsGS's growth statistic:
- * the sum of each pixel's |dL/d centre|, px), score (Speedy-Splat's, with gImg all ones: the sum of
- * each pixel's (opacity · dL/d alpha)², each capped at 8, as the GPU's) }.
+ * The guide's loss and its gradient by each pixel's weighted depth offset, from a drawing (renderCPU)
+ * and the photo's targets (depthPriors, for this photo's size: B px blocks). Per block with a target
+ * P: R = the mean over its pixels (in mask, when given) of Σ weight × (depth − P) / P; the loss is
+ * weight × pixels × ρ(R), ρ nothing within the tolerance τ (the larger of tau and tolM / P), rising
+ * smoothly to |R| − 1.5τ past 2τ. Returns { loss, gd (per pixel: weight × ρ'(R)), guided, pulled
+ * (blocks with a target, and of those past τ) }.
  */
-export function backwardCPU(S, n, cam, R0, gImg, bg = [0, 0, 0]) {
+export function depthLossCPU(R0, cam, prior, { weight = 0.5, tau = 0.01, tolM = 0, mask = null } = {}) {
+  const { w, h } = cam, { d, gw, B } = prior, gd = new Float64Array(w * h);
+  let loss = 0, guided = 0, pulled = 0;
+  for (let c = 0; c < d.length; c++) {
+    const P = d[c];
+    if (!P) continue;
+    const x0 = (c % gw) * B, y0 = Math.floor(c / gw) * B;
+    let sum = 0, N = 0;
+    for (let y = y0; y < Math.min(h, y0 + B); y++) for (let x = x0; x < Math.min(w, x0 + B); x++) {
+      const p = y * w + x;
+      if (mask && !mask[p]) continue;
+      sum += (R0.dz[p] - (1 - R0.T[p]) * P) / P; N++;
+    }
+    if (!N) continue;
+    guided++;
+    const Rb = sum / N, t = Math.max(tau, tolM / P), a = Math.abs(Rb);
+    if (a <= t) continue;
+    pulled++;
+    loss += weight * N * (a < 2 * t ? (a - t) ** 2 / (2 * t) : a - 1.5 * t);
+    const g = weight * Math.sign(Rb) * Math.min(1, (a - t) / t);
+    for (let y = y0; y < Math.min(h, y0 + B); y++) for (let x = x0; x < Math.min(w, x0 + B); x++) { const p = y * w + x; if (!mask || mask[p]) gd[p] = g; }
+  }
+  return { loss, gd, guided, pulled };
+}
+
+/**
+ * The depth guide for training (gpusplat.js trainSplats' depth): each view's targets from the points
+ * (cams: the views' cameras as trained), in 16 px blocks, or 32 where too few points fall for most
+ * 16 px ones; the tolerance 1% of the depth or three spacings (the points' error), whichever is more.
+ * null when the points give no targets.
+ */
+export function depthGuide(xyz, n, cams, { spacing = 0.05, weight = 0.5 } = {}) {
+  const share = (gs) => { let a = 0, b = 0; for (const p of gs) { b += p.d.length; for (const x of p.d) if (x > 0) a++; } return b ? a / b : 0; };
+  let grids = depthPriors(xyz, n, cams, { B: 16, spacing });
+  if (share(grids) < 0.25) { const g32 = depthPriors(xyz, n, cams, { B: 32, spacing }); if (share(g32) > share(grids)) grids = g32; }
+  return share(grids) > 0 ? { grids, weight, tau: 0.01, tolM: 3 * spacing } : null;
+}
+
+/**
+ * Gradients (CPU) of a loss with dL/d(picture) = gImg (rgb per pixel), through the drawing above;
+ * with depth ({ gd, prior }: depthLossCPU's gradient and the photo's targets), the depth guide's too.
+ * Returns { grad (SF per splat, as the splats), g2 (2D: |dL/d centre|, px, per splat), d2 (the 2D
+ * gradients: u, v, A, B, Cc, opacity as drawn (filters counted), r, g, b; 9 per splat), abs2 (AbsGS's growth statistic:
+ * the sum of each pixel's |dL/d centre|, px), score (Speedy-Splat's, with gImg all ones: the sum of
+ * each pixel's (opacity · dL/d alpha)², each capped at 8, as the GPU's), gh (with H, the angle term
+ * R0 was drawn with: its gradients, HF per splat; else null) }.
+ */
+export function backwardCPU(S, n, cam, R0, gImg, bg = [0, 0, 0], depth = null, H = null) {
   const { P, lists, T: Tl, last } = R0, { w, h } = cam, tx = Math.ceil(w / TILE);
   const d2 = new Float64Array(9 * n), abs2 = new Float64Array(n), score = new Float64Array(n);
   for (let py = 0; py < h; py++) for (let px = 0; px < w; px++) {
     const p = py * w + px, L = lists[Math.floor(py / TILE) * tx + Math.floor(px / TILE)];
     const g0 = gImg[3 * p], g1 = gImg[3 * p + 1], g2 = gImg[3 * p + 2];
-    let T = Tl[p], ar = T * bg[0], ag = T * bg[1], ab = T * bg[2]; // what lies behind: colour so far
+    // (depth: { gd, prior }, the guide's: a fourth colour, each splat's (depth − P) / P, none behind)
+    const gz = depth ? depth.gd[p] : 0, Pz = gz ? depth.prior.d[Math.floor(py / depth.prior.B) * depth.prior.gw + Math.floor(px / depth.prior.B)] : 0;
+    let T = Tl[p], ar = T * bg[0], ag = T * bg[1], ab = T * bg[2], az = 0; // what lies behind: colour so far
     for (let k = last[p] - 1; k >= 0; k--) {
       const i = L[k], dx = P.u[i] - px, dy = P.v[i] - py;
       const power = -0.5 * (P.A[i] * dx * dx + P.Cc[i] * dy * dy) - P.B[i] * dx * dy;
       if (power > 0) continue;
       const G = Math.exp(power), raw = P.a0[i] * G, al = Math.min(ALPHA_MAX, raw);
       if (al < ALPHA_MIN) continue;
-      const Tb = T / (1 - al), o = i * SF, cr = S[o + 12], cg = S[o + 13], cb = S[o + 14];
-      const dAl = g0 * (cr * Tb - ar / (1 - al)) + g1 * (cg * Tb - ag / (1 - al)) + g2 * (cb * Tb - ab / (1 - al));
+      const Tb = T / (1 - al), cr = P.col[3 * i], cg = P.col[3 * i + 1], cb = P.col[3 * i + 2];
+      let dAl = g0 * (cr * Tb - ar / (1 - al)) + g1 * (cg * Tb - ag / (1 - al)) + g2 * (cb * Tb - ab / (1 - al));
+      if (gz) { const cz = (P.depth[i] - Pz) / Pz; dAl += gz * (cz * Tb - az / (1 - al)); az += cz * al * Tb; }
       d2[9 * i + 6] += g0 * al * Tb; d2[9 * i + 7] += g1 * al * Tb; d2[9 * i + 8] += g2 * al * Tb;
       ar += cr * al * Tb; ag += cg * al * Tb; ab += cb * al * Tb;
       T = Tb;
       score[i] += Math.min(8, (P.a0[i] * dAl) ** 2);
       if (raw > ALPHA_MAX) continue;
       const dG = dAl * P.a0[i], dP = dG * G;
-      d2[9 * i + 5] += dAl * G * P.a0[i] * (1 - P.a0[i]);
+      d2[9 * i + 5] += dAl * G;
       const gu = dP * -(P.A[i] * dx + P.B[i] * dy), gv = dP * -(P.Cc[i] * dy + P.B[i] * dx);
       d2[9 * i] += gu; d2[9 * i + 1] += gv;
       abs2[i] += Math.hypot(gu, gv); // (AbsGS: each pixel's share's size)
@@ -213,12 +369,22 @@ export function backwardCPU(S, n, cam, R0, gImg, bg = [0, 0, 0]) {
     for (let k = 0; k < SF; k++) grad[SF * i + k] = out[k];
     g2[i] = Math.hypot(d2[9 * i], d2[9 * i + 1]);
   }
-  return { grad, g2, d2, abs2, score };
+  // (the angle term: its colour's gradient × its basis, the direction held)
+  let gh = null;
+  if (H) {
+    gh = new Float32Array(HF * n);
+    for (let i = 0; i < n; i++) {
+      if (!P.radius[i]) continue;
+      const Y = shBasis(S, i * SF, cam.C);
+      for (let k = 0; k < 3; k++) for (let ch = 0; ch < 3; ch++) gh[HF * i + 4 * k + ch] = d2[9 * i + 6 + ch] * (Y[k] - H[HF * i + 4 * k + 3]);
+    }
+  }
+  return { grad, g2, d2, abs2, score, gh };
 }
 
 /**
- * The splat's gradients from its 2D ones (d: u, v, A, B, Cc, opacity logit, r, g, b) through the
- * projection: into out (SF, as the splat).
+ * The splat's gradients from its 2D ones (d: u, v, A, B, Cc, opacity as drawn, r, g, b) through the
+ * projection and the filters: into out (SF, as the splat). (ν is not learned: its gradient stays 0.)
  */
 export function projectBackward(S, i, cam, d, out) {
   out.fill(0);
@@ -230,14 +396,16 @@ export function projectBackward(S, i, cam, d, out) {
   const freeX = cxz === X / Z, freeY = cyz === Y / Z;
   const T0 = [], T1 = [];
   for (let b = 0; b < 3; b++) { T0[b] = (f / Z) * R[b] - ((f * cxz) / Z) * R[6 + b]; T1[b] = (f / Z) * R[3 + b] - ((f * cyz) / Z) * R[6 + b]; }
-  const a = quad(T0, Sg, T0) + LOWPASS, b = quad(T0, Sg, T1), c = quad(T1, Sg, T1) + LOWPASS, det = a * c - b * b, d2 = det * det;
+  const F = filtered(S, o, Sg, T0, T1), { a, b, c, det, s2 } = F, d2 = det * det;
   const [gu, gv, gA, gB, gC] = d;
   // inverse: A = c/det, B = −b/det, Cc = a/det
   const ga = (-c * c * gA + b * c * gB - b * b * gC) / d2;
   const gb = (2 * b * c * gA - (det + 2 * b * b) * gB + 2 * a * b * gC) / d2;
   const gc = (-b * b * gA + a * b * gB - a * a * gC) / d2;
-  // a = T0 Σ T0, b = T0 Σ T1, c = T1 Σ T1
-  const ST0 = mulS(Sg, T0), ST1 = mulS(Sg, T1);
+  // the opacity drawn: sigmoid × k (k: the 3D filter's factor; dL/d ln k with the sizes, below)
+  const sg = sigmoid(S[o + 3]), gk = d[5] * sg * F.k;
+  // a = T0 (Σ + s2 I) T0, b = T0 (Σ + s2 I) T1, c = T1 (Σ + s2 I) T1
+  const ST0 = mulS(Sg, T0).map((x, k) => x + s2 * T0[k]), ST1 = mulS(Sg, T1).map((x, k) => x + s2 * T1[k]);
   const gT0 = [0, 1, 2].map((k) => 2 * ga * ST0[k] + gb * ST1[k]), gT1 = [0, 1, 2].map((k) => 2 * gc * ST1[k] + gb * ST0[k]);
   // dL/dΣ (full 3 × 3): ga T0T0ᵀ + gb T0T1ᵀ + gc T1T1ᵀ; dL/dM = (G + Gᵀ) M
   const G3 = new Float64Array(9);
@@ -252,10 +420,10 @@ export function projectBackward(S, i, cam, d, out) {
   if (freeX) { gX += gJ02 * (-f / (Z * Z)); gZ += gJ02 * ((2 * f * X) / (Z * Z * Z)); } else gZ += gJ02 * ((f * cxz) / (Z * Z));
   if (freeY) { gY += gJ12 * (-f / (Z * Z)); gZ += gJ12 * ((2 * f * Y) / (Z * Z * Z)); } else gZ += gJ12 * ((f * cyz) / (Z * Z));
   out[0] = R[0] * gX + R[3] * gY + R[6] * gZ; out[1] = R[1] * gX + R[4] * gY + R[7] * gZ; out[2] = R[2] * gX + R[5] * gY + R[8] * gZ;
-  out[3] = d[5];
-  // sizes: M[r][k] = Rq[r][k] e_k
+  out[3] = d[5] * F.k * sg * (1 - sg);
+  // sizes: M[r][k] = Rq[r][k] e_k (and the 3D filter's factor, Π √(e² / (e² + s2)))
   const e = [Math.exp(S[o + 4]), Math.exp(S[o + 5]), Math.exp(S[o + 6])];
-  for (let k = 0; k < 3; k++) out[4 + k] = e[k] * (Rq[k] * gM[k] + Rq[3 + k] * gM[3 + k] + Rq[6 + k] * gM[6 + k]);
+  for (let k = 0; k < 3; k++) out[4 + k] = e[k] * (Rq[k] * gM[k] + Rq[3 + k] * gM[3 + k] + Rq[6 + k] * gM[6 + k]) + (s2 > 0 ? (gk * s2) / (e[k] * e[k] + s2) : 0);
   // turn: dL/dRq[r][k] = gM[r][k] e_k, through the normalised quaternion
   const gR = [0, 1, 2, 3, 4, 5, 6, 7, 8].map((j) => gM[j] * e[j % 3]);
   const qn = Math.hypot(S[o + 8], S[o + 9], S[o + 10], S[o + 11]) || 1, qw = S[o + 8] / qn, qx = S[o + 9] / qn, qy = S[o + 10] / qn, qz = S[o + 11] / qn;
@@ -269,6 +437,25 @@ export function projectBackward(S, i, cam, d, out) {
   return out;
 }
 const mulS = (s, q) => [s[0] * q[0] + s[1] * q[1] + s[2] * q[2], s[1] * q[0] + s[3] * q[1] + s[4] * q[2], s[2] * q[0] + s[4] * q[1] + s[5] * q[2]];
+
+/**
+ * Bake the 3D filter into the splats (when training ends): each size √(e² + s²), the opacity × the
+ * filter's factor, ν kept as −ν. They then draw the same with no filter, as standard splats (and in
+ * other splat viewers). In place; returns S.
+ */
+export function bakeFilter(S, n) {
+  for (let i = 0; i < n; i++) {
+    const o = i * SF, nu = S[o + 7];
+    if (!(nu > 0)) { if (!(nu < 0)) S[o + 7] = 0; continue; }
+    const s2 = MIP3 / (nu * nu);
+    let k3 = 1;
+    for (let k = 4; k < 7; k++) { const e2 = Math.exp(2 * S[o + k]); k3 *= e2 / (e2 + s2); S[o + k] = 0.5 * Math.log(e2 + s2); }
+    const op = Math.min(1 - 1e-6, Math.max(1e-6, sigmoid(S[o + 3]) * Math.sqrt(k3)));
+    // (−ν kept: no filter drawn again, but the 3D view knows how close the photos saw it)
+    S[o + 3] = logit(op); S[o + 7] = -nu;
+  }
+  return S;
+}
 
 // ---------------- the first splats, growing and pruning ----------------
 
@@ -316,7 +503,7 @@ export function pruneLowest(score, n, frac) {
  * or marked in drop (pruneLowest's) go. A is the Adam state (SF·2 per splat: means and squares),
  * kept with each splat (new ones start at 0). Returns { S, A, n, cloned, split, pruned }.
  */
-export function densify(S, A, n, grad, { grow, small, big, minOpacity = 0.005, minGrad = 0, box = null, maxN = Infinity, rnd = Math.random, drop = null } = {}) {
+export function densify(S, A, n, grad, { grow, small, big, minOpacity = 0.005, minGrad = 0, box = null, maxN = Infinity, rnd = Math.random, drop = null, H = null, HA = null } = {}) {
   // (typed arrays throughout: a million splats grow in a fraction of a second)
   let cnt = 0;
   for (let i = 0; i < n; i++) if (grad[i] > minGrad) cnt++;
@@ -347,9 +534,13 @@ export function densify(S, A, n, grad, { grow, small, big, minOpacity = 0.005, m
     m += 2;
   }
   const S2 = new Float32Array(SF * m), A2 = new Float32Array(2 * SF * m), Rq = new Float64Array(9), z = [0, 0, 0], l16 = Math.log(1.6);
+  // (the angle term, H, and its Adam state, HA, go with each: the copies' and halves' state from nothing)
+  const H2 = H ? new Float32Array(HF * m) : null, HA2 = H && HA ? new Float32Array(2 * HF * m) : null;
   for (let i = 0, j = 0; i < n; i++) {
     const a = act[i], o = i * SF;
     if (!a) continue;
+    if (H2) { H2.set(H.subarray(HF * i, HF * i + HF), HF * j); if (a !== 1) H2.set(H.subarray(HF * i, HF * i + HF), HF * (j + 1)); }
+    if (HA2 && a !== 3) HA2.set(HA.subarray(2 * HF * i, 2 * HF * (i + 1)), 2 * HF * j);
     S2.set(S.subarray(o, o + SF), SF * j);
     if (a === 1) { A2.set(A.subarray(2 * o, 2 * o + 2 * SF), 2 * SF * j); j++; continue; }
     if (a === 2) { A2.set(A.subarray(2 * o, 2 * o + 2 * SF), 2 * SF * j); S2.set(S.subarray(o, o + SF), SF * (j + 1)); j += 2; continue; }
@@ -363,7 +554,7 @@ export function densify(S, A, n, grad, { grow, small, big, minOpacity = 0.005, m
       for (let k = 4; k < 7; k++) S2[t + k] -= l16;
     }
   }
-  return { S: S2, A: A2, n: m, cloned, split, pruned };
+  return { S: S2, A: A2, n: m, cloned, split, pruned, H: H2, HA: HA2 };
 }
 const gauss = (rnd) => Math.sqrt(-2 * Math.log(1 - rnd())) * Math.cos(2 * Math.PI * rnd());
 
@@ -372,16 +563,20 @@ const gauss = (rnd) => Math.sqrt(-2 * Math.log(1 - rnd())) * Math.cos(2 * Math.P
 /**
  * The standard splat .ply (as the paper's code writes it, read by splat viewers and editors): x y z,
  * nx ny nz (0), f_dc_0..2 (colour as the 0th spherical harmonic), opacity (before the sigmoid),
- * scale_0..2 (log), rot_0..3 (w x y z). P: positions to write (Float32Array, 3 per splat; the splats'
- * own when null); turn: angle (radians, about z) and k: scale from the splats' frame to the file's.
+ * scale_0..2 (log), rot_0..3 (w x y z); with the angle term (H, HF floats a splat), f_rest_0..8 (the
+ * degree-1 harmonics, by colour then by basis, as the paper's code writes them). P: positions to
+ * write (Float32Array, 3 per splat; the splats' own when null); turn: angle (radians, about z) and k:
+ * scale from the splats' frame to the file's.
  */
-export function writeSplatPLY(S, n, { P = null, turn = 0, k = 1, comments = [] } = {}) {
+export function writeSplatPLY(S, n, { P = null, turn = 0, k = 1, comments = [], H = null } = {}) {
+  const names = ['x', 'y', 'z', 'nx', 'ny', 'nz', 'f_dc_0', 'f_dc_1', 'f_dc_2', ...(H ? Array.from({ length: 9 }, (_, j) => `f_rest_${j}`) : []), 'opacity', 'scale_0', 'scale_1', 'scale_2', 'rot_0', 'rot_1', 'rot_2', 'rot_3'];
   const head = ['ply', 'format binary_little_endian 1.0', ...comments.map((c) => 'comment ' + c.replace(/[\r\n]/g, ' ')), `element vertex ${n}`,
-    ...['x', 'y', 'z', 'nx', 'ny', 'nz', 'f_dc_0', 'f_dc_1', 'f_dc_2', 'opacity', 'scale_0', 'scale_1', 'scale_2', 'rot_0', 'rot_1', 'rot_2', 'rot_3'].map((p) => `property float ${p}`), 'end_header', ''].join('\n');
-  const hb = new TextEncoder().encode(head), body = new Float32Array(17 * n);
-  const cw = Math.cos(turn / 2), sw = Math.sin(turn / 2), lk = Math.log(k);
+    ...names.map((p) => `property float ${p}`), 'end_header', ''].join('\n');
+  const np = names.length, hb = new TextEncoder().encode(head), out = new Float32Array(np * n);
+  const cw = Math.cos(turn / 2), sw = Math.sin(turn / 2), lk = Math.log(k), Ht = H && turn ? turnSH(H, n, turn) : H;
+  const body = H ? new Float32Array(17) : out;
   for (let i = 0; i < n; i++) {
-    const o = i * SF, b = 17 * i;
+    const o = i * SF, b = H ? 0 : 17 * i;
     body[b] = P ? P[3 * i] : S[o]; body[b + 1] = P ? P[3 * i + 1] : S[o + 1]; body[b + 2] = P ? P[3 * i + 2] : S[o + 2];
     body[b + 6] = (S[o + 12] - 0.5) / SH0; body[b + 7] = (S[o + 13] - 0.5) / SH0; body[b + 8] = (S[o + 14] - 0.5) / SH0;
     body[b + 9] = S[o + 3];
@@ -389,13 +584,41 @@ export function writeSplatPLY(S, n, { P = null, turn = 0, k = 1, comments = [] }
     // the turn about z first: q' = (cos, 0, 0, sin) q
     const w = S[o + 8], x = S[o + 9], y = S[o + 10], z = S[o + 11];
     body[b + 13] = cw * w - sw * z; body[b + 14] = cw * x - sw * y; body[b + 15] = cw * y + sw * x; body[b + 16] = cw * z + sw * w;
+    if (H) {
+      const q = np * i;
+      out.set(body.subarray(0, 9), q); out.set(body.subarray(9, 17), q + 18);
+      for (let ch = 0; ch < 3; ch++) for (let j = 0; j < 3; j++) out[q + 9 + 3 * ch + j] = Ht[HF * i + 4 * j + ch];
+    }
   }
-  return new Blob([hb, body.buffer], { type: 'application/octet-stream' });
+  return new Blob([hb, out.buffer], { type: 'application/octet-stream' });
+}
+
+/** The angle term's mean directions baked in (in place): each colour less Σ_k h_k Ȳ_k, Ȳ then 0. */
+export function bakeSH(S, H, n) {
+  for (let i = 0; i < n; i++) {
+    const o = HF * i;
+    for (let ch = 0; ch < 3; ch++) S[i * SF + 12 + ch] -= H[o + ch] * H[o + 3] + H[o + 4 + ch] * H[o + 7] + H[o + 8 + ch] * H[o + 11];
+    H[o + 3] = H[o + 7] = H[o + 11] = 0;
+  }
+  return H;
 }
 
 /**
- * Splats back from such a file (for tests, and opening one again). Returns { S, n } (only the 0th
- * harmonic's colour is read).
+ * The angle term (HF floats a splat) of splats turned by `turn` (radians) about z: per colour, its
+ * three as the vector (−h2, −h0, h1) (the direction it brightens towards), turned. Returns a new array.
+ */
+export function turnSH(H, n, turn) {
+  const out = new Float32Array(HF * n), c = Math.cos(turn), s = Math.sin(turn);
+  for (let i = 0; i < n; i++) for (let ch = 0; ch < 3; ch++) {
+    const o = HF * i + ch, vx = -H[o + 8], vy = -H[o];
+    out[o] = -(s * vx + c * vy); out[o + 4] = H[o + 4]; out[o + 8] = -(c * vx - s * vy);
+  }
+  return out;
+}
+
+/**
+ * Splats back from such a file (for tests, and opening one again). Returns { S, n, H } (H: the
+ * degree-1 harmonics, HF floats a splat, when the file has them; higher degrees are left out).
  */
 export function readSplatPLY(buf) {
   const bytes = new Uint8Array(buf), txt = new TextDecoder().decode(bytes.subarray(0, Math.min(bytes.length, 4096)));
@@ -408,7 +631,17 @@ export function readSplatPLY(buf) {
   const at = (name) => props.indexOf(name), S = new Float32Array(SF * n);
   const idx = ['x', 'y', 'z', 'opacity', 'scale_0', 'scale_1', 'scale_2', null, 'rot_0', 'rot_1', 'rot_2', 'rot_3', 'f_dc_0', 'f_dc_1', 'f_dc_2'].map((p) => (p ? at(p) : -1));
   for (let i = 0; i < n; i++) for (let k = 0; k < 15; k++) if (idx[k] >= 0) S[SF * i + k] = k >= 12 ? F[np * i + idx[k]] * SH0 + 0.5 : F[np * i + idx[k]];
-  return { S, n };
+  // (f_rest: by colour, each colour's harmonics in order: the first three of each, degree 1)
+  const rest = props.filter((p) => /^f_rest_\d+$/.test(p)).length, per = rest / 3;
+  let H = null;
+  if (rest >= 9 && Number.isInteger(per)) {
+    H = new Float32Array(HF * n);
+    for (let ch = 0; ch < 3; ch++) for (let j = 0; j < 3; j++) {
+      const c = at(`f_rest_${ch * per + j}`);
+      if (c >= 0) for (let i = 0; i < n; i++) H[HF * i + 4 * j + ch] = F[np * i + c];
+    }
+  }
+  return { S, n, H };
 }
 
 /**
@@ -614,5 +847,6 @@ export function timingText(T) {
   if (T.pruned) every.push(`${T.pruned.toLocaleString('en-GB')} splats pruned by their scores`);
   if (every.length) parts.push(every.join(', '));
   if (T.over) parts.push(`${T.over} steps' lists past their room (their farthest splats left out)`);
+  if (T.depth?.guided) parts.push(`depth guide: targets in ${(100 * (T.depth.share || 0)).toFixed(0)}% of the photos' blocks, ${((100 * T.depth.pulled) / T.depth.guided).toFixed(0)}% of those off the points' surface`);
   return parts.join('; ');
 }

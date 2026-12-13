@@ -370,7 +370,7 @@ export async function exportSplats(project, { quality = 'standard' } = {}, onPro
   const r = project.recon, ds = project.ds;
   const frame = new LocalFrame(ds.frame.lat0, ds.frame.lon0, ds.frame.h0);
   const zone = utmZone(frame.lat0, frame.lon0), south = frame.lat0 < 0, abs = !!r.gcp?.transform, epsg = utmEpsg(zone, south);
-  const { S, n } = await splatModel(project, quality, onProgress);
+  const { S, n, H } = await splatModel(project, quality, onProgress);
   onProgress('Writing the file', 0);
   let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
   for (let i = 0; i < n; i++) { const x = S[i * SF], y = S[i * SF + 1]; if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
@@ -386,7 +386,7 @@ export async function exportSplats(project, { quality = 'standard' } = {}, onPro
     P[3 * i] = o[0] - E0; P[3 * i + 1] = o[1] - N0; P[3 * i + 2] = o[2];
   }
   const notes = coordNotes(zone, south, abs, [E0, N0]);
-  const blob = writeSplatPLY(S, n, { P, turn, k, comments: ['Gaussian splats from OrthoMapper', ...notes, 'axes: x east, y north, z up'] });
+  const blob = writeSplatPLY(S, n, { P, turn, k, H: H || null, comments: ['Gaussian splats from OrthoMapper', ...notes, 'axes: x east, y north, z up'] });
   download(blob, `${baseName(project)}_gaussian_splats_utm${zone}${south ? 'S' : 'N'}.ply`);
   return { n, size: blob.size, zone, south, epsg, offset: [E0, N0], abs };
 }

@@ -2,7 +2,7 @@
 // pruning, the .ply file and the drawing order.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { SF, renderCPU, backwardCPU, quatRot, adamStep, learningRates, l1Grad, densify, pruneLowest, writeSplatPLY, readSplatPLY, depthOrder, initSplats, sigmoid, quatFromZ } from '../js/splat.js';
+import { SF, renderCPU, backwardCPU, bakeFilter, depthPriors, depthLossCPU, depthGuide, HF, bakeSH, quatRot, adamStep, learningRates, l1Grad, densify, pruneLowest, writeSplatPLY, readSplatPLY, depthOrder, initSplats, sigmoid, quatFromZ } from '../js/splat.js';
 
 let seed = 7;
 const rnd = () => ((seed = (seed * 16807) % 2147483647) / 2147483647);
@@ -20,6 +20,74 @@ function scene(n, T = Float64Array) {
   }
   return S;
 }
+
+test('with the anti-aliasing filters: gradients agree with finite differences; baked, the same picture', () => {
+  // (small splats, so that the 3D filter matters: ν about f / Z, s ≈ 0.45 / ν ≈ 5 cm)
+  const n = 7, S = scene(n), bg = [0.2, 0.3, 0.4];
+  for (let i = 0; i < n; i++) { S[i * SF + 7] = 40 / 5.5; if (i % 2) for (let k = 4; k < 7; k++) S[i * SF + k] = -3.6 + 0.8 * rnd(); }
+  const wgt = new Float64Array(3 * cam.w * cam.h).map(() => rnd() - 0.5);
+  const loss = () => { const r = renderCPU(S, n, cam, bg); let L = 0; for (let p = 0; p < wgt.length; p++) L += wgt[p] * r.img[p]; return L; };
+  const { grad } = backwardCPU(S, n, cam, renderCPU(S, n, cam, bg), wgt, bg);
+  let bad = 0, tot = 0;
+  for (let i = 0; i < n; i++) for (const k of [0, 1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14]) {
+    const o = i * SF + k, s0 = S[o], h = 1e-6;
+    S[o] = s0 + h; const Lp = loss(); S[o] = s0 - h; const Lm = loss(); S[o] = s0;
+    const num = (Lp - Lm) / (2 * h);
+    tot++;
+    if (Math.abs(num - grad[o]) > 2e-3 * Math.max(Math.abs(num), Math.abs(grad[o])) + 1e-4) bad++;
+  }
+  assert.ok(bad <= 1, `${bad} of ${tot} gradients disagree`);
+  // the filter changes the picture; baked into the splats, they draw it as the filter did
+  const before = renderCPU(S, n, cam, bg).img, S0 = Float64Array.from(S);
+  for (let i = 0; i < n; i++) S0[i * SF + 7] = 0;
+  const plain = renderCPU(S0, n, cam, bg).img, baked = renderCPU(bakeFilter(Float64Array.from(S), n), n, cam, bg).img;
+  let dPlain = 0, dBaked = 0;
+  for (let p = 0; p < before.length; p++) { dPlain = Math.max(dPlain, Math.abs(plain[p] - before[p])); dBaked = Math.max(dBaked, Math.abs(baked[p] - before[p])); }
+  assert.ok(dPlain > 0.02, `the filter changed little (${dPlain})`);
+  assert.ok(dBaked < 1e-6, `baked, the picture moved by ${dBaked}`);
+});
+
+test('depth guide: targets only where the points surely show a surface; gradients agree with finite differences', () => {
+  // targets: a flat wall of points 5 m ahead, a post in front of one block (an edge: no target there)
+  const pts = [];
+  for (let y = -1.5; y <= 1.5; y += 0.05) for (let x = -2.2; x <= 2.2; x += 0.05) pts.push([x, y, 5]);
+  for (let k = 0; k < 40; k++) pts.push([0.02 * (k % 4), 0.02 * Math.floor(k / 4), 3]);
+  // (and a bumpy patch, as grass: points 0 to 12 cm off the wall, in the top left corner's block)
+  for (let y = -1.5; y < -1.0; y += 0.025) for (let x = -2.2; x < -1.8; x += 0.025) pts.push([x, y, 4.88 + 0.06 * (1 + Math.sin(37 * x + 91 * y))]);
+  const cam0 = { f: 40, cx: 23.5, cy: 15.5, w: 48, h: 32, R: [1, 0, 0, 0, 1, 0, 0, 0, 1], C: [0, 0, 0] };
+  const xyz = Float32Array.from(pts.flat()), [pr] = depthPriors(xyz, pts.length, [cam0], { B: 8, spacing: 0.05 });
+  assert.equal(pr.gw, 6); assert.equal(pr.gh, 4);
+  const held = pr.d.filter((v) => v > 0);
+  assert.ok(held.length >= 20 && held.every((v) => Math.abs(v - 5) < 0.01), `targets ${Array.from(pr.d).map((v) => v.toFixed(2))}`);
+  assert.ok(pr.d.some((v) => v === 0), 'the block with the post has no target');
+  assert.equal(pr.d[0], 0, 'the bumpy block has no target');
+  assert.ok(depthPriors(xyz, pts.length, [cam0], { B: 8, spacing: 0.05, flat: 2 })[0].d[0] > 0, 'allowed more spread, it has');
+  // (the guide for training: 16 px blocks, else 32 where the points are too few for 16 px ones)
+  const gd = depthGuide(xyz, pts.length, [cam0], { spacing: 0.05, weight: 0.4 });
+  assert.equal(gd.grids[0].B, 16); assert.equal(gd.weight, 0.4); assert.ok(Math.abs(gd.tolM - 0.15) < 1e-9);
+  assert.equal(depthGuide(xyz, 0, [cam0]), null);
+  // the loss through the drawing: splats in front of and behind made-up targets, past the tolerance
+  const n = 7, S = scene(n), bg = [0.2, 0.3, 0.4], R0 = renderCPU(S, n, cam, bg);
+  const prior = { d: new Float32Array(24).map((_, c) => (c % 5 === 4 ? 0 : 3.5 + 4 * rnd())), gw: 6, gh: 4, B: 8 };
+  const opts = { weight: 0.7, tau: 0.02 }, zHeld = Float64Array.from(R0.P.depth);
+  const wgt = new Float64Array(3 * cam.w * cam.h).map(() => rnd() - 0.5);
+  const loss = () => { const r = renderCPU(S, n, cam, bg, zHeld); let L = depthLossCPU(r, cam, prior, opts).loss; for (let p = 0; p < wgt.length; p++) L += wgt[p] * r.img[p]; return L; };
+  const D = depthLossCPU(R0, cam, prior, opts);
+  assert.ok(D.pulled >= 3 && D.loss > 0, `pulled ${D.pulled} of ${D.guided}`);
+  const { grad } = backwardCPU(S, n, cam, R0, wgt, bg, { gd: D.gd, prior });
+  const plain = backwardCPU(S, n, cam, R0, wgt, bg).grad;
+  let bad = 0, tot = 0, moved = 0;
+  for (let i = 0; i < n; i++) for (const k of [0, 1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14]) {
+    const o = i * SF + k, s0 = S[o], h = 1e-6;
+    S[o] = s0 + h; const Lp = loss(); S[o] = s0 - h; const Lm = loss(); S[o] = s0;
+    const num = (Lp - Lm) / (2 * h);
+    tot++;
+    if (Math.abs(num - grad[o]) > 2e-3 * Math.max(Math.abs(num), Math.abs(grad[o])) + 1e-4) bad++;
+    if (Math.abs(grad[o] - plain[o]) > 1e-3) moved++;
+  }
+  assert.ok(bad <= 1, `${bad} of ${tot} gradients disagree`);
+  assert.ok(moved > 10, `the guide changed only ${moved} gradients`);
+});
 
 test('gradients agree with finite differences', () => {
   const n = 7, S = scene(n), bg = [0.2, 0.3, 0.4];
@@ -72,7 +140,7 @@ test('growing copies small splats and splits big ones the photos pull at; prunin
 test('Speedy-Splat: the score, and pruning the lowest', () => {
   // one splat alone on black: each pixel it shows on adds (opacity × its colour's sum)²
   const S = scene(1), r = renderCPU(S, 1, cam), ones = new Float64Array(3 * cam.w * cam.h).fill(1);
-  const a0 = sigmoid(S[3]), c = S[12] + S[13] + S[14];
+  const a0 = r.P.a0[0], c = S[12] + S[13] + S[14]; // (the opacity as drawn: the 3D filter's factor counted)
   let px = 0;
   for (let p = 0; p < cam.w * cam.h; p++) if (r.last[p]) px++;
   assert.ok(px > 0);
@@ -119,6 +187,16 @@ test('the .ply file reads back, and the drawing order runs furthest first', asyn
   const back = readSplatPLY(await writeSplatPLY(S, n, { comments: ['test'] }).arrayBuffer());
   assert.equal(back.n, n);
   for (let i = 0; i < SF * n; i++) if (i % SF !== 7 && i % SF !== 15) assert.ok(Math.abs(back.S[i] - S[i]) < 1e-5, `value ${i}`);
+  assert.equal(back.H, null);
+  // with the angle term: read back as written; turned, the colour along the turned direction the same
+  const H = new Float32Array(HF * n).map((_, j) => (j % 4 === 3 ? 0 : ((j * 37) % 11) / 20 - 0.25));
+  const b2 = readSplatPLY(await writeSplatPLY(S, n, { H }).arrayBuffer());
+  for (let i = 0; i < SF * n; i++) if (i % SF !== 7 && i % SF !== 15) assert.ok(Math.abs(b2.S[i] - S[i]) < 1e-5, `value ${i} with the angle term`);
+  for (let j = 0; j < HF * n; j++) assert.ok(Math.abs(b2.H[j] - H[j]) < 1e-6, `angle term ${j}`);
+  const turn = 0.7, b3 = readSplatPLY(await writeSplatPLY(S, n, { H, turn }).arrayBuffer()), du = [0.3, -0.5, -0.8].map((x) => x / Math.hypot(0.3, 0.5, 0.8));
+  const dt = [Math.cos(turn) * du[0] - Math.sin(turn) * du[1], Math.sin(turn) * du[0] + Math.cos(turn) * du[1], du[2]];
+  const ang = (HH, i, ch, v) => -HH[HF * i + ch] * v[1] + HH[HF * i + 4 + ch] * v[2] - HH[HF * i + 8 + ch] * v[0];
+  for (let i = 0; i < n; i++) for (let ch = 0; ch < 3; ch++) assert.ok(Math.abs(ang(H, i, ch, du) - ang(b3.H, i, ch, dt)) < 1e-6, `turned angle term ${i} ${ch}`);
   const ord = depthOrder(S, n, cam.C, [R[6], R[7], R[8]]);
   const z = (i) => (S[i * SF] - cam.C[0]) * R[6] + (S[i * SF + 1] - cam.C[1]) * R[7] + (S[i * SF + 2] - cam.C[2]) * R[8];
   for (let k = 1; k < n; k++) assert.ok(z(ord[k - 1]) >= z(ord[k]) - 1e-3);
@@ -181,4 +259,49 @@ test('D-SSIM: the CPU reference\'s value and its gradient (by finite differences
   const L = lossGrad(img, tgt, w, h, mask);
   const p = 3 * 50 + 1, d = img[p] - tgt[p];
   assert.ok(Math.abs(L.g[p] - (0.8 * Math.sign(d) * mask[50] - 0.2 * S.grad[p])) < 1e-12);
+});
+
+test('angle term (degree-1 harmonics): colours by direction, gradients agree with finite differences', () => {
+  // (each splat's mean directions, Ȳ (w), set too: the term is about them while training)
+  const n = 7, S = scene(n), bg = [0.2, 0.3, 0.4], H = new Float32Array(HF * n).map((_, j) => (j % 4 === 3 ? 0.1 * ((j >> 2) % 3) - 0.1 : (rnd() - 0.5) * 0.6));
+  const wgt = new Float64Array(3 * cam.w * cam.h).map(() => rnd() - 0.5);
+  const loss = () => { const r = renderCPU(S, n, cam, bg, null, H); let L = 0; for (let p = 0; p < wgt.length; p++) L += wgt[p] * r.img[p]; return L; };
+  const R0 = renderCPU(S, n, cam, bg, null, H), plain = renderCPU(S, n, cam, bg);
+  let diff = 0;
+  for (let p = 0; p < R0.img.length; p++) diff = Math.max(diff, Math.abs(R0.img[p] - plain.img[p]));
+  assert.ok(diff > 0.02, 'the angle term changes the colours');
+  const { gh, grad } = backwardCPU(S, n, cam, R0, wgt, bg, null, H);
+  let bad = 0, tot = 0;
+  for (let j = 0; j < HF * n; j++) {
+    if (j % 4 === 3) continue;
+    const h0 = H[j], h = 1e-4;
+    H[j] = h0 + h; const Lp = loss(); H[j] = h0 - h; const Lm = loss(); H[j] = h0;
+    const num = (Lp - Lm) / (2 * h);
+    tot++;
+    if (Math.abs(num - gh[j]) > 2e-3 * Math.max(Math.abs(num), Math.abs(gh[j])) + 1e-4) bad++;
+  }
+  assert.equal(bad, 0, `${bad} of ${tot} angle-term gradients disagree`);
+  // (the colour's own gradient: as before, by the colour drawn)
+  let badc = 0;
+  for (let i = 0; i < n; i++) for (let ch = 0; ch < 3; ch++) {
+    const o = i * SF + 12 + ch, c0 = S[o], h = 1e-4;
+    S[o] = c0 + h; const Lp = loss(); S[o] = c0 - h; const Lm = loss(); S[o] = c0;
+    if (Math.abs((Lp - Lm) / (2 * h) - grad[o]) > 2e-3 * Math.abs(grad[o]) + 1e-4) badc++;
+  }
+  assert.equal(badc, 0);
+  // growing carries it: kept ones keep theirs, copies take their parent's
+  const A = new Float32Array(2 * SF * n), HA = new Float32Array(2 * HF * n).fill(1), g = new Float64Array(n).fill(0);
+  g[2] = 10;
+  const D = densify(S, A, n, g, { grow: 1, small: 10, big: 100, H, HA });
+  assert.equal(D.n, n + 1); assert.equal(D.H.length, HF * (n + 1));
+  assert.deepEqual(Array.from(D.H.subarray(HF * 3, HF * 4)), Array.from(H.subarray(HF * 2, HF * 3)));
+  assert.deepEqual(Array.from(D.H.subarray(HF * 2, HF * 3)), Array.from(H.subarray(HF * 2, HF * 3)));
+  assert.equal(D.HA[2 * HF * 3], 0); assert.equal(D.HA[2 * HF * 2], 1);
+  // the means baked in: the same picture from standard splats (Ȳ 0)
+  const Sb = Float64Array.from(S), Hb = bakeSH(Sb, Float32Array.from(H), n);
+  assert.ok([3, 7, 11].every((k) => Hb[k] === 0));
+  const Rb = renderCPU(Sb, n, cam, bg, null, Hb);
+  let db = 0;
+  for (let p = 0; p < R0.img.length; p++) db = Math.max(db, Math.abs(Rb.img[p] - R0.img[p]));
+  assert.ok(db < 1e-6, `baked, the picture moved by ${db}`);
 });
