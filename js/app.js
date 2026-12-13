@@ -13,7 +13,7 @@ import { initAreaDraw } from './areadraw.js';
 import { geojsonArea } from './aoi.js';
 import { readAreaFile } from './mission/wpml.js';
 import { initViewer3d } from './viewer3d.js';
-import { dropModel, resolveMethod, fullCloud, stayAwake, splatKeyName, splatModel } from './model3d.js';
+import { dropModel, resolveMethod, fullCloud, stayAwake, splatKeyName, splatModel, splatMade } from './model3d.js';
 import { scanOf, readStrayScan } from './scanio.js';
 import { writeSplatPLY } from './splat.js';
 import { saveProject, loadProject } from './projectfile.js';
@@ -38,7 +38,7 @@ L.control.scale({ imperial: false, maxWidth: 160 }).addTo(map);
 const logLines = [];
 const CRUMB = 'om.buildRunning', LOWMEM = 'om.lowMem', PROC = 'om.processing', PHOTOCAP = 'om.photoCap', SHORTEN = 'om.splatShorten'; // see crumbCheck
 // shown in each build's log and in the report after a crash, to tell which version of the app ran
-const APP_VERSION = '2026-12-13i';
+const APP_VERSION = '2026-12-13j';
 let project = newProject();
 let viewer3d = null; // the 3D view (set up further down)
 let preset = localStorage.getItem('om.preset') || 'high';
@@ -503,6 +503,8 @@ function showScan() {
 $('btnScan3d').addEventListener('click', () => { if (!busy && project.scan) viewer3d.open(); });
 $('btnScanPly').addEventListener('click', async () => {
   if (busy || !project.scan) return;
+  // (not made yet: the 3D view, where Photoreal offers to make them)
+  if (!splatMade(project, $('splatQuality').value)) { toast('Make the splats first: the 3D view opens on Photoreal, with Make splats.'); viewer3d.open(); return; }
   setBusy(true);
   const st = $('scanStatus');
   try { st.textContent = await exportScanSplats((t) => { st.textContent = t; }); } catch (e) { report(e); st.textContent = ''; } finally { setBusy(false); }
@@ -1508,6 +1510,8 @@ viewer3d = initViewer3d({
   onDownload: async (say) => {
     if (busy) return;
     setBusy(true);
+    // (a scan's splats only once made: making them is asked for in Photoreal, never by a download)
+    if (project.scan && !splatMade(project, $('splatQuality').value)) { setBusy(false); say('Make the splats first: Photoreal, then Make splats.'); return; }
     try { say(project.scan ? await exportScanSplats(say) : await runExport('mesh', say)); } catch (e) { report(e); say(''); } finally { setBusy(false); }
   },
   onSave: (say) => saveProjectFile(say),

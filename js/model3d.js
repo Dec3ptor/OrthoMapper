@@ -411,8 +411,27 @@ export function splatModel(project, quality = 'standard', onProgress = () => {})
     return res;
   });
   (project.cache3d ||= {}).splatRun = run;
-  run.p.catch(() => { if (project.cache3d?.splatRun === run) project.cache3d.splatRun = null; });
+  run.p.then(() => { run.done = true; }, () => { run.done = true; if (project.cache3d?.splatRun === run) project.cache3d.splatRun = null; });
   return run.p;
+}
+
+/** Whether the splats of a quality (needles shortened or not) are made and kept: showing them is quick. */
+export function splatMade(project, quality, short = !!project.splatShorten) {
+  const src = project.scan || project.recon, cap = project.photoCap || 0, sh = short ? 1 : 0, d = project.cache3d?.splats?.[splatKey(quality, sh)];
+  return !!(src && d && d.r === src && (d.cap ?? cap) === cap && (d.short ?? sh) === sh);
+}
+/** The splats training now: { quality, short (0 or 1), listeners, p } or null. */
+export function splatTraining(project) {
+  const c = project.cache3d?.splatRun, src = project.scan || project.recon;
+  return c && !c.done && c.r === src ? c : null;
+}
+/** Whether full 3D's model (at this detail, with its texture) is made and kept: showing it is quick. */
+export function fullMade(project, detail = 'medium') {
+  const c = project.cache3d, D = DETAIL[detail] || DETAIL.medium, small = project.mobile || project.lowMem;
+  const key = Math.min(D.depth, small ? 720 : Infinity) + '|' + areaKey(project.areaENU?.() || null);
+  if (!c?.cloud || c.cloud.r !== project.recon || c.cloud.key !== key) return false;
+  const m = c.fullMesh;
+  return !!(m && m.cloud === c.cloud.cloud && m.maxTris === D.tris && c.fullTex?.mesh === m.mesh);
 }
 
 async function trainModel(project, quality, onProgress) {

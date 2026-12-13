@@ -6,7 +6,7 @@
 // drawing off-screen and copying each picture to an ordinary canvas: slower, but it works. A
 // software GPU (Chrome with graphics acceleration off, or a headless browser) starts that way.
 import { hasWebGPU } from './gpu.js';
-import { model3D, modelPoints, modelSurface, resolveMethod, splatModel, DETAIL } from './model3d.js';
+import { model3D, modelPoints, modelSurface, resolveMethod, splatModel, splatMade, splatTraining, fullMade, splatKey, splatKeyName, SPLATS, DETAIL } from './model3d.js';
 import { SF, SH1, HF, quatRot, sigmoid, depthOrder } from './splat.js';
 import { heightFn, quantile } from './surface.js';
 import { RAMPS } from './measure.js';
@@ -351,8 +351,16 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
     if (project.scan) { loadScan(project.scan); return; }
     const tick = (what) => (p) => { if (my === loading) setStatus(`${what}… ${Math.round(p * 100)}%`); };
     try {
+      // (full 3D takes minutes the first time: made only when asked, the quick height map meanwhile)
+      const slow = resolveMethod(project, method.get()) === 'full' && !fullMade(project, detail.get());
+      quickInstead = slow && !fullWanted;
+      if (slow && fullWanted) { making = { what: 'full', key: 'full', label: 'full 3D model', text: 'Starting', f: 0 }; progressHidden = false; }
+      updateCard();
       setStatus('Making the 3D model…');
-      const M = await model3D(project, { detail: detail.get(), method: method.get() }, (what, p) => tick(what)(p));
+      const M = await model3D(project, { detail: detail.get(), method: quickInstead ? 'height' : method.get() }, (what, p) => {
+        if (making?.what === 'full') { making.text = what; making.f = p; updateCard(); } else tick(what)(p);
+      });
+      if (making?.what === 'full') making = null;
       if (my !== loading || !open) return;
       const { mesh, tex } = M;
       if (G && model?.mesh === mesh && model?.tex?.canvas === tex.canvas) { describe(); draw(); return; }
@@ -383,9 +391,14 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
         clampView();
       } else if (first) reset();
       restore = null;
+      updateCard();
       describe();
       draw();
-    } catch (e) { if (my === loading) { setStatus(''); report(e); } }
+    } catch (e) {
+      // (making full 3D stopped: cancelled, or failed; the quick surface again)
+      if (making?.what === 'full') { making = null; fullWanted = false; if (my === loading && open) { if (!e?.cancelled) report(e); load(); } return; }
+      if (my === loading) { setStatus(''); if (!e?.cancelled) report(e); }
+    }
   }
 
   /**
@@ -412,6 +425,7 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
       clampView();
     } else reset();
     restore = null;
+    updateCard();
     describe();
     draw();
   }
@@ -425,48 +439,131 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
     G.points = { pb, cb, n: P.n, bind: dev.createBindGroup({ layout: pipes.pLayout, entries: [{ binding: 0, resource: { buffer: pb } }, { binding: 1, resource: { buffer: cb } }] }) };
   }
 
-  /** The Gaussian splats (trained the first time: minutes), onto the GPU. */
-  let splatting = null;
-  function loadSplats() {
-    if (!model || G?.splats || splatting) return;
-    const project = getProject(), g = G, origin = model.origin, quality = splatQuality.get(), short = splatShorten.get();
-    setStatus('Training the Gaussian splats…');
-    splatting = splatModel(project, quality, (what, p) => { if (view.show === 'splats') setStatus(`${what}… ${Math.round(p * 100)}%`); })
+  // ---------------- photoreal splats: shown when made, made only when asked ----------------
+  let splatting = null; // { key, p }: the splats on their way to the GPU (made, or training)
+  let making = null; // { what: 'splats' | 'full', key, label, text, f }: being made now (the card shows how far)
+  let fullWanted = false; // full 3D asked for (Make full 3D)
+  let quickInstead = false; // full 3D chosen but not made: the height map shown meanwhile
+  let fullDismissed = false, splatDismissed = false; // their offers closed
+  const wantKey = () => splatKey(splatQuality.get(), splatShorten.get() ? 1 : 0);
+  const base = () => (model?.kind === 'scan' ? 'points' : 'mesh');
+
+  /**
+   * The splats chosen (quality, needles shortened or not) onto the GPU: at once where they are made;
+   * with make, trained first (minutes: the card shows how far); else not at all (the card offers to
+   * make them). Splats shown already stay until the new ones are in.
+   */
+  function loadSplats({ make = false } = {}) {
+    if (!model || !G) return;
+    const project = getProject(), quality = splatQuality.get(), short = splatShorten.get(), key = wantKey();
+    if (G.splats?.skey === key || splatting?.key === key) { updateCard(); return; }
+    const run = splatTraining(project), made = splatMade(project, quality, short);
+    const running = run && run.quality === quality && run.short === (short ? 1 : 0);
+    if (!make && !made && !running) { updateCard(); describe(); return; }
+    const g = G, origin = model.origin, job = { key };
+    if (!made) {
+      progressHidden = false;
+      const other = run && !running ? splatKeyName(splatKey(run.quality, run.short)) : null;
+      making = { what: 'splats', key, label: splatKeyName(key).toLowerCase(), text: other ? `Waiting for the ${other.toLowerCase()} to finish` : 'Starting', f: 0 };
+    }
+    splatting = job;
+    job.p = splatModel(project, quality, (what, p) => { if (making?.key === key) { making.text = what.replace(/ \(.*\)$/, ''); making.f = p; updateCard(); } })
       .then((sp) => {
-        if (!dev || G !== g || model?.origin !== origin || quality !== splatQuality.get() || short !== splatShorten.get()) return;
+        if (making?.key === key) making = null;
+        // (another kind chosen meanwhile, or a new model: these are kept, shown when chosen)
+        if (!dev || G !== g || model?.origin !== origin || wantKey() !== key) { updateCard(); describe(); return; }
         const D = splatData(sp.S, sp.n, origin), ord = new Uint32Array(Math.max(4, sp.n)), scratch = {}, v = viewKey();
         // (the first order made here, so the first picture is right; the worker's after)
         depthOrder(D, sp.n, v.e, v.fwd, ord, SF, scratch);
         const sb = buffer(D, GPUBufferUsage.STORAGE), ob = buffer(ord, GPUBufferUsage.STORAGE);
         // (the angle term, where the splats have one: else a stand-in, unread)
         const hb = buffer(sp.H ? sp.H.subarray(0, HF * sp.n) : new Float32Array(4), GPUBufferUsage.STORAGE);
-        G.splats = { sb, ob, hb, sh: !!sp.H, n: sp.n, D, ord, scratch, key: v.key, loss: sp.loss, sorter: null, busy: false, next: null, spare: null, bind: dev.createBindGroup({ layout: pipes.sLayout, entries: [{ binding: 0, resource: { buffer: sbuf } }, { binding: 1, resource: { buffer: sb } }, { binding: 2, resource: { buffer: ob } }, { binding: 3, resource: { buffer: hb } }] }) };
+        if (G.splats) dropSplats(G.splats);
+        G.splats = { skey: key, sb, ob, hb, sh: !!sp.H, n: sp.n, D, ord, scratch, key: v.key, loss: sp.loss, sorter: null, busy: false, next: null, spare: null, bind: dev.createBindGroup({ layout: pipes.sLayout, entries: [{ binding: 0, resource: { buffer: sbuf } }, { binding: 1, resource: { buffer: sb } }, { binding: 2, resource: { buffer: ob } }, { binding: 3, resource: { buffer: hb } }] }) };
         startSorter(G.splats);
-        if (view.show === 'splats') { describe(); draw(); }
+        updateCard(); describe(); draw();
       })
       .catch((e) => {
-        if (view.show === 'splats') { const back = model?.kind === 'scan' ? 'points' : 'mesh'; showBtns.forEach((x) => x.classList.toggle('on', x.dataset.v3show === back)); view.show = back; describe(); draw(); }
-        report(e);
+        if (making?.key === key) making = null;
+        updateCard(); describe(); draw();
+        if (!e?.cancelled) report(e);
       })
-      .finally(() => {
-        splatting = null;
-        // (the quality, or shortening, changed while it trained: now the one asked for)
-        if (open && view.show === 'splats' && G === g && !G?.splats && (quality !== splatQuality.get() || short !== splatShorten.get())) loadSplats();
-      });
+      .finally(() => { if (splatting === job) splatting = null; });
+    updateCard(); describe();
+  }
+  /** Going to Photoreal: where the quality chosen is not made but another is, that one. */
+  function preferMade() {
+    const project = getProject(), short = splatShorten.get(), q = splatQuality.get();
+    const run = splatTraining(project);
+    if (splatMade(project, q, short) || (run && run.quality === q)) return;
+    for (const [k, sh] of [...Object.keys(SPLATS).map((k) => [k, short]), ...Object.keys(SPLATS).map((k) => [k, !short])]) {
+      if (splatMade(project, k, sh)) { splatQuality.set(k); splatShorten.set(sh); syncSplatInputs(); return; }
+    }
+  }
+  function syncSplatInputs() { $('v3Splat').value = splatQuality.get(); $('v3MakeQuality').value = splatQuality.get(); $('v3Shorten').checked = splatShorten.get(); }
+
+  // ---------------- the card: what is not made yet, or how far it has got ----------------
+  const QHINT = {
+    speedy: 'Speedy is the quickest: a few minutes on a computer',
+    standard: 'Standard takes a few minutes on a computer',
+    fastfine: 'Fast fine is sharper close up, and takes about twice as long as Standard',
+    fine: 'Fine is sharper close up, and takes several times as long as Standard',
+    finest: 'Finest is the sharpest and the slowest: it can take an hour or more',
+  };
+  let progressHidden = false; // (the card's ✕ while something is made: the status line says how far)
+  function updateCard() {
+    const card = $('v3Make');
+    if (!open || !model) { card.hidden = true; return; }
+    const project = getProject(), q = splatQuality.get(), short = splatShorten.get(), shown = G?.splats, isS = view.show === 'splats', scan = model.kind === 'scan';
+    let mode = null;
+    if (making && (making.what === 'full' ? !isS : isS)) mode = progressHidden ? null : 'progress';
+    else if (isS && shown?.skey !== wantKey() && !splatDismissed) mode = 'splats';
+    else if (!isS && quickInstead && !fullDismissed && !scan) mode = 'full';
+    card.hidden = !mode;
+    describe();
+    if (!mode) return;
+    for (const [id, on] of [['v3MakeProg', mode === 'progress'], ['v3MakeCancel', mode === 'progress'], ['v3MakeGo', mode !== 'progress'], ['v3MakeAlt', mode !== 'progress'], ['v3MakeQ', mode === 'splats']]) $(id).hidden = !on;
+    card.dataset.mode = mode;
+    if (mode === 'progress') {
+      $('v3MakeTitle').textContent = `Making the ${making.label}`;
+      $('v3MakeText').textContent = `${making.text}… Look around meanwhile; it goes on if you close this.`;
+      $('v3MakeFill').style.width = `${Math.round(making.f * 100)}%`;
+      $('v3MakePct').textContent = `${Math.round(making.f * 100)}%`;
+      return;
+    }
+    if (mode === 'splats') {
+      const other = shown ? splatKeyName(shown.skey) : null;
+      $('v3MakeTitle').textContent = `Photoreal: ${splatKeyName(wantKey()).toLowerCase()}`;
+      $('v3MakeQuality').value = q;
+      $('v3MakeText').textContent = `Not made yet. ${QHINT[q] || ''}${project.mobile ? ', much longer on a phone (keep the screen on)' : ''}. ${other ? `Showing the ${other.toLowerCase()} until then.` : `Showing the ${scan ? 'LiDAR points' : 'surface'} until then.`}`;
+      $('v3MakeGo').textContent = 'Make splats';
+      $('v3MakeAlt').textContent = other ? `Keep ${other.replace(/ splats/, '').toLowerCase()}` : 'Not now';
+      return;
+    }
+    $('v3MakeTitle').textContent = 'Full 3D model';
+    $('v3MakeText').textContent = `Walls and the sides of things, from the photos. Not made yet (${(DETAIL[detail.get()]?.label || detail.get()).toLowerCase()} detail): it takes a few minutes${project.mobile ? ', more on a phone' : ''}. Showing the quick height-map surface until then.`;
+    $('v3MakeGo').textContent = 'Make full 3D';
+    $('v3MakeAlt').textContent = 'Not now';
   }
 
+  /** The status line: what is shown, in a few words (and what is being made, when the card is not up). */
   function describe() {
     if (!model) return;
-    const m = model.mesh, P = model.points;
-    if (view.show === 'splats' && !G?.splats && model.kind !== 'scan') return;
-    const what = model.kind === 'scan' && !(view.show === 'splats' && G?.splats) ? `${fmt(P?.n || 0)} LiDAR points from the phone's depth sensor${view.show === 'splats' ? ' (the splats are training)' : ''}`
-      : view.show === 'splats' ? `${fmt(G.splats.n)} Gaussian splats${splatShorten.get() ? ', needles shortened' : ''}: how the photos saw it (for looking, not measuring)`
-      : view.show === 'points' && P
-      ? `${fmt(P.n)} ${P.full ? '3D points' : P.dense ? 'dense points' : 'tie points (build with a dense point cloud for more)'}`
-      : model.kind === 'full' ? `Full 3D: ${fmt(m.nt)} triangles, ${fmt(m.step * 100)} cm voxels, textured from the photos`
-        : `${fmt(m.nt)} triangles, ${fmt(m.step * 100)} cm grid, within ${fmt(Math.max(m.tolerance, 0.005) * 100, m.tolerance < 0.1 ? 1 : 0)} cm`;
-    const touch = window.matchMedia?.('(pointer: coarse)').matches;
-    setStatus(`${what}. ${touch ? 'Drag to turn · two fingers to move · pinch to zoom · double-tap to centre.' : 'Drag to turn · right-drag or shift-drag to move · scroll to zoom · double-click to centre.'}`);
+    const m = model.mesh, P = model.points, Z = view.show === 'splats' ? G?.splats : null;
+    let what;
+    if (Z) what = `${splatKeyName(Z.skey)}: ${fmt(Z.n)}`;
+    else if (view.show === 'points' || !m) what = P ? `${fmt(P.n)} ${model.kind === 'scan' ? 'LiDAR points' : P.full ? '3D points' : P.dense ? 'dense points' : 'tie points'}` : '';
+    else what = model.kind === 'full' ? `Full 3D: ${fmt(m.nt)} triangles` : `Height map${quickInstead ? ' (quick)' : ''}: ${fmt(m.nt)} triangles, ${fmt(m.step * 100)} cm grid`;
+    if (making && $('v3Make').hidden) what += ` · making the ${making.label}: ${Math.round(making.f * 100)}%`;
+    setStatus(what);
+  }
+  let hintTimer = 0;
+  function hint() {
+    const el = $('v3Hint'), touch = window.matchMedia?.('(pointer: coarse)').matches;
+    el.textContent = touch ? 'Drag to turn · two fingers to move · pinch to zoom' : 'Drag to turn · right-drag to move · scroll to zoom · double-click to centre';
+    el.hidden = false; el.classList.remove('gone');
+    clearTimeout(hintTimer);
+    hintTimer = setTimeout(() => el.classList.add('gone'), 5000);
   }
 
   function reset() {
@@ -725,30 +822,70 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
   canvas.addEventListener('contextmenu', (ev) => ev.preventDefault());
   canvas.addEventListener('dblclick', (ev) => { centreOn(ev.offsetX, ev.offsetY); });
   canvas.addEventListener('wheel', (ev) => { ev.preventDefault(); zoom(Math.exp(ev.deltaY * (ev.deltaMode === 1 ? 0.05 : 0.0015))); clampView(); draw(); }, { passive: false });
-  window.addEventListener('keydown', (ev) => { if (open && ev.key === 'Escape') close(); });
+  window.addEventListener('keydown', (ev) => { if (open && ev.key === 'Escape') { if (!$('v3Opts').hidden) $('v3Opts').hidden = true; else close(); } });
   new ResizeObserver(() => draw()).observe(canvas);
 
   // ---------------- the controls ----------------
   const showBtns = els.root.querySelectorAll('[data-v3show]');
+  /** What is shown: the buttons, and which settings apply (the options panel shows only those). */
+  function setShow(v) {
+    view.show = v;
+    showBtns.forEach((x) => x.classList.toggle('on', x.dataset.v3show === v));
+    for (const k of ['mesh', 'points', 'splats']) els.root.classList.toggle(`v3-mode-${k}`, k === v);
+  }
   showBtns.forEach((b) => b.addEventListener('click', () => {
-    view.show = b.dataset.v3show;
-    showBtns.forEach((x) => x.classList.toggle('on', x === b));
+    setShow(b.dataset.v3show);
     if (view.show === 'points' && model && G) loadPoints();
-    if (view.show === 'splats' && model && G) loadSplats();
-    describe(); draw();
+    if (view.show === 'splats') { splatDismissed = false; preferMade(); if (model && G) loadSplats(); }
+    updateCard(); describe(); draw();
   }));
+  // the options panel (closed by a touch on the model, or Escape)
+  const opts = $('v3Opts'), optsBtn = $('v3OptsBtn');
+  const showOpts = (on) => { opts.hidden = !on; optsBtn.setAttribute('aria-expanded', String(on)); optsBtn.classList.toggle('on', on); els.root.classList.toggle('v3-opts-open', on); };
+  optsBtn.addEventListener('click', () => showOpts(opts.hidden));
+  canvas.addEventListener('pointerdown', () => showOpts(false));
+  // the card's buttons
+  $('v3MakeGo').addEventListener('click', () => {
+    const mode = $('v3Make').dataset.mode;
+    if (mode === 'splats') loadSplats({ make: true });
+    else if (mode === 'full') { fullWanted = true; load(); }
+  });
+  const notNow = () => {
+    const mode = $('v3Make').dataset.mode, shown = G?.splats;
+    if (mode === 'progress') progressHidden = true;
+    else if (mode === 'full') fullDismissed = true;
+    else if (mode === 'splats' && shown) {
+      // (keep the ones shown: the settings back to them)
+      const [q, sh] = shown.skey.split('+');
+      splatQuality.set(q); splatShorten.set(!!sh); syncSplatInputs();
+    } else if (mode === 'splats') { splatDismissed = true; setShow(base()); if (view.show === 'points') loadPoints(); }
+    updateCard(); describe(); draw();
+  };
+  $('v3MakeAlt').addEventListener('click', notNow);
+  $('v3MakeClose').addEventListener('click', notNow);
+  $('v3MakeCancel').addEventListener('click', () => {
+    // (the workers stopped: what they were making is dropped; for full 3D, the quick surface again)
+    const what = making?.what;
+    making = null;
+    getProject().pool.cancel();
+    if (what === 'full') { fullWanted = false; fullDismissed = true; if (open && dev) load(); }
+    updateCard(); describe();
+  });
+  $('v3MakeQuality').addEventListener('change', (e) => { splatQuality.set(e.target.value); syncSplatInputs(); loadSplats(); updateCard(); draw(); });
   $('v3Colour').addEventListener('change', (e) => { view.colour = e.target.value; draw(); });
   $('v3Exag').addEventListener('input', (e) => { view.exag = +e.target.value; $('v3ExagVal').textContent = `×${view.exag}`; draw(); });
-  $('v3Detail').addEventListener('change', (e) => { detail.set(e.target.value); if (open && dev) load(); });
-  // (another quality, or needles shortened or not: the splats trained again, or the ones kept for it)
+  $('v3Detail').addEventListener('change', (e) => { detail.set(e.target.value); fullWanted = false; fullDismissed = false; if (open && dev) load(); });
+  // (another quality, or needles shortened or not: the ones made for it at once; else the card
+  // offers to make them, the ones shown staying meanwhile)
   const splatsAgain = () => {
-    if (G?.splats) { dropSplats(G.splats); G.splats = null; }
-    if (open && dev && view.show === 'splats' && model && G) { loadSplats(); describe(); draw(); }
+    syncSplatInputs(); splatDismissed = false;
+    if (open && dev && view.show === 'splats' && model && G) loadSplats();
+    updateCard(); describe(); draw();
   };
   $('v3Splat').addEventListener('change', (e) => { splatQuality.set(e.target.value); splatsAgain(); });
   $('v3Shorten').addEventListener('change', (e) => { splatShorten.set(e.target.checked); splatsAgain(); });
   $('v3Method').addEventListener('change', (e) => {
-    method.set(e.target.value);
+    method.set(e.target.value); fullWanted = false; fullDismissed = false;
     const p = getProject(), many = !!p?.recon?.dense || resolveMethod(p, e.target.value) === 'full';
     showBtns.forEach((b) => { if (b.dataset.v3show === 'points') b.textContent = many ? 'Points' : 'Tie points'; });
     if (open && dev) load();
@@ -771,7 +908,7 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
   /** Take up a saved view (state()): what shows now, where it looks from once the model is in. */
   function applyState(st) {
     if (!st) return;
-    if (['mesh', 'points', 'splats'].includes(st.show)) { view.show = st.show; showBtns.forEach((b) => b.classList.toggle('on', b.dataset.v3show === st.show)); }
+    if (['mesh', 'points', 'splats'].includes(st.show)) setShow(st.show);
     if (['photo', 'plain', 'height'].includes(st.colour)) { view.colour = st.colour; $('v3Colour').value = st.colour; }
     if (st.exag >= 1 && st.exag <= 5) { view.exag = st.exag; $('v3Exag').value = String(st.exag); $('v3ExagVal').textContent = `×${st.exag}`; }
     restore = Array.isArray(st.target) && [st.dist, st.yaw, st.pitch, ...st.target].every(Number.isFinite) ? st : null;
@@ -781,18 +918,28 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
     const project = getProject(), scan = !!project?.scan;
     if (!scan && (!project?.map || !project.recon)) return;
     if (st) { freeGPU(); model = null; applyState(st); }
-    // (a phone scan: no mesh, nor its settings; the splats straight away)
+    // (a phone scan: no surface, nor its settings; Photoreal, its card offering to make the splats)
     els.root.classList.toggle('v3-scan', scan);
-    if (scan && !st && view.show === 'mesh') { view.show = 'splats'; showBtns.forEach((b) => b.classList.toggle('on', b.dataset.v3show === 'splats')); }
+    // (never something slow made by itself: Photoreal only where splats are made, or training)
+    if (scan && view.show === 'mesh') setShow('splats');
+    else if (view.show === 'splats' && !scan) {
+      const any = Object.keys(SPLATS).some((q) => splatMade(project, q, false) || splatMade(project, q, true));
+      if (!any && !splatTraining(project)) setShow('mesh');
+    }
+    if (view.show === 'splats') preferMade();
+    setShow(view.show);
+    splatDismissed = false;
+    showOpts(false);
+    hint();
     open = true;
     els.root.hidden = false;
     document.body.classList.add('v3-open');
     $('v3Close').focus({ preventScroll: true });
     showMsg('');
     $('v3Detail').value = detail.get();
-    $('v3Splat').value = splatQuality.get();
-    $('v3Shorten').checked = splatShorten.get();
-    $('v3Download').textContent = scan ? 'Download splats' : 'Download 3D model';
+    syncSplatInputs();
+    $('v3DownloadText').textContent = scan ? 'Download splats' : 'Download 3D model';
+    $('v3Download').title = scan ? 'Download the splats (.ply)' : 'Download the 3D model (the format chosen with the downloads)';
     $('v3Method').value = method.get();
     const hasDense = scan || !!project.recon.dense || resolveMethod(project, method.get()) === 'full';
     showBtns.forEach((b) => { if (b.dataset.v3show === 'points') b.textContent = hasDense ? 'Points' : 'Tie points'; });
@@ -801,6 +948,7 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
   }
   function close() {
     if (!open) return;
+    showOpts(false); $('v3Make').hidden = true;
     open = false; loading++;
     els.root.hidden = true;
     document.body.classList.remove('v3-open');

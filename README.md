@@ -218,10 +218,20 @@ the browser the *High performance* GPU and restart it. The note then names the g
 surface with the map as its texture, drawn on the graphics processor (WebGPU; the same browsers as
 above). Drag with one finger or the left mouse button to turn it, use two fingers or the right
 button (or shift-drag) to move, pinch or scroll to zoom, and double-tap a spot to centre on it.
-*Points* shows the dense point cloud (or the tie points, coloured by height, without one); *Colour*
-switches between the photo, plain grey and height colours (plain and height are shaded, to show the
-shape); *Height* exaggerates the relief up to five times; *Top* looks straight down and *Reset* goes
-back to the start. The N button turns north back up.
+The bar along the bottom chooses *Surface*, *Points* (the dense point cloud, or the tie points,
+coloured by height, without one) or *Photoreal*; ⚙ *Options* opens the settings for what is shown
+(only those): *Colour* switches between the photo, plain grey and height colours (plain and height
+are shaded, to show the shape), *Height* exaggerates the relief up to five times, *Model* and
+*Detail* (below), the splats' *Quality*, *View from above* and *Save project*. ⟲ goes back to the
+start view, ⬇ downloads what is shown, and the N button turns north back up. On a phone the buttons
+show only their icons.
+
+Nothing slow starts by itself. Opening the 3D view shows what has been made already; Gaussian
+splats (*Photoreal*) and the full 3D model are made only when you press *Make* in the card that
+says what they are and roughly how long they take, and *Cancel* stops them (✕ hides the card and
+lets them carry on; the status line keeps the progress). Until the full 3D model is made, the view
+shows the quick height-map model; until splats are made, the surface or the points. Choosing
+another quality shows the splats you have until the new ones are made.
 
 The surface is the dense surface when the map has one, else the tie-point surface. It is made into a
 mesh of right-angled triangles that are only split where the surface bends, so flat ground takes few
@@ -393,9 +403,9 @@ not a surface, and nothing new is seen (the side no photo saw stays empty or blu
   term from each splat's mean direction (as now in the code) should stop that, but is not yet
   measured either. The 3D view and the `.ply` reader do show colour by angle in splat files from
   other tools (their first band).
-- *Shorten needles* in the 3D view, by *Splats* (the same as *Shorten needle-like splats* by
-  *Gaussian splats quality* with the downloads; a test, off unless ticked. The first tick trains
-  the splats again with needles shortened; both kinds are then kept, as each quality is, and saved
+- *Shorten needles* in the 3D view's options (the same as *Shorten needle-like splats* by
+  *Gaussian splats quality* with the downloads; a test, off unless ticked. After the first tick,
+  *Make* trains the splats again with needles shortened; both kinds are then kept, as each quality is, and saved
   with the project, so ticking and unticking switches between them at once, and the download is
   the kind shown): a drone's
   photos show each splat's outline across the line they look along, but say much less about its
@@ -414,7 +424,8 @@ not a surface, and nothing new is seen (the side no photo saw stays empty or blu
   a splat to its narrowest width instead of its widest also cut down the upright sheets that make
   the sides of things (45° views 0.8 dB worse). Short trainings have few needles to cut (they
   appear as splats split and grow), so the change shows most on Fast fine, Fine and Finest.
-- *Splats* in the 3D view (and *Gaussian splats quality* by the downloads) sets how sharp they are
+- *Quality* in the 3D view (in the *Make* card and the options; also *Gaussian splats quality* by
+  the downloads) sets how sharp they are
   close up: a splat can be no sharper than the photos it learns from, and fine detail needs many
   splats. On a computer *Standard* learns from the photos at 1280 px with 3000 steps and up to
   750,000 splats, *Fast fine* 2000 px, 4900 steps and 1.5 million, *Fine* 2000 px, 7000 steps and 2
@@ -504,8 +515,9 @@ that defeat matching do not matter.
 - **LiDAR points.** The confident depths within 4.5 m, off depth edges (where the sensor smears the
   front onto the back), joined in 1 cm voxels and kept where at least two frames saw them, coloured
   from the frames: the splats start from them, so the room is in place from the first step.
-- **The 3D view** opens on the points, from where the phone started, and trains the splats
-  (*Splats* sets the quality, as for photos); *Download splats* gives the `.ply` (metres, z up,
+- **The 3D view** opens on the points, from where the phone started; *Make splats* in its card
+  trains the splats (choose the quality there, as for photos; nothing starts by itself), and
+  *Download splats* then gives the `.ply` (metres, z up,
   from where the recording started). *Copy log* by the processing log copies everything the app
   did, with its version and the browser, to paste into a message.
 - **Not yet:** a plain video without the scanner's positions (the app would have to work out the

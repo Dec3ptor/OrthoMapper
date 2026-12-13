@@ -344,10 +344,41 @@ body.v3-open { overscroll-behavior: none; }
   .v3-bar::-webkit-scrollbar { display: none; }
   .v3-bar > * { flex: none; }
   .v3-bar input[type=range] { width: 80px; }
+  .v3-bar .seg button { padding: 6px 9px; }
+  .v3-ic .tx { display: none; }
+  .v3-ic { min-width: 38px; font-size: 16px; }
 }
+.v3-ic { display: inline-flex; align-items: center; gap: 6px; }
+.v3-ic .tx { font-size: 13px; }
 .gpu-fix { border-left: 3px solid var(--warn); background: var(--panel); border-radius: 8px; padding: 6px 10px; margin: 4px 0 8px; }
 .gpu-fix p { margin: 0 0 6px; }
 
 /* a phone scan in the 3D view: no surface, heights or north */
-.v3-scan [data-v3show="mesh"], .v3-scan label:has(#v3Exag), .v3-scan label:has(#v3Method), .v3-scan label:has(#v3Detail), .v3-scan #v3Compass, .v3-scan #v3Save { display: none; }
+.v3-scan [data-v3show="mesh"], .v3-scan [data-map], .v3-scan #v3Compass, .v3-scan #v3Save, .v3-scan #v3Top { display: none !important; }
+/* the settings: only those for what is shown */
+.v3-opts { z-index: 2; position: absolute; left: 12px; bottom: calc(max(10px, env(safe-area-inset-bottom)) + 58px); display: flex; flex-direction: column; align-items: flex-start; gap: 10px; padding: 12px 14px; background: rgba(10,14,16,.94); border: 1px solid #3b4a4e; border-radius: 12px; font-size: 13px; max-width: calc(100vw - 24px); }
+.v3-opts > [data-for] { display: none; align-items: center; gap: 8px; white-space: nowrap; }
+.v3-mode-mesh .v3-opts > [data-for~="mesh"], .v3-mode-points .v3-opts > [data-for~="points"], .v3-mode-splats .v3-opts > [data-for~="splats"] { display: inline-flex; }
+.v3-opts select { min-height: 32px; border-radius: 8px; border: 1px solid #3b4a4e; background: #232b2e; color: #eef3f3; padding: 0 6px; max-width: 70vw; }
+.v3-opts input[type=range] { width: 120px; }
+.v3-opts .btn, .v3-make .btn { background: #232b2e; color: #eef3f3; border-color: #3b4a4e; }
+.v3-opts .btn.primary, .v3-make .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+.v3-gap { flex: 1; }
+.v3-hint { position: absolute; left: 50%; top: calc(max(8px, env(safe-area-inset-top)) + 54px); transform: translateX(-50%); margin: 0; padding: 6px 12px; border-radius: 999px; background: rgba(10,14,16,.8); font-size: 12px; color: #c6d3d4; white-space: nowrap; max-width: calc(100vw - 24px); overflow: hidden; text-overflow: ellipsis; transition: opacity .6s; pointer-events: none; }
+.v3-hint.gone { opacity: 0; }
+/* the card offering what is not made yet (and its progress while it is made) */
+.v3-make { position: absolute; left: 50%; transform: translateX(-50%); bottom: calc(max(10px, env(safe-area-inset-bottom)) + 62px); width: min(440px, calc(100vw - 24px)); background: rgba(10,14,16,.94); border: 1px solid #3b4a4e; border-radius: 14px; padding: 12px 14px; box-shadow: 0 8px 30px rgba(0,0,0,.35); }
+.v3-make-head { display: flex; align-items: center; gap: 8px; }
+.v3-make-head b { flex: 1; font-size: 15px; }
+.v3-make-x { background: transparent; border: 0; color: #c6d3d4; font-size: 16px; width: 32px; height: 32px; border-radius: 50%; }
+.v3-make p { margin: 6px 0 10px; color: #c6d3d4; line-height: 1.4; }
+.v3-make-q { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; font-size: 13px; }
+.v3-make-q select { flex: 1; min-height: 34px; border-radius: 8px; border: 1px solid #3b4a4e; background: #232b2e; color: #eef3f3; padding: 0 6px; }
+.v3-make-prog { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; }
+.v3-make-bar { flex: 1; height: 6px; border-radius: 3px; background: #2c3639; overflow: hidden; }
+.v3-make-bar i { display: block; height: 100%; width: 0; background: var(--accent); transition: width .3s; }
+.v3-make-btns { display: flex; gap: 8px; flex-wrap: wrap; }
+.v3-make-btns .btn[hidden] { display: none; }
+.v3-opts[hidden], .v3-make[hidden], .v3-hint[hidden], .v3-opts-open .v3-make { display: none; }
+.v3-bar .btn.on { background: #33464b; }
 #logCard summary .btn { margin-left: 0.6em; vertical-align: middle; }

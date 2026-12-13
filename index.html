@@ -459,19 +459,32 @@
     <button id="v3Close" class="v3-close" aria-label="Close the 3D view">✕</button>
   </div>
   <p id="v3Msg" class="v3-msg" hidden></p>
+  <p id="v3Hint" class="v3-hint" hidden></p>
   <button id="v3Compass" class="v3-compass" title="Face north" aria-label="Face north"><span>N</span></button>
+  <!-- what the chosen view needs that is not made yet: made only when asked (it takes minutes) -->
+  <div id="v3Make" class="v3-make" hidden role="region" aria-live="polite">
+    <div class="v3-make-head"><b id="v3MakeTitle"></b><button id="v3MakeClose" class="v3-make-x" aria-label="Not now" title="Not now">✕</button></div>
+    <p id="v3MakeText" class="small"></p>
+    <label id="v3MakeQ" class="v3-make-q">Quality <select id="v3MakeQuality"><option value="speedy">Speedy: quickest</option><option value="standard">Standard</option><option value="fastfine">Fast fine: sharper</option><option value="fine">Fine: sharper, slow</option><option value="finest">Finest: slowest</option></select></label>
+    <div id="v3MakeProg" class="v3-make-prog" hidden><div class="v3-make-bar"><i id="v3MakeFill"></i></div><span id="v3MakePct" class="small"></span></div>
+    <div class="v3-make-btns"><button id="v3MakeGo" class="btn primary"></button><button id="v3MakeAlt" class="btn"></button><button id="v3MakeCancel" class="btn" hidden>Cancel</button></div>
+  </div>
+  <!-- the settings for what is shown (only those that apply to it) -->
+  <div id="v3Opts" class="v3-opts" hidden>
+    <label data-for="mesh points">Colour <select id="v3Colour"><option value="photo">Photo</option><option value="plain">Plain</option><option value="height">Height</option></select></label>
+    <label data-for="mesh">Height <input type="range" id="v3Exag" min="1" max="5" step="0.5" value="1"> <span id="v3ExagVal">×1</span></label>
+    <label data-for="mesh points" data-map>Model <select id="v3Method"><option value="auto">Auto</option><option value="height">Height map (quick)</option><option value="full">Full 3D (walls; slow the first time)</option></select></label>
+    <label data-for="mesh points" data-map>Detail <select id="v3Detail"><option value="low">Low</option><option value="medium">Medium</option><option value="high">High</option></select></label>
+    <label data-for="splats" title="Photoreal: Gaussian splats' quality (finer: sharper close up, but slower to make). One not made yet is offered to make, never made by itself.">Quality <select id="v3Splat"><option value="speedy">Speedy</option><option value="standard">Standard</option><option value="fastfine">Fast fine</option><option value="fine">Fine</option><option value="finest">Finest</option></select></label>
+    <label data-for="splats" title="Photoreal: shorten needle-like splats while training (a test: a little clearer from low angles and close up, a little softer from where the photos were taken). Kept apart from the others: changing it offers to make that kind if it is not made yet."><input type="checkbox" id="v3Shorten"> Shorten needles</label>
+    <div class="row wrap" data-for="mesh points splats"><button id="v3Top" class="btn small">View from above</button><button id="v3Save" class="btn small" title="The whole project, with the 3D models, splats and this view, to open again later">Save project</button></div>
+  </div>
   <div class="v3-bar">
-    <div class="seg" role="group" aria-label="Show"><button data-v3show="mesh" class="on">Surface</button><button data-v3show="points">Points</button><button data-v3show="splats" title="Gaussian splats: how the photos saw it (trained on the GPU the first time: minutes)">Photoreal</button></div>
-    <label>Colour <select id="v3Colour"><option value="photo">Photo</option><option value="plain">Plain</option><option value="height">Height</option></select></label>
-    <label>Height <input type="range" id="v3Exag" min="1" max="5" step="0.5" value="1"> <span id="v3ExagVal">×1</span></label>
-    <label>Model <select id="v3Method"><option value="auto">Auto</option><option value="height">Height map</option><option value="full">Full 3D</option></select></label>
-    <label>Detail <select id="v3Detail"><option value="low">Low</option><option value="medium">Medium</option><option value="high">High</option></select></label>
-    <label title="Photoreal: Gaussian splats' quality (finer: sharper close up, but slower to make)">Splats <select id="v3Splat"><option value="speedy">Speedy</option><option value="standard">Standard</option><option value="fastfine">Fast fine</option><option value="fine">Fine</option><option value="finest">Finest</option></select></label>
-    <label title="Photoreal: shorten needle-like splats while training (a test: a little clearer from low angles and close up, a little softer from where the photos were taken). Changing it trains the splats again."><input type="checkbox" id="v3Shorten"> Shorten needles</label>
-    <button id="v3Top" class="btn small">Top</button>
-    <button id="v3Reset" class="btn small">Reset</button>
-    <button id="v3Download" class="btn small">Download 3D model</button>
-    <button id="v3Save" class="btn small" title="The whole project, with the 3D models, splats and this view, to open again later">Save project</button>
+    <div class="seg" role="group" aria-label="Show"><button data-v3show="mesh" class="on">Surface</button><button data-v3show="points">Points</button><button data-v3show="splats" title="Gaussian splats: how the photos saw it (made when you ask: minutes)">Photoreal</button></div>
+    <button id="v3OptsBtn" class="btn small v3-ic" aria-expanded="false" aria-controls="v3Opts" title="Options"><span aria-hidden="true">⚙</span><span class="tx">Options</span></button>
+    <button id="v3Reset" class="btn small v3-ic" title="Back to the whole model" aria-label="Reset the view"><span aria-hidden="true">⟲</span><span class="tx">Reset view</span></button>
+    <span class="v3-gap"></span>
+    <button id="v3Download" class="btn small v3-ic" title="Download"><span aria-hidden="true">⬇</span><span class="tx" id="v3DownloadText">Download</span></button>
   </div>
 </div>
 
