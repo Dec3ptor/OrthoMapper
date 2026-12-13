@@ -316,7 +316,27 @@
         <p id="mDroneNote" class="muted small"></p>
       </div>
       <div class="card">
-        <h2>Flight</h2>
+        <h2>Flights</h2>
+        <p class="muted small">Flown one after another in one route. Tap a flight to change its settings below.</p>
+        <ol id="mFlights" class="flight-list"></ol>
+        <div class="row wrap flight-add">
+          <span class="small">Add a flight:</span>
+          <button type="button" class="btn small" data-add="orbit">+ Orbit</button>
+          <button type="button" class="btn small" data-add="grid">+ Grid</button>
+          <button type="button" class="btn small" data-add="double">+ Double grid</button>
+          <button type="button" class="btn small" data-add="oblique">+ Oblique</button>
+        </div>
+        <label class="field">At the end
+          <select id="mEnd">
+            <option value="goHome">Return home and land</option>
+            <option value="autoLand">Land where it finishes</option>
+            <option value="noAction">Hover where it finishes</option>
+            <option value="gotoFirstWaypoint">Fly back to the first waypoint</option>
+          </select>
+        </label>
+      </div>
+      <div class="card">
+        <h2 id="mFlightTitle">Flight</h2>
         <label class="field">Preset
           <select id="mPreset">
             <option value="custom">Custom</option>

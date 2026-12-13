@@ -584,9 +584,20 @@ template, make a layout from your `.qpt` (*Layout Manager → Create from templa
 Draw an area, pick the drone, and start from a preset (quick or detailed 2D map, trees and crops, 3D
 model of buildings, orbit of a structure, hilly site) or set it up yourself:
 
-- **Pattern**: grid; double grid (a second pass at 90°); oblique double grid (camera tilted, lines run
-  past the area so its edges are seen from four sides; for 3D models); or orbit (a circle around a
-  structure with the camera turned to its centre).
+- **Flights**: a plan is one or more flights over the area, flown one after another in a single
+  route, each with its own pattern, height, overlap, camera angle and speed: for example an orbit
+  at 30 m, another orbit at 50 m (the camera looking down more steeply), then a grid at 70 m, then
+  home. *Add a flight* (+ Orbit, + Grid, + Double grid, + Oblique) copies the one you are editing
+  with the new pattern (another orbit goes 20 m higher); tap a flight in the list to change it, and
+  move it earlier or later, or remove it, with its arrows and ✕. Between flights at different
+  heights the drone climbs before it moves on, or moves before it comes down, so it never cuts
+  through what it was flying round; the camera tilts as each flight starts, and no photos are
+  taken on those moves. On the map each flight has its own colour and the moves are dashed.
+  *At the end* sets what the drone does after the last photo: return home and land (the default),
+  land where it finishes, hover there, or fly back to the first waypoint.
+- **Pattern** (each flight's): grid; double grid (a second pass at 90°); oblique double grid
+  (camera tilted, lines run past the area so its edges are seen from four sides; for 3D models);
+  or orbit (a circle around a structure with the camera turned to its centre).
 - **Height** (or a target ground resolution), overlap, line direction and speed.
 - **Taking photos**: stop at each photo (sharpest, and no rolling-shutter skew), with an optional pause
   before each one so the drone settles; or fly through and shoot every N metres or seconds.

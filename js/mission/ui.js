@@ -1,6 +1,7 @@
-// Mission planner tab: draw an area, set flight parameters, preview lines, export KMZ/KML.
+// Mission planner tab: draw an area, add flights (orbits, grids…) flown in turn, set each one's
+// parameters, preview the route, export KMZ/KML.
 import { DRONES, footprintAt, heightForGsd } from './drones.js';
-import { planMission } from './planner.js';
+import { planFlights, PATTERNS } from './planner.js';
 import { terrariumDem, geoTiffDem } from './terrain.js';
 import { buildMissionKmz, readMissionKmz, areaKml, readAreaFile } from './wpml.js';
 import { download } from '../exports.js';
@@ -34,10 +35,17 @@ export function initPlanner(map, L, { toast }) {
   const sel = $('mDrone');
   sel.innerHTML = Object.entries(DRONES).map(([k, d]) => `<option value="${k}">${d.name}</option>`).join('');
   const saved = JSON.parse(localStorage.getItem(KEY) || '{}');
-  const fields = ['mPreset', 'mPattern', 'mAlt', 'mFront', 'mSide', 'mAngle', 'mMargin', 'mSpeed', 'mPitch', 'mTrigger', 'mHover', 'mTerrain', 'mMaxWp', 'mBattery'];
+  const fields = ['mPreset', 'mPattern', 'mAlt', 'mFront', 'mSide', 'mAngle', 'mMargin', 'mSpeed', 'mPitch', 'mTrigger', 'mHover', 'mTerrain', 'mMaxWp', 'mBattery', 'mEnd'];
   sel.value = saved.drone && DRONES[saved.drone] ? saved.drone : 'mini5pro';
   if (saved.cross && !saved.mPattern) saved.mPattern = 'double'; // the old crosshatch switch
   for (const f of fields) if (saved[f] != null && saved[f] !== '') $(f).value = saved[f];
+  // ---- the flights, flown in turn: each its own settings; the form shows the one chosen (cur) ----
+  const FLIGHT = ['mPreset', 'mPattern', 'mAlt', 'mFront', 'mSide', 'mAngle', 'mMargin', 'mSpeed', 'mPitch', 'mTrigger', 'mHover'];
+  const readFlight = () => Object.fromEntries(FLIGHT.map((f) => [f, $(f).value]));
+  const writeFlight = (F) => { for (const f of FLIGHT) if (F[f] != null) $(f).value = F[f]; };
+  let flights = Array.isArray(saved.flights) && saved.flights.length ? saved.flights : [readFlight()];
+  let cur = Math.max(0, Math.min(flights.length - 1, saved.cur | 0));
+  writeFlight(flights[cur]);
   if (Array.isArray(saved.area)) area = saved.area;
   let takeoff = Array.isArray(saved.takeoff) ? saved.takeoff : null;
   let takeoffMarker = null, placingTakeoff = false;
@@ -57,7 +65,8 @@ export function initPlanner(map, L, { toast }) {
   function syncGsd() { const h = +$('mAlt').value; if (h > 0) $('mGsd').value = (footprintAt(drone(), h).gsd * 100).toFixed(2); }
   $('mAlt').addEventListener('input', () => { syncGsd(); replan(); });
   $('mGsd').addEventListener('input', () => { const g = +$('mGsd').value; if (g > 0) $('mAlt').value = Math.round(heightForGsd(drone(), g / 100)); replan(); });
-  for (const f of fields.filter((x) => !['mAlt', 'mPreset', 'mTerrain'].includes(x))) $(f).addEventListener('input', () => { $('mPreset').value = 'custom'; replan(); });
+  for (const f of fields.filter((x) => !['mAlt', 'mPreset', 'mTerrain', 'mEnd'].includes(x))) $(f).addEventListener('input', () => { $('mPreset').value = 'custom'; replan(); });
+  $('mEnd').addEventListener('change', replan);
   $('mAlt').addEventListener('input', () => { $('mPreset').value = 'custom'; });
   $('mPreset').addEventListener('change', () => {
     const P = PRESETS[$('mPreset').value];
@@ -185,16 +194,80 @@ export function initPlanner(map, L, { toast }) {
 
   // ---- plan ----
   let timer = null;
-  function replan() { clearTimeout(timer); timer = setTimeout(doPlan, 120); save(); }
-  function params() {
+  function replan() { flights[cur] = readFlight(); clearTimeout(timer); timer = setTimeout(doPlan, 120); save(); }
+  // each flight's settings; those all share (the drone, limits, the ground, the end)
+  function flightParams(F) {
+    const num = (id) => (F[id] == null || F[id] === '' ? null : +F[id]);
+    return {
+      height: num('mAlt') || 80, front: (num('mFront') ?? 80) / 100, side: (num('mSide') ?? 70) / 100,
+      angle: num('mAngle'), margin: num('mMargin') ?? 0, speed: num('mSpeed'), pitch: num('mPitch') ?? -90,
+      trigger: F.mTrigger || 'waypoint', pattern: F.mPattern || 'grid', hover: num('mHover') || 0,
+    };
+  }
+  function shared() {
     const num = (id) => ($(id).value === '' ? null : +$(id).value);
     return {
-      drone: drone(), height: num('mAlt') || 80, front: (num('mFront') ?? 80) / 100, side: (num('mSide') ?? 70) / 100,
-      angle: num('mAngle'), margin: num('mMargin') ?? 0, speed: num('mSpeed'), pitch: num('mPitch') ?? -90,
-      trigger: $('mTrigger').value, pattern: $('mPattern').value, hover: num('mHover') || 0, maxWaypoints: num('mMaxWp'), battery: num('mBattery'),
+      drone: drone(), maxWaypoints: num('mMaxWp'), battery: num('mBattery'), end: $('mEnd').value,
       terrain: $('mTerrain').value !== 'off' && dem && takeoff ? { at: dem.at, takeoff, source: dem.source, bare: !!dem.bare } : null,
     };
   }
+
+  // ---- the flights' list: choose one to edit, add, move, remove ----
+  let fitRoute = false; // (after adding a flight: the map zoomed out to the whole route)
+  const flightName = (F) => `${PATTERNS[F.mPattern] || 'Grid'} at ${F.mAlt || 80} m`;
+  const END = { goHome: 'return home and land', autoLand: 'land where it finishes', noAction: 'hover where it finishes', gotoFirstWaypoint: 'fly back to the first waypoint' };
+  function renderFlights() {
+    const n = flights.length;
+    $('mFlights').innerHTML = flights.map((F, k) => {
+      const s = plan?.flights?.[k];
+      const sub = s ? `${fmt(s.photos)} photos · ~${fmt(Math.max(1, s.time / 60))} min · camera ${s.pitch}°${s.radius ? ` · ${fmt(s.radius)} m round` : ''}` : 'outline the area to see it';
+      return `<li class="flight-row${k === cur ? ' on' : ''}" data-k="${k}"><span class="sw" style="background:${COLORS[k % COLORS.length]}"></span>` +
+        `<span class="fr-text"><b>${k + 1}. ${flightName(F)}</b><span>${sub}</span></span>` +
+        `<button type="button" data-act="up" title="Fly it earlier" aria-label="Fly it earlier"${k ? '' : ' disabled'}>↑</button>` +
+        `<button type="button" data-act="down" title="Fly it later" aria-label="Fly it later"${k < n - 1 ? '' : ' disabled'}>↓</button>` +
+        `<button type="button" data-act="del" title="Remove it" aria-label="Remove it"${n > 1 ? '' : ' disabled'}>✕</button></li>`;
+    }).join('') + `<li class="flight-row end"><span class="sw" style="background:#888"></span><span class="fr-text"><b>Then ${END[$('mEnd').value] || END.goHome}</b></span></li>`;
+    $('mFlightTitle').textContent = n > 1 ? `Flight ${cur + 1} of ${n}: ${flightName(flights[cur])}` : 'Flight';
+  }
+  function choose(k) {
+    flights[cur] = readFlight();
+    cur = k;
+    writeFlight(flights[cur]);
+    syncGsd(); renderFlights(); replan();
+  }
+  $('mFlights').addEventListener('click', (e) => {
+    const row = e.target.closest('.flight-row[data-k]');
+    if (!row) return;
+    const k = +row.dataset.k, act = e.target.closest('button')?.dataset.act;
+    flights[cur] = readFlight();
+    if (act === 'up' || act === 'down') {
+      const j = act === 'up' ? k - 1 : k + 1;
+      if (j < 0 || j >= flights.length) return;
+      [flights[k], flights[j]] = [flights[j], flights[k]];
+      cur = cur === k ? j : cur === j ? k : cur;
+    } else if (act === 'del') {
+      if (flights.length < 2) return;
+      flights.splice(k, 1);
+      if (cur > k || cur >= flights.length) cur--;
+    } else if (k !== cur) { choose(k); return; } else return;
+    writeFlight(flights[cur]); syncGsd(); renderFlights(); replan();
+  });
+  // a new flight: the one being edited copied, as the pattern asked for (another orbit 20 m higher)
+  document.querySelectorAll('[data-add]').forEach((b) => b.addEventListener('click', () => {
+    flights[cur] = readFlight();
+    const pattern = b.dataset.add, last = flights[flights.length - 1], F = { ...flights[cur], mPattern: pattern, mPreset: 'custom' };
+    F.mPitch = pattern === 'oblique' ? '-60' : '-90';
+    if (pattern === 'orbit') {
+      F.mTrigger = 'waypoint';
+      F.mAlt = last.mPattern === 'orbit' ? String((+last.mAlt || 40) + 20) : F.mAlt;
+      if (!(+F.mMargin > 0)) F.mMargin = '15';
+    }
+    flights.push(F);
+    cur = flights.length - 1;
+    writeFlight(F); syncGsd(); renderFlights(); replan();
+    fitRoute = true;
+    toast(`Added flight ${cur + 1}: ${flightName(F)}. Its settings are below.`);
+  }));
   function triggerUi() {
     const orbit = $('mPattern').value === 'orbit', stop = orbit || $('mTrigger').value === 'waypoint';
     $('mTrigger').disabled = orbit;
@@ -208,30 +281,46 @@ export function initPlanner(map, L, { toast }) {
     if ($('mTerrain').value !== 'off' && !takeoff && area.length >= 3) { takeoff = area[0].slice(); showTakeoff(); }
     if (demStale()) { updateTerrain(); }
     planLayer.clearLayers();
-    plan = area.length >= 3 ? planMission(area, params()) : null;
+    plan = area.length >= 3 ? planFlights(area, flights.map(flightParams), shared()) : null;
+    renderFlights();
     const st = $('mStats');
     if (!plan) {
       st.innerHTML = '<p class="muted small" style="grid-column:1/-1">Outline an area on the map to see the flight plan.</p>';
       $('mAdvice').innerHTML = ''; $('mMissions').innerHTML = '';
       return;
     }
-    const T = plan.total;
+    const T = plan.total, F = plan.flights[cur] || plan.flights[0], many = plan.flights.length > 1, of = many ? ` (flight ${cur + 1})` : '';
     const stat = (l, v) => `<div class="stat"><b>${v}</b><span>${l}</span></div>`;
-    const heightStat = plan.terrain ? stat('height above take-off', `${fmt(Math.min(...plan.missions.flatMap((m) => m.waypointsLL.map((w) => w.height ?? plan.height))))}–${fmt(plan.maxHeight)} m`) : '';
-    st.innerHTML = stat('area', `${fmt(plan.area / 10000, 2)} ha`) + stat('resolution', `${fmt(plan.footprint.gsd * 100, 2)} cm/px`) +
-      stat('photos', fmt(T.photos)) + stat('waypoints', fmt(T.waypoints)) + stat('flight time', `${fmt(T.time / 60, 0)} min`) +
-      stat('missions', plan.missions.length) + stat('speed', `${fmt(plan.speed, 1)} m/s`) + (plan.orbit ? stat('radius', `${fmt(plan.orbit.radius)} m`) + stat('camera pitch', `${plan.pitch}°`) : stat('line spacing', `${fmt(plan.lineSpacing, 1)} m`)) +
-      stat('photo spacing', `${fmt(plan.photoSpacing, 1)} m`) + heightStat;
+    const heightStat = plan.terrain || many ? stat('height above take-off', `${fmt(plan.minHeight)}–${fmt(plan.maxHeight)} m`) : '';
+    st.innerHTML = stat('area', `${fmt(plan.area / 10000, 2)} ha`) + stat('photos', fmt(T.photos)) + stat('waypoints', fmt(T.waypoints)) +
+      stat('flight time', `${fmt(T.time / 60, 0)} min`) + stat('missions', plan.missions.length) + heightStat +
+      stat(`resolution${of}`, `${fmt(F.gsd * 100, 2)} cm/px`) + stat(`speed${of}`, `${fmt(F.speed, 1)} m/s`) +
+      (F.radius ? stat(`radius${of}`, `${fmt(F.radius)} m`) + stat(`camera pitch${of}`, `${F.pitch}°`) : stat(`line spacing${of}`, `${fmt(F.lineSpacing, 1)} m`)) +
+      stat(`photo spacing${of}`, `${fmt(F.photoSpacing, 1)} m`);
     $('mAdvice').innerHTML = plan.advice.map((x) => `<li class="${x.level}">${x.text}</li>`).join('');
+    // the route: each flight in its colour, climbs and moves between flights dashed
+    const colOf = (w) => COLORS[(w.flight ?? 0) % COLORS.length];
     plan.missions.forEach((m, k) => {
-      const col = COLORS[k % COLORS.length];
-      L.polyline(m.waypointsLL.map((w) => [w.lat, w.lon]), { color: col, weight: 2.5, opacity: 0.95 }).addTo(planLayer);
-      if (m.waypointsLL.length <= 1500) for (const w of m.waypointsLL) L.circleMarker([w.lat, w.lon], { radius: 2.5, color: col, weight: 1, fillOpacity: 1, interactive: false }).addTo(planLayer);
-      const s = m.waypointsLL[0];
-      L.marker([s.lat, s.lon], { icon: L.divIcon({ className: '', html: `<div style="background:${col};color:#fff;border-radius:10px;padding:0 6px;font-weight:700;font-size:12px;white-space:nowrap">Start ${plan.missions.length > 1 ? k + 1 : ''}</div>`, iconAnchor: [0, 22] }), interactive: false }).addTo(planLayer);
+      const w = m.waypointsLL, line = (pts, st2) => L.polyline(pts.map((q) => [q.lat, q.lon]), st2 === 'move' ? { color: '#444', weight: 2, dashArray: '5 6', opacity: 0.85 } : { color: COLORS[st2 % COLORS.length], weight: 2.5, opacity: 0.95 }).addTo(planLayer);
+      let run = [w[0]], style = null;
+      for (let i = 1; i < w.length; i++) {
+        const st2 = w[i].transit || w[i - 1].transit || w[i].flight !== w[i - 1].flight ? 'move' : w[i].flight ?? 0;
+        if (style !== null && st2 !== style) { line(run, style); run = [w[i - 1]]; }
+        style = st2; run.push(w[i]);
+      }
+      if (run.length > 1) line(run, style);
+      if (w.length <= 1500) for (const q of w) if (!q.transit) L.circleMarker([q.lat, q.lon], { radius: 2.5, color: colOf(q), weight: 1, fillOpacity: 1, interactive: false }).addTo(planLayer);
+      const s = w[0];
+      L.marker([s.lat, s.lon], { icon: L.divIcon({ className: '', html: `<div style="background:${colOf(s)};color:#fff;border-radius:10px;padding:0 6px;font-weight:700;font-size:12px;white-space:nowrap">Start ${plan.missions.length > 1 ? k + 1 : ''}</div>`, iconAnchor: [0, 22] }), interactive: false }).addTo(planLayer);
     });
+    if (fitRoute) {
+      fitRoute = false;
+      const pts = plan.missions.flatMap((m) => m.waypointsLL.map((q) => [q.lat, q.lon]));
+      if (pts.length) map.fitBounds(L.latLngBounds(pts.concat(area)).pad(0.15));
+    }
+    const fl = (m) => (many ? `flight${m.flights.length > 1 ? 's' : ''} ${m.flights.map((x) => x + 1).join(', ')}: ` : '');
     $('mMissions').innerHTML = plan.missions.length > 1 ? plan.missions.map((m, k) =>
-      `<div class="mission-row"><span class="sw" style="background:${COLORS[k % COLORS.length]}"></span>Mission ${k + 1}: ${m.waypointsLL.length} waypoints, ${m.photos} photos, ~${fmt(m.time / 60)} min <button class="btn small" data-m="${k}">KMZ</button></div>`).join('') : '';
+      `<div class="mission-row"><span class="sw" style="background:${COLORS[(m.flights[0] ?? 0) % COLORS.length]}"></span>Mission ${k + 1}: ${fl(m)}${m.waypointsLL.length} waypoints, ${m.photos} photos, ~${fmt(m.time / 60)} min <button class="btn small" data-m="${k}">KMZ</button></div>`).join('') : '';
     $('mMissions').querySelectorAll('[data-m]').forEach((b) => b.addEventListener('click', () => exportMission(+b.dataset.m)));
   }
 
@@ -269,7 +358,7 @@ export function initPlanner(map, L, { toast }) {
   });
 
   function save() {
-    const o = { drone: sel.value, area, takeoff };
+    const o = { drone: sel.value, area, takeoff, flights, cur };
     for (const f of fields) o[f] = $(f).value;
     localStorage.setItem(KEY, JSON.stringify(o));
   }

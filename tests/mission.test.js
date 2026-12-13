@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { planMission, bestAngle } from '../js/mission/planner.js';
+import { planMission, planFlights, bestAngle } from '../js/mission/planner.js';
 import { DRONES, footprintAt, heightForGsd } from '../js/mission/drones.js';
 import { buildMissionKmz, readMissionKmz, areaKml } from '../js/mission/wpml.js';
 import { readZip } from '../js/zip.js';
@@ -170,4 +170,42 @@ test('terrain tools: Terrarium heights, tile zoom and profile simplification', a
   assert.deepEqual(profileBreaks([0, 0], [100, 0], (e) => e * 0.3, { step: 5, tol: 1 }), []);
   const br = profileBreaks([0, 0], [100, 0], (e) => (e > 40 && e < 60 ? 10 - Math.abs(e - 50) : 0), { step: 5, tol: 1 });
   assert.ok(br.some((t) => Math.abs(t - 0.5) < 0.01) && br.length <= 4, `${br}`);
+});
+
+test('a plan of several flights: orbit, a higher orbit, then a grid, one route that climbs between them', async () => {
+  const small = [[51.5000, -0.1000], [51.5000, -0.0995], [51.5003, -0.0995], [51.5003, -0.1000]]; // ~35 × 33 m
+  const base = { front: 0.85, side: 0.7, margin: 15, trigger: 'waypoint', pitch: -90, hover: 0 };
+  const p = planFlights(small, [{ ...base, pattern: 'orbit', height: 30 }, { ...base, pattern: 'orbit', height: 50 }, { ...base, pattern: 'grid', height: 70, margin: 5 }],
+    { drone: DRONES.m3e, end: 'autoLand' });
+  assert.equal(p.flights.length, 3);
+  assert.deepEqual(p.flights.map((f) => f.name), ['Orbit at 30 m', 'Orbit at 50 m', 'Grid at 70 m']);
+  assert.equal(p.missions.length, 1, 'one mission: few waypoints, short');
+  const w = p.missions[0].waypointsLL;
+  // in order, each at its own height and pitch; a climb point between flights, no photos there
+  const order = w.filter((q) => !q.transit).map((q) => q.flight);
+  assert.deepEqual(order, [...order].sort((a, b) => a - b), 'flights flown in turn');
+  for (const q of w.filter((x) => !x.transit)) assert.equal(q.height, [30, 50, 70][q.flight]);
+  const tr = w.filter((q) => q.transit);
+  assert.equal(tr.length, 2, 'a climb before each higher flight');
+  for (const t of tr) {
+    const i = w.indexOf(t), before = w[i - 1], after = w[i + 1];
+    assert.ok(Math.abs(t.lat - before.lat) < 1e-9 && Math.abs(t.lon - before.lon) < 1e-9, 'climbs where it is');
+    assert.equal(t.height, after.height, 'to the next flight\'s height, then moves');
+  }
+  assert.notEqual(p.flights[0].pitch, p.flights[1].pitch, 'the higher orbit looks down more steeply');
+  assert.equal(p.flights[2].pitch, -90);
+  assert.equal(p.total.photos, p.flights.reduce((a, f) => a + f.photos, 0));
+  const k = await buildMissionKmz(p.missions[0], p, DRONES.m3e);
+  assert.equal((k.waylines.match(/<wpml:actionActuatorFunc>takePhoto</g) || []).length, p.total.photos, 'a photo at each photo point, none on the climbs');
+  assert.equal((k.waylines.match(/<wpml:actionActuatorFunc>gimbalRotate</g) || []).length, 3, 'the gimbal set as each flight starts');
+  assert.match(k.template, /<wpml:finishAction>autoLand</);
+  assert.equal((k.template.match(/<wpml:useGlobalHeight>0</g) || []).length, w.length, 'each waypoint its own height');
+  // an orbit flies slower than the grid: each waypoint its own speed
+  if (p.flights[0].speed !== p.flights[2].speed) assert.match(k.template, /<wpml:useGlobalSpeed>0<\/wpml:useGlobalSpeed><wpml:waypointSpeed>/);
+  // coming down: moves first, then descends
+  const q = planFlights(small, [{ ...base, pattern: 'grid', height: 70, margin: 5 }, { ...base, pattern: 'orbit', height: 30 }], { drone: DRONES.m3e });
+  const wq = q.missions[0].waypointsLL, t = wq.find((x) => x.transit), i = wq.indexOf(t);
+  assert.equal(t.height, 70, 'stays up while it moves');
+  assert.ok(Math.abs(t.lat - wq[i + 1].lat) < 1e-9 && wq[i + 1].height === 30, 'then descends onto the orbit');
+  assert.equal(q.end, 'goHome');
 });

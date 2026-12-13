@@ -107,6 +107,17 @@ label.btn.disabled { opacity: .5; pointer-events: none; }
 #mMissions { display: flex; flex-direction: column; gap: 4px; margin-top: 6px; }
 .mission-row { display: flex; align-items: center; gap: 6px; font-size: 13px; }
 .mission-row .sw { width: 14px; height: 14px; border-radius: 3px; flex: none; }
+.flight-list { list-style: none; margin: 0 0 8px; padding: 0; display: flex; flex-direction: column; gap: 4px; }
+.flight-row { display: flex; align-items: center; gap: 6px; padding: 6px 8px; border: 1px solid var(--line); border-radius: 10px; background: var(--paper); cursor: pointer; }
+.flight-row.on { border-color: var(--accent); box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 25%, transparent); }
+.flight-row .sw { width: 14px; height: 14px; border-radius: 3px; flex: none; }
+.flight-row .fr-text { flex: 1; min-width: 0; display: flex; flex-direction: column; font-size: 13px; }
+.flight-row .fr-text b { font-weight: 600; }
+.flight-row .fr-text span { color: var(--ink2); font-size: 12px; }
+.flight-row button { border: 1px solid var(--line); background: var(--panel); border-radius: 6px; width: 28px; height: 28px; cursor: pointer; flex: none; }
+.flight-row button:disabled { opacity: .35; cursor: default; }
+.flight-row.end { cursor: default; border-style: dashed; background: var(--panel); }
+.flight-add { align-items: center; margin-bottom: 4px; }
 
 #toast { position: fixed; left: 50%; bottom: 20px; transform: translateX(-50%); background: var(--ink); color: #fff; padding: 10px 16px; border-radius: 10px; z-index: 2000; box-shadow: 0 4px 16px rgba(0,0,0,.3); max-width: 90vw; }
 

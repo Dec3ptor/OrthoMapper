@@ -1,7 +1,8 @@
 // Mapping mission planner: parallel flight lines ("lawnmower") over a polygon, photo spacing from
 // overlap; a second pass at 90° (double grid), the same with the camera tilted (oblique, for 3D), or
-// an orbit around a structure. Heights can follow the ground from a height map. Split into missions
-// by waypoint limit and battery time.
+// an orbit around a structure. Heights can follow the ground from a height map. A plan is one or
+// more such flights flown in turn (an orbit, another orbit higher up, then a grid…), joined into
+// one route and split into missions by waypoint limit and battery time.
 import { LocalFrame, polygonAreaXY } from '../geo.js';
 import { footprintAt } from './drones.js';
 import { profileBreaks } from './terrain.js';
@@ -25,15 +26,118 @@ export const PATTERNS = {
  * relative to the take-off point, as DJI's apps fly them.
  */
 export function planMission(area, p) {
-  if (!area || area.length < 3) return null;
-  const d = p.drone;
-  const pattern = PATTERNS[p.pattern] ? p.pattern : p.crosshatch ? 'double' : 'grid';
-  const orbit = pattern === 'orbit';
-  const trigger = orbit ? 'waypoint' : p.trigger;
+  return planFlights(area, [p], p);
+}
+
+/**
+ * A plan of several flights over the same area, flown in the order given, as one route: flights is
+ * a list of planMission's p (each its own pattern, height, overlaps, pitch, speed, photos), shared
+ * the drone, terrain, maxWaypoints, battery and end (what the drone does after the last waypoint:
+ * 'goHome', 'autoLand', 'noAction' (hover) or 'gotoFirstWaypoint'). Between flights at different
+ * heights the drone climbs before it moves, or moves before it descends, so it never cuts down
+ * through what it was flying round. Returns planMission's result for the whole route, its fields
+ * of one flight from the first, and flights: each one's own (pattern, height, photos, time…).
+ */
+export function planFlights(area, flights, shared = {}) {
+  if (!area || area.length < 3 || !flights?.length) return null;
   const lat0 = area.reduce((s, q) => s + q[0], 0) / area.length, lon0 = area.reduce((s, q) => s + q[1], 0) / area.length;
   const frame = new LocalFrame(lat0, lon0, 0);
   const toLL = (e, n) => { const g = frame.toGeodetic(e, n, 0); return [g[0], g[1]]; };
   const poly = area.map(([la, lo]) => { const e = frame.toENU(la, lo, 0); return [e[0], e[1]]; });
+  const F = flights.map((f) => flightPlan({ ...shared, ...f }, poly, toLL));
+  const d = F[0].p.drone, many = F.length > 1;
+  // advice: each flight's, once when several say the same, else named by its flight
+  const advice = [], seen = new Map();
+  F.forEach((f, k) => f.advice.forEach((a) => { if (!seen.has(a.text)) seen.set(a.text, { a, ks: [] }); seen.get(a.text).ks.push(k); }));
+  for (const { a, ks } of seen.values()) advice.push(many && ks.length === 1 ? { ...a, text: `Flight ${ks[0] + 1} (${flightName(F[ks[0]])}): ${a.text}` } : a);
+
+  // the route: each flight's lines in turn, a climb (or a descent) between flights where needed
+  const units = [];
+  F.forEach((f, k) => f.lines.forEach((L) => units.push({ L, f, k })));
+  const climb = 3; // m/s, up or down
+  const hOf = (q, f) => q.height ?? f.p.height;
+  const transit = (u0, u1) => {
+    if (!u0 || u0.k === u1.k) return null;
+    const P = u0.L.points[u0.L.points.length - 1], Q = u1.L.points[0], hp = hOf(P, u0.f), hq = hOf(Q, u1.f);
+    if (Math.abs(hq - hp) < 2 || Math.hypot(Q.e - P.e, Q.n - P.n) < 2) return null;
+    return hq > hp ? { e: P.e, n: P.n, height: hq } : { e: Q.e, n: Q.n, height: hp };
+  };
+  const moveTime = (u0, u1) => {
+    if (!u0) return 0;
+    const P = u0.L.points[u0.L.points.length - 1], Q = u1.L.points[0];
+    return Math.hypot(Q.e - P.e, Q.n - P.n) / u1.f.speed + Math.abs(hOf(Q, u1.f) - hOf(P, u0.f)) / climb + (u0.k !== u1.k ? 5 : 0);
+  };
+  const maxWp = shared.maxWaypoints || flights[0].maxWaypoints || d.maxWaypoints;
+  const maxTime = (shared.battery || flights[0].battery || d.battery) * 60 - 120; // reserve for transit and landing
+  const missions = [];
+  let cur = null, prev = null;
+  for (const u of units) {
+    const tr = cur && cur.units.length ? transit(prev, u) : null, extra = tr ? 1 : 0;
+    const t = u.f.lineTime(u.L) + (cur && cur.units.length ? moveTime(prev, u) : 0);
+    if (!cur || cur.waypoints + u.L.points.length + extra > maxWp || (cur.time + t > maxTime && cur.units.length)) {
+      cur = { units: [], transits: [], waypoints: 0, time: 0, distance: 0, photos: 0 };
+      missions.push(cur);
+    }
+    if (cur.units.length) {
+      const P = prev.L.points[prev.L.points.length - 1], Q = u.L.points[0];
+      cur.distance += Math.hypot(Q.e - P.e, Q.n - P.n);
+      const tr2 = transit(prev, u);
+      if (tr2) { cur.transits[cur.units.length] = tr2; cur.waypoints++; }
+    }
+    cur.units.push(u); cur.waypoints += u.L.points.length; cur.time += t; cur.distance += u.L.length; cur.photos += u.L.photos;
+    prev = u;
+  }
+  for (const m of missions) {
+    m.lines = m.units.map((u) => u.L);
+    m.flights = [...new Set(m.units.map((u) => u.k))];
+    m.waypointsLL = [];
+    m.units.forEach((u, li) => {
+      const f = u.f, own = { pitch: f.pitch, speed: f.speed, trigger: f.trigger, hover: f.hover, interval: f.trigger === 'time' ? f.photoSpacing / f.speed : f.photoSpacing, flight: u.k };
+      const tr = m.transits[li];
+      if (tr) { const [lat, lon] = toLL(tr.e, tr.n); m.waypointsLL.push({ lat, lon, height: tr.height, transit: true, line: li, ...own }); }
+      u.L.points.forEach((q, k) => {
+        const [lat, lon] = toLL(q.e, q.n);
+        const w = { lat, lon, lineStart: k === 0, lineEnd: k === u.L.points.length - 1, line: li, photos: u.L.photos, ...own };
+        if (q.height != null || many) w.height = hOf(q, f);
+        if (q.heading != null) w.heading = q.heading;
+        if (q.pass) w.pass = true;
+        return m.waypointsLL.push(w);
+      });
+    });
+    delete m.units; delete m.transits;
+  }
+  const total = missions.reduce((a, m) => ({ time: a.time + m.time, distance: a.distance + m.distance, photos: a.photos + m.photos, waypoints: a.waypoints + m.waypoints }), { time: 0, distance: 0, photos: 0, waypoints: 0 });
+  if (missions.length > 1) advice.push({ level: 'info', text: `Split into ${missions.length} missions (waypoint limit ${maxWp} / about ${Math.round(maxTime / 60)} min of flying each).` });
+  if (many && F.some((f, k) => k && Math.abs(f.p.height - F[k - 1].p.height) >= 2)) advice.push({ level: 'info', text: 'Between flights at different heights the drone climbs before it moves on, or moves before it comes down, so it does not cut through what it was flying round.' });
+  const end = shared.end || 'goHome';
+  // each flight's own numbers
+  const perFlight = F.map((f, k) => {
+    const wps = missions.flatMap((m) => m.waypointsLL.filter((w) => w.flight === k && !w.transit));
+    return {
+      pattern: f.pattern, name: flightName(f), height: f.p.height, pitch: f.pitch, speed: f.speed, gsd: f.fp.gsd, photos: f.lines.reduce((a, L) => a + L.photos, 0),
+      waypoints: wps.length, time: f.lines.reduce((a, L) => a + f.lineTime(L), 0), radius: f.orbitInfo?.radius ?? null, lineSpacing: f.orbitInfo ? null : f.lineSpacing, photoSpacing: f.photoSpacing,
+      maxHeight: f.hMax, minHeight: f.hMin,
+    };
+  });
+  const f0 = F[0];
+  return {
+    frame, poly, angle: f0.angle, speed: f0.speed, footprint: f0.fp, lineSpacing: f0.lineSpacing, photoSpacing: f0.photoSpacing, area: polygonAreaXY(poly), pattern: f0.pattern, orbit: f0.orbitInfo,
+    missions, total, advice, height: f0.p.height, maxHeight: Math.max(...F.map((f) => f.hMax)), minHeight: Math.min(...F.map((f) => f.hMin)), pitch: f0.pitch, trigger: f0.trigger, hover: f0.hover, terrain: f0.terrain,
+    distanceInterval: f0.photoSpacing, timeInterval: f0.photoSpacing / f0.speed, end, flights: perFlight,
+    lineCoords: F.flatMap((f) => f.lines.map((L) => [toLL(L.a[0], L.a[1]), toLL(L.b[0], L.b[1])])),
+  };
+}
+
+/** A flight's short name: 'Orbit at 40 m'. */
+function flightName(f) { return `${PATTERNS[f.pattern]} at ${Math.round(f.p.height)} m`; }
+
+// One flight: its lines and points (east, north in the plan's frame; heights, headings), speed,
+// photo spacing, advice; lineTime(L) its time on a line. Not split into missions.
+function flightPlan(p, poly, toLL) {
+  const d = p.drone;
+  const pattern = PATTERNS[p.pattern] ? p.pattern : p.crosshatch ? 'double' : 'grid';
+  const orbit = pattern === 'orbit';
+  const trigger = orbit ? 'waypoint' : p.trigger;
   const margin = p.margin ?? 0;
   let pitch = p.pitch ?? -90;
   if (pattern === 'oblique' && pitch <= -85) pitch = -60;
@@ -146,40 +250,9 @@ export function planMission(area, p) {
   }
   if (!terrain) advice.push({ level: 'info', text: 'Heights are relative to the take-off point and do not follow terrain. On slopes, turn on "Follow the ground", take off from the highest point, or raise the height.' });
 
-  // split into missions
   const stopTime = 2.5 + hover; // s per stop-and-shoot waypoint (decelerate, shoot, accelerate)
   const lineTime = (L) => L.length / speed + (trigger === 'waypoint' ? L.photos * stopTime : 6);
-  const maxWp = p.maxWaypoints || d.maxWaypoints;
-  const maxTime = (p.battery || d.battery) * 60 - 120; // reserve for transit and landing
-  const missions = [];
-  let cur = null;
-  for (let li = 0; li < lines.length; li++) {
-    const L = lines[li];
-    const t = lineTime(L) + (cur && cur.lines.length ? dist(cur.lines[cur.lines.length - 1].b, L.a) / speed : 0);
-    if (!cur || cur.waypoints + L.points.length > maxWp || (cur.time + t > maxTime && cur.lines.length)) {
-      cur = { lines: [], waypoints: 0, time: 0, distance: 0, photos: 0 };
-      missions.push(cur);
-    }
-    if (cur.lines.length) cur.distance += dist(cur.lines[cur.lines.length - 1].b, L.a);
-    cur.lines.push(L); cur.waypoints += L.points.length; cur.time += t; cur.distance += L.length; cur.photos += L.photos;
-  }
-  for (const m of missions) {
-    m.waypointsLL = m.lines.flatMap((L, li) => L.points.map((q, k) => {
-      const [lat, lon] = toLL(q.e, q.n);
-      const w = { lat, lon, lineStart: k === 0, lineEnd: k === L.points.length - 1, line: li, photos: L.photos };
-      if (q.height != null) w.height = q.height;
-      if (q.heading != null) w.heading = q.heading;
-      if (q.pass) w.pass = true;
-      return w;
-    }));
-  }
-  const total = missions.reduce((a, m) => ({ time: a.time + m.time, distance: a.distance + m.distance, photos: a.photos + m.photos, waypoints: a.waypoints + m.waypoints }), { time: 0, distance: 0, photos: 0, waypoints: 0 });
-  if (missions.length > 1) advice.push({ level: 'info', text: `Split into ${missions.length} missions (waypoint limit ${maxWp} / about ${Math.round(maxTime / 60)} min of flying each).` });
-  return {
-    frame, poly, angle, speed, footprint: fp, lineSpacing, photoSpacing, area: polygonAreaXY(poly), pattern, orbit: orbitInfo,
-    missions, total, advice, height: p.height, maxHeight: hMax, pitch, trigger, hover, terrain, distanceInterval: photoSpacing, timeInterval: photoSpacing / speed,
-    lineCoords: lines.map((L) => [toLL(L.a[0], L.a[1]), toLL(L.b[0], L.b[1])]),
-  };
+  return { p, pattern, lines, speed, pitch, trigger, hover, fp, photoSpacing, lineSpacing, angle, orbitInfo, terrain, advice, hMax, hMin, lineTime };
 }
 
 /** The second pass of a double grid, starting from the corner nearest where the first one ends. */
