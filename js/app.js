@@ -34,9 +34,9 @@ L.control.scale({ imperial: false, maxWidth: 160 }).addTo(map);
 
 // ---------------- state ----------------
 const logLines = [];
-const CRUMB = 'om.buildRunning', LOWMEM = 'om.lowMem', PROC = 'om.processing', PHOTOCAP = 'om.photoCap'; // see crumbCheck
+const CRUMB = 'om.buildRunning', LOWMEM = 'om.lowMem', PROC = 'om.processing', PHOTOCAP = 'om.photoCap', SHORTEN = 'om.splatShorten'; // see crumbCheck
 // shown in each build's log and in the report after a crash, to tell which version of the app ran
-const APP_VERSION = '2026-12-13c';
+const APP_VERSION = '2026-12-13d';
 let project = newProject();
 let viewer3d = null; // the 3D view (set up further down)
 let preset = localStorage.getItem('om.preset') || 'high';
@@ -53,6 +53,7 @@ function newProject() {
   if (localStorage.getItem(LOWMEM) === '1') p.setLowMemory(true);
   p.processing = localStorage.getItem(PROC) || 'auto';
   p.photoCap = +(localStorage.getItem(PHOTOCAP) || 0) || 0;
+  p.splatShorten = localStorage.getItem(SHORTEN) === '1';
   $('workerCount').textContent = p.poolSize;
   return p;
 }
@@ -1426,6 +1427,12 @@ const KEPT3D = ['meshFormat', 'meshMethod', 'meshDetail', 'splatQuality', 'cloud
 try { const o = JSON.parse(localStorage.getItem(EXPORT3D) || '{}'); for (const id of KEPT3D) if (o[id] && [...$(id).options].some((op) => op.value === o[id])) $(id).value = o[id]; } catch {}
 const save3d = () => { try { localStorage.setItem(EXPORT3D, JSON.stringify(Object.fromEntries(KEPT3D.map((id) => [id, $(id).value])))); } catch {} };
 for (const id of KEPT3D) $(id).addEventListener('change', save3d);
+// (needle-like splats shortened: a test, off unless chosen; see shortenSplats in splat.js)
+$('splatShorten').checked = !!project.splatShorten;
+$('splatShorten').addEventListener('change', (e) => {
+  project.splatShorten = e.target.checked;
+  try { localStorage.setItem(SHORTEN, e.target.checked ? '1' : '0'); } catch { /* ignore */ }
+});
 
 // ---------------- 3D view ----------------
 viewer3d = initViewer3d({

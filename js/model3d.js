@@ -366,6 +366,9 @@ export function modelPoints(project, origin, maxN = 3e6, cloud = null) {
  * from the points) and grown where the pictures are wrong (errGrow): as sharp as Fine on the test
  * scene in about two thirds of the time, and lighter to look at.
  */
+// needle-like splats shortened along the photos' line of sight at 75% of training (project.splatShorten:
+// true for this, or its own { tol, floor, at }); see shortenSplats in splat.js
+export const SHORTEN = { tol: 1, floor: 1, at: 0.75 };
 export const SPLATS = {
   speedy: { label: 'Speedy', side: 1280, steps: 3000, maxN: 7.5e5, prune: true, phone: { side: 960, steps: 3000, maxN: 3e5 } },
   standard: { label: 'Standard', side: 1280, steps: 3000, maxN: 7.5e5, phone: { side: 960, steps: 3000, maxN: 3e5 } },
@@ -386,16 +389,17 @@ export function splatModel(project, quality = 'standard', onProgress = () => {})
   if (!SPLATS[quality]) quality = 'standard';
   // (each quality's splats are kept, and saved with the project: see projectfile.js)
   // (made at another photo size cap: made again; those from a project file are kept)
-  const done = project.cache3d?.splats?.[quality], cap = project.photoCap || 0;
-  if (done && done.r === project.recon && (done.cap ?? cap) === cap) return Promise.resolve(done.res);
+  // (likewise with needles shortened or not)
+  const done = project.cache3d?.splats?.[quality], cap = project.photoCap || 0, short = project.splatShorten ? 1 : 0;
+  if (done && done.r === project.recon && (done.cap ?? cap) === cap && (done.short ?? short) === short) return Promise.resolve(done.res);
   // (one training at a time: a second ask, from the view or a download, waits for the first)
   const c = project.cache3d?.splatRun;
-  if (c && c.r === project.recon && c.quality === quality && c.cap === cap) { c.listeners.add(onProgress); return c.p; }
-  const run = { r: project.recon, quality, cap, listeners: new Set([onProgress]) };
+  if (c && c.r === project.recon && c.quality === quality && c.cap === cap && c.short === short) { c.listeners.add(onProgress); return c.p; }
+  const run = { r: project.recon, quality, cap, short, listeners: new Set([onProgress]) };
   // (another quality asked for while one trains: after it, never two at once)
   const before = c?.p ? c.p.catch(() => {}) : Promise.resolve();
   run.p = before.then(() => trainModel(project, quality, (what, f) => { for (const fn of run.listeners) fn(what, f); })).then((res) => {
-    if (project.recon === run.r) ((project.cache3d ||= {}).splats ||= {})[quality] = { r: run.r, res, cap };
+    if (project.recon === run.r) ((project.cache3d ||= {}).splats ||= {})[quality] = { r: run.r, res, cap, short };
     return res;
   });
   (project.cache3d ||= {}).splatRun = run;
@@ -439,7 +443,7 @@ async function trainModel(project, quality, onProgress) {
   const awake = stayAwake();
   let res;
   try {
-    res = await project.pool.run('splat', { views, pts: init, init, side, steps, maxN, extent, box, budget, prune: !!Q.prune, errGrow: !!Q.errGrow, depth: project.splatDepth ?? Q.depth ?? 0, sh: !!(project.splatSH ?? Q.sh), crop: project.splatCrop !== false }, [], frac((p) => onProgress(`Training the Gaussian splats (${Q.label.toLowerCase()})`, p)), mem);
+    res = await project.pool.run('splat', { views, pts: init, init, side, steps, maxN, extent, box, budget, prune: !!Q.prune, errGrow: !!Q.errGrow, depth: project.splatDepth ?? Q.depth ?? 0, sh: !!(project.splatSH ?? Q.sh), crop: project.splatCrop !== false, shorten: project.splatShorten === true ? SHORTEN : project.splatShorten || null }, [], frac((p) => onProgress(`Training the Gaussian splats (${Q.label.toLowerCase()})`, p)), mem);
   } finally { awake(); }
   project.log?.(`Gaussian splats (${Q.label.toLowerCase()}): ${res.n.toLocaleString('en-GB')} from ${ims.length} photos at ${res.side || side} px${res.cropGain > 1.05 ? ` (cropped to the area: ${res.cropGain.toFixed(1)} times the detail of whole photos)` : ''}, ${steps} steps, mean difference ${(res.loss * 100).toFixed(1)}%, in ${((performance.now() - t0) / 1000).toFixed(0)} s${res.note ? ` (${res.note})` : res.backward === 'reduce' ? ' (by the slower way: this GPU refused the quicker one)' : ''}.`);
   const tt = timingText(res.timing);

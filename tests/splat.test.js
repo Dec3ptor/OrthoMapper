@@ -2,7 +2,7 @@
 // pruning, the .ply file and the drawing order.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { SF, renderCPU, backwardCPU, bakeFilter, depthPriors, depthLossCPU, depthGuide, HF, bakeSH, cropWindow, quatRot, adamStep, learningRates, l1Grad, densify, pruneLowest, writeSplatPLY, readSplatPLY, depthOrder, initSplats, sigmoid, quatFromZ } from '../js/splat.js';
+import { SF, renderCPU, backwardCPU, bakeFilter, depthPriors, depthLossCPU, depthGuide, HF, bakeSH, cropWindow, shortenSplats, eigSym3, quatFromRot, quatRot, adamStep, learningRates, l1Grad, densify, pruneLowest, writeSplatPLY, readSplatPLY, depthOrder, initSplats, sigmoid, quatFromZ } from '../js/splat.js';
 
 let seed = 7;
 const rnd = () => ((seed = (seed * 16807) % 2147483647) / 2147483647);
@@ -321,4 +321,46 @@ test('crop to the area: the window round the points, with a margin; the whole ph
   const wide = []; for (let y = -48; y <= 48; y += 2) for (let x = -64; x <= 64; x += 2) wide.push(x, y, 100);
   assert.equal(cropWindow(K, R, C, { xyz: Float32Array.from(wide), n: wide.length / 3 }), null, 'whole photo when the points fill it');
   assert.equal(cropWindow(K, R, C, { xyz: new Float32Array(0), n: 0 }), null, 'whole photo when none fall in it');
+});
+
+test('shorten along the line of sight: needles seen end on shortened, the photos\' outlines kept', () => {
+  // eigen-decomposition and the turn back to a quaternion: exact
+  const E = new Float64Array(9), lam = new Float64Array(3);
+  for (let t = 0; t < 50; t++) {
+    const Rr = quatRot(rnd() - 0.5, rnd() - 0.5, rnd() - 0.5, rnd() - 0.5), e = [rnd(), 0.01 * rnd(), 3 * rnd()], s = [0, 0, 0, 0, 0, 0];
+    [[0, 0], [0, 1], [0, 2], [1, 1], [1, 2], [2, 2]].forEach(([r, c], k) => { for (let j = 0; j < 3; j++) s[k] += Rr[3 * r + j] * e[j] * Rr[3 * c + j]; });
+    eigSym3(s, E, lam);
+    [[0, 0], [0, 1], [0, 2], [1, 1], [1, 2], [2, 2]].forEach(([r, c], k) => { let v = 0; for (let j = 0; j < 3; j++) v += E[3 * r + j] * lam[j] * E[3 * c + j]; assert.ok(Math.abs(v - s[k]) < 1e-9); });
+    const q = quatRot(...quatFromRot(Rr));
+    for (let k = 0; k < 9; k++) assert.ok(Math.abs(q[k] - Rr[k]) < 1e-9);
+  }
+  // photos straight down from 20 m, close together (a 1 m needle standing up shows as a dot in each:
+  // its length unseen), a flat disc, and the same needle seen from all round at 30° (its length shows)
+  const down = (x, y) => ({ f: 500, cx: 250, cy: 200, w: 500, h: 400, R: [1, 0, 0, 0, -1, 0, 0, 0, -1], C: [x, y, 20] });
+  const cams = [down(0, 0), down(0.1, 0), down(0, 0.1)];
+  const one = (ls) => { const S = new Float64Array(SF); S[3] = 2; for (let k = 0; k < 3; k++) S[4 + k] = Math.log(ls[k]); S[8] = 1; S[12] = 1; return S; };
+  const needle = one([0.02, 0.03, 1]), st = shortenSplats(needle, 1, cams, { tol: 0.1, floor: 0.5 });
+  assert.equal(st.shortened, 1);
+  const len = Math.max(...[4, 5, 6].map((k) => Math.exp(needle[k])));
+  assert.ok(len < 0.3, `needle now ${len} m`);
+  // its outline in each photo within 10%
+  for (const c of cams) {
+    const a = renderCPU(one([0.02, 0.03, 1]), 1, c), b = renderCPU(needle, 1, c);
+    let sa = 0, sb = 0; for (let p = 0; p < a.img.length; p++) { sa += a.img[p]; sb += b.img[p]; }
+    assert.ok(Math.abs(sb / sa - 1) < 0.25, `its ink in a photo ×${(sb / sa).toFixed(2)}`);
+  }
+  // photos further apart: its length shows in them as a short streak, so it is cut less
+  const apart = [down(0, 0), down(0.5, 0), down(0, 0.5)], n2 = one([0.02, 0.03, 1]);
+  shortenSplats(n2, 1, apart, { tol: 0.1, floor: 0.5 });
+  const len2 = Math.max(...[4, 5, 6].map((k) => Math.exp(n2[k])));
+  assert.ok(len2 > 0.5 && len2 < 1, `photos apart: needle now ${len2} m`);
+  // no check (tol 1): down to the floor × its narrowest width
+  const n3 = one([0.02, 0.03, 1]);
+  shortenSplats(n3, 1, apart, { tol: 1, floor: 1 });
+  // (the photos' mean direction leans 1° from the needle: 1 m × sin 1° of it lies across that and stays)
+  const len3 = Math.max(...[4, 5, 6].map((k) => Math.exp(n3[k])));
+  assert.ok(len3 < 0.04, `no check: needle now ${len3} m`);
+  assert.equal(shortenSplats(one([0.3, 0.3, 0.01]), 1, cams).shortened, 0, 'a flat disc facing the photos stays');
+  const round = []; for (let k = 0; k < 6; k++) { const a = k, C = [10 * Math.cos(a), 10 * Math.sin(a), 6]; const z = C.map((c) => -c / Math.hypot(...C)); let x = [z[1], -z[0], 0]; x = x.map((c) => c / Math.hypot(z[1], z[0])); round.push({ f: 500, cx: 250, cy: 200, w: 500, h: 400, R: [...x, z[1] * x[2] - z[2] * x[1], z[2] * x[0] - z[0] * x[2], z[0] * x[1] - z[1] * x[0], ...z], C }); }
+  assert.equal(shortenSplats(one([0.02, 0.02, 1]), 1, round).shortened, 0, 'seen from the side, its length is kept');
 });

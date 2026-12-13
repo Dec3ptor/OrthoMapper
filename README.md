@@ -393,6 +393,23 @@ not a surface, and nothing new is seen (the side no photo saw stays empty or blu
   term from each splat's mean direction (as now in the code) should stop that, but is not yet
   measured either. The 3D view and the `.ply` reader do show colour by angle in splat files from
   other tools (their first band).
+- *Shorten needle-like splats* (a test, off unless ticked, by *Gaussian splats quality*): a drone's
+  photos show each splat's outline across the line they look along, but say much less about its
+  length along that line, so training leaves some splats long toward the cameras (needles), which
+  look right from where the photos were taken and streak the view from lower down. With it ticked,
+  three quarters of the way through training each splat longer along its photos' mean direction
+  than it is wide across it is cut down to that width (Σ' = P Σ P, P = I − (1 − k) v vᵀ: from that
+  direction its outline is unchanged), and the last quarter fits the splats to the photos again, in
+  no extra time. On test scenes flown as a grid straight down from 6 m it changed views from a low
+  angle (16°) by +0.14 and +0.37 dB, close up (2× zoom) by +0.02 and +0.19 dB, at 45° by +0.08 and
+  −0.17 dB, between the photos by −0.02 and −0.04 dB, and the photos' own views by −0.07 and −0.13
+  dB: a little clearer from low and close, a little softer from where the photos were taken, so it
+  is not on by default. Measured before settling on that: cutting the splats after training with
+  no fitting again made nearly every view worse (by up to 3 dB from low down: their length is not as
+  free as it seems, since a grid's outer photos see things up to 30° from straight down); cutting
+  a splat to its narrowest width instead of its widest also cut down the upright sheets that make
+  the sides of things (45° views 0.8 dB worse). Short trainings have few needles to cut (they
+  appear as splats split and grow), so the change shows most on Fast fine, Fine and Finest.
 - *Splats* in the 3D view (and *Gaussian splats quality* by the downloads) sets how sharp they are
   close up: a splat can be no sharper than the photos it learns from, and fine detail needs many
   splats. On a computer *Standard* learns from the photos at 1280 px with 3000 steps and up to

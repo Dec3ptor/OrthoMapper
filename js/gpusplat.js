@@ -18,7 +18,7 @@
 // Growing and pruning happen in JavaScript (splat.js densify) every so many steps.
 
 import { gpuDevice, gpuLoss, pipelineChecked, readBack, guarded } from './gpu.js';
-import { SF, SH1, HF, densify, pruneLowest, logit, learningRates, bakeFilter, bakeSH, SSIM_W, SSIM_WEIGHT } from './splat.js';
+import { SF, SH1, HF, densify, pruneLowest, logit, learningRates, bakeFilter, bakeSH, shortenSplats, SSIM_W, SSIM_WEIGHT } from './splat.js';
 
 const TILE = 16, QPAIRS = 64, BLOCK = 4096, SB = 2048, SLOT = 256;
 
@@ -1820,7 +1820,7 @@ export const PRUNE = { soft: 0.3, softAt: [0.2, 0.3, 0.4], hard: 0.3, hardAt: [0
  * shFrom of the way; returned as H, HF floats a splat).
  * Returns { S, H, n, loss, backward, note, timing } (note: how it went on after a try failed, or '').
  */
-export async function trainSplats(views, S0, n0, { steps = 3000, extent = 10, maxN = 1e6, box = null, onProgress = () => {}, rnd = Math.random, bg = 0, waits = [1000, 3000, 6000, 10000], careful = false, backward = null, raster = 'shared', sort = 'gpu', ssim = true, absgs = false, coarse = true, coarseMin = 320, exposure = true, prune = null, errGrow = false, mip3 = true, stretch = 10, depth = null, sh = false, shFrom = 0.3 } = {}) {
+export async function trainSplats(views, S0, n0, { steps = 3000, extent = 10, maxN = 1e6, box = null, onProgress = () => {}, rnd = Math.random, bg = 0, waits = [1000, 3000, 6000, 10000], careful = false, backward = null, raster = 'shared', sort = 'gpu', ssim = true, absgs = false, coarse = true, coarseMin = 320, exposure = true, prune = null, errGrow = false, mip3 = true, stretch = 10, depth = null, sh = false, shFrom = 0.3, shorten = null } = {}) {
   const lr0 = learningRates(extent), lr = Float32Array.from(lr0), until = Math.floor(0.6 * steps);
   // Speedy-Splat's pruning (prune: PRUNE, or null for none): at each step of the schedule (a
   // fraction of the steps, to the nearest 100th step), each splat scored over the views (48 at most,
@@ -1828,6 +1828,9 @@ export async function trainSplats(views, S0, n0, { steps = 3000, extent = 10, ma
   // (prune.regrow: as many grown again while growing; the paper does not, as here by default)
   const cuts = new Map(), at100 = (f) => Math.round((f * steps) / 100) * 100;
   if (prune) for (const [list, frac] of [[prune.softAt, prune.soft], [prune.hardAt, prune.hard]]) for (const f of list || []) if (frac > 0 && at100(f) >= 100) cuts.set(at100(f), frac);
+  // shorten ({ tol, floor, at }): the splats shortened along the photos' line of sight (shortenSplats)
+  // at that fraction of the steps, the steps after fitting them to the photos again
+  const shortAt = shorten ? Math.max(1, Math.round((shorten.at ?? 0.75) * steps)) : -1;
   const scored = views.length <= 48 ? views.map((_, i) => i) : Array.from({ length: 48 }, (_, k) => Math.floor((k * views.length) / 48));
   // coarse to fine (as DashGaussian): the photos 4 times smaller for the first tenth, twice till 35%,
   // whole after (never under coarseMin px across): the early steps, which learn the broad shapes, cheaper
@@ -1878,10 +1881,10 @@ export async function trainSplats(views, S0, n0, { steps = 3000, extent = 10, ma
             lossP = g.takeLoss().then((l) => { last = { loss: l, n }; onProgress(at / steps, last); });
             lossP.catch(() => {});
           }
-          const grow = t >= 300 && t <= until && t % 100 === 0, reset = t % (steps >= 6000 ? 3000 : 1000) === 0 && t <= until, cut = cuts.get(t) || 0;
+          const grow = t >= 300 && t <= until && t % 100 === 0, reset = t % (steps >= 6000 ? 3000 : 1000) === 0 && t <= until, cut = cuts.get(t) || 0, short = t === shortAt;
           // (kept to go on from when the GPU stops: at each growth, else every 100 steps once 20 s
           // have gone by since the last; a read-back of all the splats is slow on a big run)
-          if (grow || reset || cut || (t % 100 === 0 && performance.now() - savedAt > 20000)) {
+          if (grow || reset || cut || short || (t % 100 === 0 && performance.now() - savedAt > 20000)) {
             // (the GPU's steps sent so far finished first: the read-back's own time counted)
             await g.idle();
             let drop = null;
@@ -1911,7 +1914,8 @@ export async function trainSplats(views, S0, n0, { steps = 3000, extent = 10, ma
               timing.grow[0] += performance.now() - c0; timing.grow[1]++;
             }
             if (reset) { const lo = logit(0.01); for (let i = 0; i < n; i++) if (S[i * SF + 3] > lo) S[i * SF + 3] = lo; }
-            if (grow || reset || cut) { c0 = performance.now(); g.setSplats(S, n, A, H, HA); timing.send[0] += performance.now() - c0; timing.send[1]++; }
+            if (short) { c0 = performance.now(); timing.shorten = { ...shortenSplats(S, n, views.map((w) => w.cam), shorten), of: n, at: t, ms: performance.now() - c0 }; }
+            if (grow || reset || cut || short) { c0 = performance.now(); g.setSplats(S, n, A, H, HA); timing.send[0] += performance.now() - c0; timing.send[1]++; }
             saved = { S, A, n, t, H, HA };
             savedAt = performance.now();
             tries = 0;

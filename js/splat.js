@@ -457,6 +457,135 @@ export function bakeFilter(S, n) {
   return S;
 }
 
+/**
+ * Shorten splats along the line the photos saw them along (after training). The photos show a
+ * splat's outline across that line well but hardly its length along it (a drone's photos all look
+ * down at about the same angle), so training leaves many long toward the cameras: needles that look
+ * right from where the photos were taken and streak or haze the view from anywhere else. Of the
+ * shapes that look the same in the photos, keep the shortest: Σ' = P Σ P, P = I − (1 − k) v vᵀ (v the
+ * mean direction from the cameras that see it), k the least for which its outline in each of those
+ * photos stays within tol (its sizes across any direction, with the 0.3 px² blur, ×(1 ± tol)), and
+ * not below floor × its widest width across v (so only needles: a sheet edge on to the photos, as
+ * a wall's, keeps its height). Its centre, opacity and colour stay. tol ≥ 1: no check, each needle
+ * down to the floor. cams: the photos' splat cameras. In place; returns { shortened, mean (the
+ * mean k of those shortened) }.
+ */
+export function shortenSplats(S, n, cams, { tol = 0.1, floor = 0.5, iters = 7 } = {}) {
+  const Rq = new Float64Array(9), Sg = new Float64Array(6), nc = cams.length;
+  const T = new Float64Array(6 * nc), A = new Float64Array(3 * nc), Sk = new Float64Array(6), E = new Float64Array(9), lam = new Float64Array(3);
+  const lo = (1 - tol) ** 2, hi = (1 + tol) ** 2, free = !(tol < 1); // (tol ≥ 1: no check, down to the floor)
+  let shortened = 0, ksum = 0;
+  // the 2D covariance of Σ (six entries) through T's rows t0 = T[6j..], t1 = T[6j+3..], with the blur
+  const proj = (s, j) => {
+    const t0 = T.subarray(6 * j, 6 * j + 3), t1 = T.subarray(6 * j + 3, 6 * j + 6);
+    return [quad(t0, s, t0) + DILATE, quad(t0, s, t1), quad(t1, s, t1) + DILATE];
+  };
+  for (let i = 0; i < n; i++) {
+    const o = i * SF, x = S[o], y = S[o + 1], z = S[o + 2];
+    // the photos it is in, each one's projection's rows (as projectSplats), the mean direction
+    let m = 0, vx = 0, vy = 0, vz = 0;
+    for (let j = 0; j < nc; j++) {
+      const { f, cx, cy, w, h, R, C } = cams[j], dx = x - C[0], dy = y - C[1], dz = z - C[2];
+      const Z = R[6] * dx + R[7] * dy + R[8] * dz;
+      if (Z < NEAR) continue;
+      const X = R[0] * dx + R[1] * dy + R[2] * dz, Y = R[3] * dx + R[4] * dy + R[5] * dz, u = (f * X) / Z + cx, v = (f * Y) / Z + cy;
+      if (u < 0 || v < 0 || u > w || v > h) continue;
+      const xz = X / Z, yz = Y / Z;
+      for (let b = 0; b < 3; b++) { T[6 * m + b] = (f / Z) * R[b] - ((f * xz) / Z) * R[6 + b]; T[6 * m + 3 + b] = (f / Z) * R[3 + b] - ((f * yz) / Z) * R[6 + b]; }
+      const L = Math.hypot(dx, dy, dz); vx += dx / L; vy += dy / L; vz += dz / L;
+      m++;
+    }
+    if (!m) continue;
+    const vl = Math.hypot(vx, vy, vz); if (!(vl > 0)) continue;
+    vx /= vl; vy /= vl; vz /= vl;
+    cov3(S, o, Rq, Sg);
+    // its length along v and its widths across v
+    const vS = [Sg[0] * vx + Sg[1] * vy + Sg[2] * vz, Sg[1] * vx + Sg[3] * vy + Sg[4] * vz, Sg[2] * vx + Sg[4] * vy + Sg[5] * vz];
+    const s = vx * vS[0] + vy * vS[1] + vz * vS[2];
+    const a = Math.abs(vx) < 0.9 ? [0, -vz, vy] : [vz, 0, -vx], al = Math.hypot(...a); for (let k = 0; k < 3; k++) a[k] /= al;
+    const b = [vy * a[2] - vz * a[1], vz * a[0] - vx * a[2], vx * a[1] - vy * a[0]];
+    const paa = quad(a, Sg, a), pab = quad(a, Sg, b), pbb = quad(b, Sg, b);
+    // (its widest: a sheet standing edge on to the photos, as a wall's, keeps its height)
+    const wmax2 = 0.5 * (paa + pbb) + Math.sqrt(0.25 * (paa - pbb) ** 2 + pab * pab);
+    const kmin = Math.sqrt(Math.max(0, floor * floor * wmax2) / s);
+    if (!(s > 0) || !(kmin < 0.95)) continue;
+    for (let j = 0; j < m; j++) { const p = proj(Sg, j); A[3 * j] = p[0]; A[3 * j + 1] = p[1]; A[3 * j + 2] = p[2]; }
+    // P Σ P = Σ − c (v uᵀ + u vᵀ) + c² s v vᵀ, u = Σ v, c = 1 − k
+    const shrunk = (k) => {
+      const c = 1 - k, V = [vx, vy, vz], id = [[0, 0], [0, 1], [0, 2], [1, 1], [1, 2], [2, 2]];
+      for (let q = 0; q < 6; q++) { const [r, t] = id[q]; Sk[q] = Sg[q] - c * (V[r] * vS[t] + vS[r] * V[t]) + c * c * s * V[r] * V[t]; }
+      return Sk;
+    };
+    // the same in every photo: the ratios of its sizes (det(B − λ A) = 0) all within (1 ± tol)²
+    const same = (k) => {
+      if (free) return true;
+      const sk = shrunk(k);
+      for (let j = 0; j < m; j++) {
+        const [b0, b1, b2] = proj(sk, j), a0 = A[3 * j], a1 = A[3 * j + 1], a2 = A[3 * j + 2];
+        const qa = a0 * a2 - a1 * a1, qb = a0 * b2 + a2 * b0 - 2 * a1 * b1, qc = b0 * b2 - b1 * b1, dd = Math.sqrt(Math.max(0, qb * qb - 4 * qa * qc));
+        if ((qb - dd) / (2 * qa) < lo || (qb + dd) / (2 * qa) > hi) return false;
+      }
+      return true;
+    };
+    let k = 1;
+    if (same(kmin)) k = kmin;
+    else {
+      let l = kmin, r = 1;
+      for (let it = 0; it < iters; it++) { const mid = 0.5 * (l + r); if (same(mid)) r = mid; else l = mid; }
+      k = r;
+    }
+    if (k > 0.95) continue;
+    // its new sizes and turn (Σ' = R diag(e²) Rᵀ)
+    eigSym3(shrunk(k), E, lam);
+    if (det3(E) < 0) for (let r = 0; r < 3; r++) E[3 * r + 2] = -E[3 * r + 2];
+    const q = quatFromRot(E);
+    for (let t = 0; t < 3; t++) S[o + 4 + t] = 0.5 * Math.log(Math.max(lam[t], 1e-24));
+    S[o + 8] = q[0]; S[o + 9] = q[1]; S[o + 10] = q[2]; S[o + 11] = q[3];
+    shortened++; ksum += k;
+  }
+  return { shortened, mean: shortened ? ksum / shortened : 1 };
+}
+
+const det3 = (M) => M[0] * (M[4] * M[8] - M[5] * M[7]) - M[1] * (M[3] * M[8] - M[5] * M[6]) + M[2] * (M[3] * M[7] - M[4] * M[6]);
+/** A symmetric 3 × 3 matrix (six entries xx, xy, xz, yy, yz, zz) as E diag(lam) Eᵀ (Jacobi): its axes, E's columns. */
+export function eigSym3(s, E, lam) {
+  const M = [s[0], s[1], s[2], s[1], s[3], s[4], s[2], s[4], s[5]];
+  E.fill(0); E[0] = E[4] = E[8] = 1;
+  for (let sweep = 0; sweep < 12; sweep++) {
+    const off = M[1] * M[1] + M[2] * M[2] + M[5] * M[5], scale = M[0] * M[0] + M[4] * M[4] + M[8] * M[8];
+    if (off <= 1e-30 * scale || off === 0) break;
+    for (const [p, q] of [[0, 1], [0, 2], [1, 2]]) {
+      const apq = M[3 * p + q];
+      if (apq === 0) continue;
+      const th = (M[3 * q + q] - M[3 * p + p]) / (2 * apq), t = Math.sign(th || 1) / (Math.abs(th) + Math.sqrt(th * th + 1)), c = 1 / Math.sqrt(t * t + 1), sn = t * c;
+      for (let k = 0; k < 3; k++) { // M ← Jᵀ M J
+        const mkp = M[3 * k + p], mkq = M[3 * k + q];
+        M[3 * k + p] = c * mkp - sn * mkq; M[3 * k + q] = sn * mkp + c * mkq;
+      }
+      for (let k = 0; k < 3; k++) {
+        const mpk = M[3 * p + k], mqk = M[3 * q + k];
+        M[3 * p + k] = c * mpk - sn * mqk; M[3 * q + k] = sn * mpk + c * mqk;
+      }
+      for (let k = 0; k < 3; k++) {
+        const ekp = E[3 * k + p], ekq = E[3 * k + q];
+        E[3 * k + p] = c * ekp - sn * ekq; E[3 * k + q] = sn * ekp + c * ekq;
+      }
+    }
+  }
+  lam[0] = M[0]; lam[1] = M[4]; lam[2] = M[8];
+  return E;
+}
+/** Quaternion (w, x, y, z) of rotation matrix R (row-major; as quatRot's). */
+export function quatFromRot(R) {
+  const tr = R[0] + R[4] + R[8];
+  let w, x, y, z;
+  if (tr > 0) { const s = 2 * Math.sqrt(tr + 1); w = s / 4; x = (R[7] - R[5]) / s; y = (R[2] - R[6]) / s; z = (R[3] - R[1]) / s; }
+  else if (R[0] > R[4] && R[0] > R[8]) { const s = 2 * Math.sqrt(1 + R[0] - R[4] - R[8]); w = (R[7] - R[5]) / s; x = s / 4; y = (R[1] + R[3]) / s; z = (R[2] + R[6]) / s; }
+  else if (R[4] > R[8]) { const s = 2 * Math.sqrt(1 + R[4] - R[0] - R[8]); w = (R[2] - R[6]) / s; x = (R[1] + R[3]) / s; y = s / 4; z = (R[5] + R[7]) / s; }
+  else { const s = 2 * Math.sqrt(1 + R[8] - R[0] - R[4]); w = (R[3] - R[1]) / s; x = (R[2] + R[6]) / s; y = (R[5] + R[7]) / s; z = s / 4; }
+  return [w, x, y, z];
+}
+
 // ---------------- the first splats, growing and pruning ----------------
 
 /**
@@ -874,6 +1003,7 @@ export function timingText(T) {
   if (T.pruned) every.push(`${T.pruned.toLocaleString('en-GB')} splats pruned by their scores`);
   if (every.length) parts.push(every.join(', '));
   if (T.over) parts.push(`${T.over} steps' lists past their room (their farthest splats left out)`);
+  if (T.shorten) parts.push(`${T.shorten.shortened.toLocaleString('en-GB')} of ${T.shorten.of.toLocaleString('en-GB')} splats shortened along the photos' line of sight (to ${Math.round(100 * T.shorten.mean)}% on average) in ${(T.shorten.ms / 1000).toFixed(1)} s`);
   if (T.depth?.guided) parts.push(`depth guide: targets in ${(100 * (T.depth.share || 0)).toFixed(0)}% of the photos' blocks, ${((100 * T.depth.pulled) / T.depth.guided).toFixed(0)}% of those off the points' surface`);
   return parts.join('; ');
 }

@@ -96,7 +96,7 @@ async function depth3d({ ref, nbs, halve = 0, dmin, dmax, zlo, zhi, minScore, ma
  * Gaussian splats (splat.js, gpusplat.js): each photo scaled to at most `side` pixels, undistorted
  * and masked to where the points are, the first splats from the points, then training on the GPU.
  */
-async function splat({ views, pts, init, side, steps, maxN, extent, box, budget = Infinity, prune = false, errGrow = false, depth = 0, sh = false, crop = true }, progress) {
+async function splat({ views, pts, init, side, steps, maxN, extent, box, budget = Infinity, prune = false, errGrow = false, depth = 0, sh = false, crop = true, shorten = null }, progress) {
   // the photos as they are while all fit the budget; else each kept as a JPEG and its mask, made
   // whole when its turn comes (the last ones used kept, up to the budget)
   // (each photo cropped to the area's window, splat.js cropWindow, then scaled to the size: the
@@ -131,7 +131,7 @@ async function splat({ views, pts, init, side, steps, maxN, extent, box, budget 
   freeGPUCaches(); // (what earlier jobs here kept on the GPU)
   // (the depth guide: each photo's targets from the points, depth its weight; splat.js depthGuide)
   const guide = depth > 0 ? depthGuide(init.xyz, init.n, prepared.map((v) => v.cam), { spacing: init.spacing || 0.05, weight: depth }) : null;
-  const r = await trainSplats(prepared, S, n, { steps, maxN, extent, box, prune: prune ? PRUNE : null, errGrow, depth: guide, sh, onProgress: (f) => { if (f - last >= 0.01 || f === 1) { last = f; progress(0.03 + 0.97 * f); } } });
+  const r = await trainSplats(prepared, S, n, { steps, maxN, extent, box, prune: prune ? PRUNE : null, errGrow, depth: guide, sh, shorten, onProgress: (f) => { if (f - last >= 0.01 || f === 1) { last = f; progress(0.03 + 0.97 * f); } } });
   r.side = Math.max(...Ks.map((K) => Math.max(K.w, K.h)));
   // (how much more detail the crops gave: the photos' pixels a metre against the whole frames scaled)
   const gain = views.map((v, i) => Ks[i].f / (v.K.f * Math.min(1, side / Math.max(v.K.w, v.K.h))));
