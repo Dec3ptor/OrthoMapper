@@ -348,6 +348,7 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
   /** Make (or take from the project) the model, and put it on the GPU. */
   async function load() {
     const project = getProject(), r = project.recon, my = ++loading;
+    if (project.scan) { loadScan(project.scan); return; }
     const tick = (what) => (p) => { if (my === loading) setStatus(`${what}… ${Math.round(p * 100)}%`); };
     try {
       setStatus('Making the 3D model…');
@@ -387,6 +388,34 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
     } catch (e) { if (my === loading) { setStatus(''); report(e); } }
   }
 
+  /**
+   * A phone scan (scanio.js): no mesh, its LiDAR points (shown while the splats train) and its
+   * splats; the view starts where the phone first looked from.
+   */
+  function loadScan(sc) {
+    if (model?.scan === sc && G) { describe(); draw(); return; }
+    freeGPU();
+    const cl = sc.cloud, step = Math.max(1, Math.floor(cl.n / 20000)), xs = [], ys = [], zs = [];
+    for (let i = 0; i < cl.n; i += step) { xs.push(cl.xyz[3 * i]); ys.push(cl.xyz[3 * i + 1]); zs.push(cl.xyz[3 * i + 2]); }
+    const q = (a, t) => quantile(Float32Array.from(a), t);
+    const x0 = q(xs, 0.02), x1 = q(xs, 0.98), y0 = q(ys, 0.02), y1 = q(ys, 0.98), zLo = q(zs, 0.02), zHi = Math.max(zLo + 0.1, q(zs, 0.98));
+    const origin = [(x0 + x1) / 2, (y0 + y1) / 2], span = Math.max(x1 - x0, y1 - y0, zHi - zLo, 0.5);
+    model = { kind: 'scan', scan: sc, mesh: null, tex: null, cloud: cl, points: null, hf: () => zLo, zBase: zLo, zLo, zHi, span, origin, cell: cl.spacing || 0.01 };
+    // (the points' bind group wants a texture: a pixel)
+    const tex = dev.createTexture({ size: [1, 1], format: 'rgba8unorm', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
+    G = { tex, bind: dev.createBindGroup({ layout: pipes.layout, entries: [{ binding: 0, resource: { buffer: ubuf } }, { binding: 1, resource: tex.createView() }, { binding: 2, resource: sampler }] }) };
+    loadPoints();
+    if (view.show === 'splats') loadSplats();
+    if (restore?.target) {
+      view.target = [restore.target[0] - origin[0], restore.target[1] - origin[1], restore.target[2]];
+      view.dist = restore.dist; view.yaw = restore.yaw; view.pitch = restore.pitch;
+      clampView();
+    } else reset();
+    restore = null;
+    describe();
+    draw();
+  }
+
   function loadPoints() {
     if (!model || G?.points) return;
     const project = getProject();
@@ -416,7 +445,7 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
         if (view.show === 'splats') { describe(); draw(); }
       })
       .catch((e) => {
-        if (view.show === 'splats') { showBtns.forEach((x) => x.classList.toggle('on', x.dataset.v3show === 'mesh')); view.show = 'mesh'; describe(); draw(); }
+        if (view.show === 'splats') { const back = model?.kind === 'scan' ? 'points' : 'mesh'; showBtns.forEach((x) => x.classList.toggle('on', x.dataset.v3show === back)); view.show = back; describe(); draw(); }
         report(e);
       })
       .finally(() => {
@@ -429,8 +458,9 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
   function describe() {
     if (!model) return;
     const m = model.mesh, P = model.points;
-    if (view.show === 'splats' && !G?.splats) return;
-    const what = view.show === 'splats' ? `${fmt(G.splats.n)} Gaussian splats${splatShorten.get() ? ', needles shortened' : ''}: how the photos saw it (for looking, not measuring)`
+    if (view.show === 'splats' && !G?.splats && model.kind !== 'scan') return;
+    const what = model.kind === 'scan' && !(view.show === 'splats' && G?.splats) ? `${fmt(P?.n || 0)} LiDAR points from the phone's depth sensor${view.show === 'splats' ? ' (the splats are training)' : ''}`
+      : view.show === 'splats' ? `${fmt(G.splats.n)} Gaussian splats${splatShorten.get() ? ', needles shortened' : ''}: how the photos saw it (for looking, not measuring)`
       : view.show === 'points' && P
       ? `${fmt(P.n)} ${P.full ? '3D points' : P.dense ? 'dense points' : 'tie points (build with a dense point cloud for more)'}`
       : model.kind === 'full' ? `Full 3D: ${fmt(m.nt)} triangles, ${fmt(m.step * 100)} cm voxels, textured from the photos`
@@ -441,6 +471,16 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
 
   function reset() {
     if (!model) return;
+    if (model.kind === 'scan') {
+      // where the phone first looked from: its camera a little back, looking the same way (level-ish)
+      const v0 = model.scan.views[0], f = v0.R.slice(6), o = model.origin, d = Math.max(0.8, Math.min(3, model.span * 0.35));
+      const h = Math.hypot(f[0], f[1]) || 1;
+      view.yaw = Math.atan2(f[0] / h, f[1] / h); view.pitch = Math.max((8 * Math.PI) / 180, Math.asin(Math.max(-1, Math.min(1, -f[2]))));
+      view.dist = d;
+      view.target = [v0.C[0] - o[0] + f[0] * d, v0.C[1] - o[1] + f[1] * d, v0.C[2] + f[2] * d];
+      clampView(); draw();
+      return;
+    }
     view.target = [0, 0, (model.zLo + model.zHi) / 2];
     // the whole model in view, by the narrower side of the screen (a phone held upright)
     const aspect = canvas.clientWidth / Math.max(1, canvas.clientHeight) || 1;
@@ -539,6 +579,7 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
     dev.queue.writeBuffer(ubuf, 0, u);
     const enc = dev.createCommandEncoder(), bgc = { r: 0.09, g: 0.11, b: 0.12, a: 1 };
     const target = copyMode ? out.createView() : ctx.getCurrentTexture().createView(), Z = view.show === 'splats' ? G.splats : null;
+    // (a scan's splats still training: its points meanwhile, below)
     // (splats: one sample a pixel and no depth; the rest multisampled)
     const pass = Z ? enc.beginRenderPass({ colorAttachments: [{ view: target, clearValue: bgc, loadOp: 'clear', storeOp: 'store' }] }) : enc.beginRenderPass({
       colorAttachments: [{ view: msaa.createView(), resolveTarget: target, clearValue: bgc, loadOp: 'clear', storeOp: 'discard' }],
@@ -557,11 +598,11 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
       pass.draw(4, Z.n);
     } else {
       pass.setBindGroup(0, G.bind);
-      if (view.show === 'points' && G.points) {
+      if ((view.show === 'points' || !G.mesh) && G.points) {
         pass.setPipeline(pipes.points);
         pass.setBindGroup(1, G.points.bind);
         pass.draw(6 * G.points.n);
-      } else {
+      } else if (G.mesh) {
         pass.setPipeline(pipes.mesh);
         pass.setVertexBuffer(0, G.mesh.vb); pass.setVertexBuffer(1, G.mesh.ub); pass.setIndexBuffer(G.mesh.ib, 'uint32');
         pass.drawIndexed(G.mesh.count);
@@ -611,6 +652,7 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
     const f = norm(sub(view.target, e)), r = norm(cross(f, [0, 0, 1])), up = cross(r, f), t = Math.tan(FOV / 2);
     const nx = ((2 * px) / w - 1) * t * (w / h), ny = (1 - (2 * py) / h) * t;
     const d = norm([f[0] + r[0] * nx + up[0] * ny, f[1] + r[1] * nx + up[1] * ny, f[2] + r[2] * nx + up[2] * ny]);
+    if (model.kind === 'scan') return pickPoint(e, d);
     const [ox, oy] = model.origin, ground = (x, y) => model.zBase + (model.hf(x + ox, y + oy) - model.zBase) * view.exag;
     const step = Math.max(model.cell, view.dist / 300), maxL = view.dist * 4 + model.span * 2;
     let prev = 0;
@@ -625,6 +667,19 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
       prev = L;
     }
     return null;
+  }
+  /** The nearest of a scan's points along the ray from e in direction d (within 1 % of the way). */
+  function pickPoint(e, d) {
+    const P = model.points;
+    if (!P) return null;
+    let best = Infinity;
+    for (let i = 0, step = Math.max(1, Math.floor(P.n / 300000)); i < P.n; i += step) {
+      const x = P.pos[3 * i] - e[0], y = P.pos[3 * i + 1] - e[1], z = P.pos[3 * i + 2] - e[2], t = x * d[0] + y * d[1] + z * d[2];
+      if (!(t > 0.05) || t >= best) continue;
+      const off2 = x * x + y * y + z * z - t * t, tol = Math.max(0.01, 0.01 * t);
+      if (off2 < tol * tol) best = t;
+    }
+    return best < Infinity ? [e[0] + d[0] * best, e[1] + d[1] * best, e[2] + d[2] * best] : null;
   }
   function centreOn(px, py) {
     const p = pick(px, py);
@@ -723,9 +778,12 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
   }
 
   async function openView(st = null) {
-    const project = getProject();
-    if (!project?.map || !project.recon) return;
+    const project = getProject(), scan = !!project?.scan;
+    if (!scan && (!project?.map || !project.recon)) return;
     if (st) { freeGPU(); model = null; applyState(st); }
+    // (a phone scan: no mesh, nor its settings; the splats straight away)
+    els.root.classList.toggle('v3-scan', scan);
+    if (scan && !st && view.show === 'mesh') { view.show = 'splats'; showBtns.forEach((b) => b.classList.toggle('on', b.dataset.v3show === 'splats')); }
     open = true;
     els.root.hidden = false;
     document.body.classList.add('v3-open');
@@ -734,8 +792,9 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
     $('v3Detail').value = detail.get();
     $('v3Splat').value = splatQuality.get();
     $('v3Shorten').checked = splatShorten.get();
+    $('v3Download').textContent = scan ? 'Download splats' : 'Download 3D model';
     $('v3Method').value = method.get();
-    const hasDense = !!project.recon.dense || resolveMethod(project, method.get()) === 'full';
+    const hasDense = scan || !!project.recon.dense || resolveMethod(project, method.get()) === 'full';
     showBtns.forEach((b) => { if (b.dataset.v3show === 'points') b.textContent = hasDense ? 'Points' : 'Tie points'; });
     if (!(await setupGPU())) return;
     load();

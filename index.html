@@ -29,10 +29,10 @@
       <div class="card" id="cardInput">
         <h2><span class="num">1</span> Photos and flight logs</h2>
         <div id="drop" tabindex="0">
-          <p><b>Drop a folder of DJI photos here</b><br>JPEG photos plus any flight logs (MRK, CSV, GPX, KML, SRT).</p>
+          <p><b>Drop a folder of DJI photos here</b><br>JPEG photos plus any flight logs (MRK, CSV, GPX, KML, SRT).<br><span class="small muted">Or a phone scan: a <i>Stray Scanner</i> recording's folder or zip (iPhone or iPad with LiDAR), for photoreal splats.</span></p>
           <div class="row wrap">
             <label class="btn primary">Choose folder<input type="file" id="pickDir" webkitdirectory directory multiple hidden></label>
-            <label class="btn">Choose files<input type="file" id="pickFiles" multiple accept=".jpg,.jpeg,.JPG,.mrk,.csv,.gpx,.kml,.srt,.txt,.tsv,.omproj" hidden></label>
+            <label class="btn">Choose files<input type="file" id="pickFiles" multiple accept=".jpg,.jpeg,.JPG,.mrk,.csv,.gpx,.kml,.srt,.txt,.tsv,.omproj,.zip" hidden></label>
             <label class="btn" title="A project saved here before (.omproj): the map, the results, the 3D models and splats">Open project<input type="file" id="pickProject" accept=".omproj" hidden></label>
           </div>
         </div>
@@ -53,6 +53,18 @@
           <button class="btn" data-save-project title="Everything done so far in one file (.omproj), to open again here later: the photos are not in it">Save project</button>
           <button id="btnClear" class="btn">Start over</button>
         </div>
+      </div>
+
+      <div class="card" id="cardScan" hidden>
+        <h2><span class="num">3D</span> Phone scan</h2>
+        <p id="scanSummary" class="muted"></p>
+        <div class="row wrap">
+          <button id="btnScan3d" class="btn primary">View in 3D <small>photoreal splats</small></button>
+          <button id="btnScanPly" class="btn" title="The splats as a .ply file, for splat viewers and editors (trained first if need be)">Download splats <small>.ply</small></button>
+        </div>
+        <label class="field" title="How many of the video's frames the splats learn from: more is slower, and sharper where the camera went close">Frames to use <select id="scanFrames"><option value="80">80 (quicker)</option><option value="150" selected>150</option><option value="250">250</option><option value="400">400 (slow)</option></select></label>
+        <p class="muted small">The quality is chosen in the 3D view (Splats). Changing the frames reads the scan again. The phone's own camera positions are used as they are, and the splats start from its LiDAR points.</p>
+        <p id="scanStatus" class="small" role="status"></p>
       </div>
 
       <div class="card" id="cardQuality" hidden>
@@ -291,7 +303,7 @@
       </div>
 
       <details class="card" id="logCard">
-        <summary>Processing log</summary>
+        <summary>Processing log <button id="btnCopyLog" class="btn small" title="Copy the whole log (with the app's version and the browser), to paste into a message">Copy log</button></summary>
         <ol id="log"></ol>
       </details>
     </section>

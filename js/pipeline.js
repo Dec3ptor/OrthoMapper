@@ -135,6 +135,7 @@ export class Project {
     this.area = null; // the area to map, [[lat, lon], ...], or null for everything
     this.analysis = null;
     this.recon = null;
+    this.scan = null; // a phone scan (scanio.js): its frames, poses and LiDAR points
     this.spill = false; // whether new grey copies go to scratch files
     this.gpu = null;
     if (this.scratch) { const old = this.scratch; old.release(); removeScratch(old.name); }

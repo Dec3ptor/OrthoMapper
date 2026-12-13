@@ -103,3 +103,58 @@ export async function readZip(buffer) {
   }
   return out;
 }
+
+/**
+ * A zip's files, read from the Blob (a File) only when asked for: Map name → { size, get() →
+ * Promise<Uint8Array>, blob() → the stored bytes as a Blob when not compressed }. For big zips (a
+ * phone scan's video and its thousands of depth maps): the directory is read, nothing else until
+ * wanted. Zip64 sizes and offsets are read too.
+ */
+export async function zipEntries(blob) {
+  const size = blob.size, tailLen = Math.min(size, 65557 + 20);
+  const tail = new Uint8Array(await blob.slice(size - tailLen).arrayBuffer()), tdv = new DataView(tail.buffer);
+  let e = -1;
+  for (let i = tail.length - 22; i >= 0; i--) if (tdv.getUint32(i, true) === 0x06054b50) { e = i; break; }
+  if (e < 0) throw new Error('Not a zip file');
+  let count = tdv.getUint16(e + 10, true), cdSize = tdv.getUint32(e + 12, true), cdOff = tdv.getUint32(e + 16, true);
+  // (zip64: the locator just before, pointing at the zip64 end record)
+  if (e >= 20 && tdv.getUint32(e - 20, true) === 0x07064b50) {
+    const at = Number(tdv.getBigUint64(e - 12, true)), r = new DataView(await blob.slice(at, at + 56).arrayBuffer());
+    if (r.getUint32(0, true) === 0x06064b50) { count = Number(r.getBigUint64(32, true)); cdSize = Number(r.getBigUint64(40, true)); cdOff = Number(r.getBigUint64(48, true)); }
+  }
+  const cd = new Uint8Array(await blob.slice(cdOff, cdOff + cdSize).arrayBuffer()), dv = new DataView(cd.buffer), dec = new TextDecoder();
+  const out = new Map();
+  let p = 0;
+  for (let k = 0; k < count && p + 46 <= cd.length; k++) {
+    if (dv.getUint32(p, true) !== 0x02014b50) throw new Error('Corrupt zip directory');
+    const method = dv.getUint16(p + 10, true);
+    let csize = dv.getUint32(p + 20, true), usize = dv.getUint32(p + 24, true), lho = dv.getUint32(p + 42, true);
+    const nl = dv.getUint16(p + 28, true), xl = dv.getUint16(p + 30, true), cl = dv.getUint16(p + 32, true);
+    const name = dec.decode(cd.subarray(p + 46, p + 46 + nl));
+    // (zip64 extra field: the sizes and offset that did not fit, in that order)
+    for (let x = p + 46 + nl; x + 4 <= p + 46 + nl + xl;) {
+      const id = dv.getUint16(x, true), len = dv.getUint16(x + 2, true);
+      if (id === 1) {
+        let q = x + 4;
+        if (usize === 0xffffffff) { usize = Number(dv.getBigUint64(q, true)); q += 8; }
+        if (csize === 0xffffffff) { csize = Number(dv.getBigUint64(q, true)); q += 8; }
+        if (lho === 0xffffffff) { lho = Number(dv.getBigUint64(q, true)); q += 8; }
+      }
+      x += 4 + len;
+    }
+    p += 46 + nl + xl + cl;
+    if (name.endsWith('/')) continue;
+    const start = async () => { const h = new DataView(await blob.slice(lho, lho + 30).arrayBuffer()); return lho + 30 + h.getUint16(26, true) + h.getUint16(28, true); };
+    out.set(name, {
+      size: usize, method,
+      async get() { const s = await start(), raw = new Uint8Array(await blob.slice(s, s + csize).arrayBuffer()); return method === 8 ? rawInflate(raw) : method === 0 ? raw : null; },
+      async blob(type = '') {
+        const s = await start(), part = blob.slice(s, s + csize, type);
+        if (method === 0) return part;
+        if (method === 8 && typeof DecompressionStream !== 'undefined') return new Response(part.stream().pipeThrough(new DecompressionStream('deflate-raw')), { headers: { 'content-type': type } }).blob();
+        return new Blob([await this.get()], { type });
+      },
+    });
+  }
+  return out;
+}

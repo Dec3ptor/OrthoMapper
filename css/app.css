@@ -347,3 +347,7 @@ body.v3-open { overscroll-behavior: none; }
 }
 .gpu-fix { border-left: 3px solid var(--warn); background: var(--panel); border-radius: 8px; padding: 6px 10px; margin: 4px 0 8px; }
 .gpu-fix p { margin: 0 0 6px; }
+
+/* a phone scan in the 3D view: no surface, heights or north */
+.v3-scan [data-v3show="mesh"], .v3-scan label:has(#v3Exag), .v3-scan label:has(#v3Method), .v3-scan label:has(#v3Detail), .v3-scan #v3Compass, .v3-scan #v3Save { display: none; }
+#logCard summary .btn { margin-left: 0.6em; vertical-align: middle; }

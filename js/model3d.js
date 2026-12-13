@@ -309,7 +309,7 @@ export async function fullTexture(project, mesh, { side }, onProgress = () => {}
  * { pos, col (RGBA), n, dense, full, cell }.
  */
 export function modelPoints(project, origin, maxN = 3e6, cloud = null) {
-  const r = project.recon, D = r.dense, area = project.areaENU?.() || null, inA = area ? insideFn(area) : () => true;
+  const r = project.recon, D = r?.dense, area = project.scan ? null : project.areaENU?.() || null, inA = area ? insideFn(area) : () => true;
   const [ox, oy] = origin;
   if (cloud) {
     // full 3D's fused points (already cut to the area)
@@ -395,17 +395,19 @@ export function splatModel(project, quality = 'standard', onProgress = () => {})
   // (made at another photo size cap: made again; those from a project file are kept)
   // (with needles shortened, kept apart: 'standard+short' beside 'standard', both saved, either shown
   // again without training)
+  // (a phone scan's splats: from its frames and LiDAR points, scanio.js; else the aligned photos')
+  const src = project.scan || project.recon;
   const short = project.splatShorten ? 1 : 0, key = splatKey(quality, short), cap = project.photoCap || 0;
   const done = project.cache3d?.splats?.[key];
-  if (done && done.r === project.recon && (done.cap ?? cap) === cap && (done.short ?? short) === short) return Promise.resolve(done.res);
+  if (done && done.r === src && (done.cap ?? cap) === cap && (done.short ?? short) === short) return Promise.resolve(done.res);
   // (one training at a time: a second ask, from the view or a download, waits for the first)
   const c = project.cache3d?.splatRun;
-  if (c && c.r === project.recon && c.quality === quality && c.cap === cap && c.short === short) { c.listeners.add(onProgress); return c.p; }
-  const run = { r: project.recon, quality, cap, short, listeners: new Set([onProgress]) };
+  if (c && c.r === src && c.quality === quality && c.cap === cap && c.short === short) { c.listeners.add(onProgress); return c.p; }
+  const run = { r: src, quality, cap, short, listeners: new Set([onProgress]) };
   // (another quality asked for while one trains: after it, never two at once)
   const before = c?.p ? c.p.catch(() => {}) : Promise.resolve();
   run.p = before.then(() => trainModel(project, quality, (what, f) => { for (const fn of run.listeners) fn(what, f); })).then((res) => {
-    if (project.recon === run.r) ((project.cache3d ||= {}).splats ||= {})[key] = { r: run.r, res, cap, short };
+    if ((project.scan || project.recon) === run.r) ((project.cache3d ||= {}).splats ||= {})[key] = { r: run.r, res, cap, short };
     return res;
   });
   (project.cache3d ||= {}).splatRun = run;
@@ -420,11 +422,12 @@ async function trainModel(project, quality, onProgress) {
   const small = project.mobile || project.lowMem, Q = SPLATS[quality] || SPLATS.standard, D = small ? Q.phone : Q;
   // (the first splats come from full 3D's points: those made already, else a medium cloud; the
   // training adds the rest)
-  const cc = project.cache3d?.cloud, ak = '|' + areaKey(project.areaENU?.() || null);
-  const cloud = cc && cc.r === project.recon && cc.key.endsWith(ak) ? cc.cloud : await fullCloud(project, 'medium', onProgress);
+  // (a phone scan: its LiDAR points and frames)
+  const scan = project.scan, cc = project.cache3d?.cloud, ak = '|' + areaKey(scan ? null : project.areaENU?.() || null);
+  const cloud = scan ? scan.cloud : cc && cc.r === project.recon && cc.key.endsWith(ak) ? cc.cloud : await fullCloud(project, 'medium', onProgress);
   const side = Math.min(D.side, project.photoCap || Infinity), steps = project.splatSteps || D.steps, maxN = D.maxN, budget = project.splatBudget ?? (small ? PHOTO_BUDGET.phone : PHOTO_BUDGET.other);
-  const ims = await photos3D(project, 'Training Gaussian splats', false), ds = project.ds;
-  const views = ims.map((im) => ({ file: project.files.get(im.id), K: ds.cameras[im.cam].K, R: im.R, C: im.C }));
+  const ims = scan ? scan.views : await photos3D(project, 'Training Gaussian splats', false), ds = project.ds;
+  const views = scan ? scan.views.map((v) => ({ file: v.file, K: v.K, R: v.R, C: v.C })) : ims.map((im) => ({ file: project.files.get(im.id), K: ds.cameras[im.cam].K, R: im.R, C: im.C }));
   // the scene's size: how far the cameras are spread (or the points, for one spot)
   let cx = 0, cy = 0, cz = 0;
   for (const im of ims) { cx += im.C[0] / ims.length; cy += im.C[1] / ims.length; cz += im.C[2] / ims.length; }

@@ -13,7 +13,9 @@ import { initAreaDraw } from './areadraw.js';
 import { geojsonArea } from './aoi.js';
 import { readAreaFile } from './mission/wpml.js';
 import { initViewer3d } from './viewer3d.js';
-import { dropModel, resolveMethod, fullCloud, stayAwake, splatKeyName } from './model3d.js';
+import { dropModel, resolveMethod, fullCloud, stayAwake, splatKeyName, splatModel } from './model3d.js';
+import { scanOf, readStrayScan } from './scanio.js';
+import { writeSplatPLY } from './splat.js';
 import { saveProject, loadProject } from './projectfile.js';
 import { canRemember, recentProjects, rememberProject, forgetProject, fileOf } from './recent.js';
 
@@ -36,7 +38,7 @@ L.control.scale({ imperial: false, maxWidth: 160 }).addTo(map);
 const logLines = [];
 const CRUMB = 'om.buildRunning', LOWMEM = 'om.lowMem', PROC = 'om.processing', PHOTOCAP = 'om.photoCap', SHORTEN = 'om.splatShorten'; // see crumbCheck
 // shown in each build's log and in the report after a crash, to tell which version of the app ran
-const APP_VERSION = '2026-12-13g';
+const APP_VERSION = '2026-12-13h';
 let project = newProject();
 let viewer3d = null; // the 3D view (set up further down)
 let preset = localStorage.getItem('om.preset') || 'high';
@@ -407,6 +409,10 @@ async function addFiles(files) {
   if (busy) { toast('Wait for the current step to finish, or cancel it.'); return; }
   const pf = files.find(isProjectFile);
   if (pf) { openProjectFile(pf); return; }
+  // (a phone scan: Stray Scanner's folder, or a zip of it)
+  const sc = await scanOf(files).catch(() => null);
+  if (sc) { openScan(sc); return; }
+  if (project.scan) startOver();
   if (project.opened && project.ds) { photosBack(files); return; }
   if (project.stage !== 'empty' && project.stage !== 'files' && project.stage !== 'metadata') resetResults();
   const r = project.addFiles(files);
@@ -463,7 +469,63 @@ function photosNote() {
 }
 
 $('btnClear').addEventListener('click', () => { if (!busy) startOver(); });
+// ---------------- phone scans ----------------
+// A LiDAR iPhone's recording from the Stray Scanner app (scanio.js): its steadiest frames, the
+// phone's own camera positions and the LiDAR points, made into splats in the 3D view.
+const SCANFRAMES = 'om.scanFrames';
+let scanSrc = null; // (the recording, kept to read again with another number of frames)
+try { const v = localStorage.getItem(SCANFRAMES); if (v && [...$('scanFrames').options].some((o) => o.value === v)) $('scanFrames').value = v; } catch { /* ignore */ }
+async function openScan(sc) {
+  if (busy) return;
+  if (project.map || project.ds || project.scan) startOver();
+  scanSrc = sc;
+  setBusy(true);
+  project.cancelled = false;
+  const awake = stayAwake();
+  try {
+    addLog(`Reading the phone scan "${sc.name}" (${fmt(sc.size / 1048576, 0)} MB).`);
+    project.scan = await readStrayScan(sc, {
+      frames: +$('scanFrames').value || 150, log: addLog,
+      progress: (what, f) => onProgress({ stage: what, f }), check: () => project.checkCancel(),
+    });
+    dropModel(project); viewer3d?.forget();
+    showScan();
+    viewer3d.open();
+  } catch (e) { project.scan = null; report(e); showScan(); } finally { awake(); setBusy(false); }
+}
+function showScan() {
+  const sc = project.scan;
+  $('cardScan').hidden = !sc && !scanSrc;
+  if (!sc) { $('scanSummary').textContent = scanSrc ? 'The scan could not be read: see the processing log.' : ''; return; }
+  const i = sc.info;
+  $('scanSummary').innerHTML = `<b>${esc(sc.name)}</b>: ${fmt(sc.views.length)} frames of ${fmt(i.frames)} (${fmt(i.span, 0)} s, ${i.w} × ${i.h}), ${fmt(sc.cloud.n)} LiDAR points. The camera moved ${fmt(i.moved, 1)} m and turned ${fmt((i.turned * 180) / Math.PI, 0)}°.`;
+}
+$('btnScan3d').addEventListener('click', () => { if (!busy && project.scan) viewer3d.open(); });
+$('btnScanPly').addEventListener('click', async () => {
+  if (busy || !project.scan) return;
+  setBusy(true);
+  const st = $('scanStatus');
+  try { st.textContent = await exportScanSplats((t) => { st.textContent = t; }); } catch (e) { report(e); st.textContent = ''; } finally { setBusy(false); }
+});
+$('scanFrames').addEventListener('change', (e) => {
+  try { localStorage.setItem(SCANFRAMES, e.target.value); } catch { /* ignore */ }
+  if (scanSrc && !busy) openScan(scanSrc);
+});
+/** The scan's splats as a .ply (metres, z up, from where the recording started). */
+async function exportScanSplats(say) {
+  const { S, n, H } = await splatModel(project, $('splatQuality').value, (what, f) => say(`${what}… ${Math.round(f * 100)}%`));
+  const blob = writeSplatPLY(S, n, { H: H || null, comments: ['Gaussian splats from OrthoMapper (phone scan)', 'axes: metres, x and y level, z up, from where the scan started'] });
+  X.download(blob, `${project.scan.name.replace(/[^\w.-]+/g, '_')}_gaussian_splats.ply`);
+  return `Gaussian splats (.ply): ${fmt(n)} splats, ${fmt(blob.size / 1048576, 1)} MB. Metres, z up, from where the scan started.`;
+}
+$('btnCopyLog').addEventListener('click', async (e) => {
+  e.preventDefault();
+  const text = `OrthoMapper ${APP_VERSION} · ${navigator.userAgent}\n` + logLines.join('\n');
+  try { await navigator.clipboard.writeText(text); toast('Log copied.'); } catch { X.download(new Blob([text], { type: 'text/plain' }), 'orthomapper-log.txt'); }
+});
+
 function startOver() {
+  scanSrc = null; $('cardScan').hidden = true;
   resetResults();
   setPicking(false);
   closeGcp();
@@ -1446,7 +1508,7 @@ viewer3d = initViewer3d({
   onDownload: async (say) => {
     if (busy) return;
     setBusy(true);
-    try { say(await runExport('mesh', say)); } catch (e) { report(e); say(''); } finally { setBusy(false); }
+    try { say(project.scan ? await exportScanSplats(say) : await runExport('mesh', say)); } catch (e) { report(e); say(''); } finally { setBusy(false); }
   },
   onSave: (say) => saveProjectFile(say),
 });

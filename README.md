@@ -480,6 +480,38 @@ not a surface, and nothing new is seen (the side no photo saw stays empty or blu
   Blender add-ons, PostShot…). Coordinates as for the 3D model: UTM metres less a whole-metre offset
   (noted in the file's comments), z up, so in a viewer that expects y up turn it upright.
 
+**Phone scans: splats from a LiDAR iPhone or iPad.** Drop (or *Choose folder*) a recording from
+the free *Stray Scanner* app, its folder or a zip of it, and the app makes photoreal splats of it
+in the 3D view. A browser on an iPhone cannot reach the LiDAR or the phone's own tracking (Safari
+on iOS has no WebXR AR or depth), so the recording is made in that app and opened here. It holds
+the video (`rgb.mp4`), the camera's position and direction for every frame as the phone tracked
+them (`odometry.csv`, ARKit, helped by the LiDAR), the lens (`camera_matrix.csv`) and the LiDAR's
+depth maps with their confidence (`depth/`, `confidence/`). So nothing has to be worked out from the
+pictures: the hard part of video, where the camera was, comes with the recording, and plain walls
+that defeat matching do not matter.
+- **Recording.** Walk slowly round the room, or round the thing on a table, two loops at two
+  heights, keeping it in view; 30 to 60 s. Copy it off the phone: on a Mac, Finder, the phone,
+  *Files*, *Stray Scanner*, drag the folder out (Windows: iTunes); zip it if you like.
+- **Frames.** *Frames to use* (80, 150, 250 or 400) are picked spread evenly along the way the
+  camera went (how far it moved against the distance to the scene, and how far it turned), the
+  steadiest of each stretch (moving and turning least just then, so the least blurred). Each is
+  taken out of the video (the browser must play HEVC: Safari, and Chrome or Edge on most
+  computers) as a JPEG.
+- **Camera axes.** Which way round the poses' camera axes are (ARKit's own, or the app's) is found
+  from the depth maps: under the right one, frames a little apart agree on where the walls are.
+  The log says how well (*Depth check: … agree on 95% of their LiDAR depths*); low numbers mean the
+  phone lost its tracking, and the splats will be blurred.
+- **LiDAR points.** The confident depths within 4.5 m, off depth edges (where the sensor smears the
+  front onto the back), joined in 1 cm voxels and kept where at least two frames saw them, coloured
+  from the frames: the splats start from them, so the room is in place from the first step.
+- **The 3D view** opens on the points, from where the phone started, and trains the splats
+  (*Splats* sets the quality, as for photos); *Download splats* gives the `.ply` (metres, z up,
+  from where the recording started). *Copy log* by the processing log copies everything the app
+  did, with its version and the browser, to paste into a message.
+- **Not yet:** a plain video without the scanner's positions (the app would have to work out the
+  camera's path from the pictures), saving a scan in a project file, and the lens's small
+  distortion (the scanner's optional `distortion/` tables are not read).
+
 **Save and open projects.** *Save project* puts everything done so far into one file (`.omproj`):
 the photo check, the alignment, the surfaces, the map's tiles, the area, the control points and the
 seams chosen by hand, the 3D models made (height map or full 3D, with their textures and points),
