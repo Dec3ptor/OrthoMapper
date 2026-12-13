@@ -435,6 +435,7 @@
     <label>Model <select id="v3Method"><option value="auto">Auto</option><option value="height">Height map</option><option value="full">Full 3D</option></select></label>
     <label>Detail <select id="v3Detail"><option value="low">Low</option><option value="medium">Medium</option><option value="high">High</option></select></label>
     <label title="Photoreal: Gaussian splats' quality (finer: sharper close up, but slower to make)">Splats <select id="v3Splat"><option value="speedy">Speedy</option><option value="standard">Standard</option><option value="fastfine">Fast fine</option><option value="fine">Fine</option><option value="finest">Finest</option></select></label>
+    <label title="Photoreal: shorten needle-like splats while training (a test: a little clearer from low angles and close up, a little softer from where the photos were taken). Changing it trains the splats again."><input type="checkbox" id="v3Shorten"> Shorten needles</label>
     <button id="v3Top" class="btn small">Top</button>
     <button id="v3Reset" class="btn small">Reset</button>
     <button id="v3Download" class="btn small">Download 3D model</button>

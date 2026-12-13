@@ -36,7 +36,7 @@ L.control.scale({ imperial: false, maxWidth: 160 }).addTo(map);
 const logLines = [];
 const CRUMB = 'om.buildRunning', LOWMEM = 'om.lowMem', PROC = 'om.processing', PHOTOCAP = 'om.photoCap', SHORTEN = 'om.splatShorten'; // see crumbCheck
 // shown in each build's log and in the report after a crash, to tell which version of the app ran
-const APP_VERSION = '2026-12-13d';
+const APP_VERSION = '2026-12-13e';
 let project = newProject();
 let viewer3d = null; // the 3D view (set up further down)
 let preset = localStorage.getItem('om.preset') || 'high';
@@ -1428,11 +1428,13 @@ try { const o = JSON.parse(localStorage.getItem(EXPORT3D) || '{}'); for (const i
 const save3d = () => { try { localStorage.setItem(EXPORT3D, JSON.stringify(Object.fromEntries(KEPT3D.map((id) => [id, $(id).value])))); } catch {} };
 for (const id of KEPT3D) $(id).addEventListener('change', save3d);
 // (needle-like splats shortened: a test, off unless chosen; see shortenSplats in splat.js)
+// (here by the downloads and in the 3D view, the same setting)
+const setShorten = (on) => {
+  project.splatShorten = on; $('splatShorten').checked = on;
+  try { localStorage.setItem(SHORTEN, on ? '1' : '0'); } catch { /* ignore */ }
+};
 $('splatShorten').checked = !!project.splatShorten;
-$('splatShorten').addEventListener('change', (e) => {
-  project.splatShorten = e.target.checked;
-  try { localStorage.setItem(SHORTEN, e.target.checked ? '1' : '0'); } catch { /* ignore */ }
-});
+$('splatShorten').addEventListener('change', (e) => setShorten(e.target.checked));
 
 // ---------------- 3D view ----------------
 viewer3d = initViewer3d({
@@ -1440,6 +1442,7 @@ viewer3d = initViewer3d({
   detail: { get: () => $('meshDetail').value, set: (v) => { $('meshDetail').value = v; save3d(); } },
   method: { get: () => $('meshMethod').value, set: (v) => { $('meshMethod').value = v; save3d(); } },
   splatQuality: { get: () => $('splatQuality').value, set: (v) => { $('splatQuality').value = v; save3d(); } },
+  splatShorten: { get: () => !!project.splatShorten, set: setShorten },
   onDownload: async (say) => {
     if (busy) return;
     setBusy(true);

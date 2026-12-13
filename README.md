@@ -393,7 +393,9 @@ not a surface, and nothing new is seen (the side no photo saw stays empty or blu
   term from each splat's mean direction (as now in the code) should stop that, but is not yet
   measured either. The 3D view and the `.ply` reader do show colour by angle in splat files from
   other tools (their first band).
-- *Shorten needle-like splats* (a test, off unless ticked, by *Gaussian splats quality*): a drone's
+- *Shorten needles* in the 3D view, by *Splats* (the same as *Shorten needle-like splats* by
+  *Gaussian splats quality* with the downloads; a test, off unless ticked; ticking or unticking it
+  trains the splats again): a drone's
   photos show each splat's outline across the line they look along, but say much less about its
   length along that line, so training leaves some splats long toward the cameras (needles), which
   look right from where the photos were taken and streak the view from lower down. With it ticked,

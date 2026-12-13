@@ -204,7 +204,7 @@ function mul(a, b) {
  * project; detail: { get(), set(v) } the shared mesh detail setting; onDownload(): the 3D model
  * download (the panel's format and detail).
  */
-export function initViewer3d({ els, getProject, detail, method, splatQuality = { get: () => 'standard', set() {} }, onDownload, onSave, report, fmt }) {
+export function initViewer3d({ els, getProject, detail, method, splatQuality = { get: () => 'standard', set() {} }, splatShorten = { get: () => false, set() {} }, onDownload, onSave, report, fmt }) {
   const $ = (id) => els.root.querySelector('#' + id);
   const canvas = $('v3Canvas'), status = $('v3Status'), msg = $('v3Msg');
   // the copy-mode canvas, under the WebGPU one (which still takes the touches)
@@ -400,11 +400,11 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
   let splatting = null;
   function loadSplats() {
     if (!model || G?.splats || splatting) return;
-    const project = getProject(), g = G, origin = model.origin, quality = splatQuality.get();
+    const project = getProject(), g = G, origin = model.origin, quality = splatQuality.get(), short = splatShorten.get();
     setStatus('Training the Gaussian splats…');
     splatting = splatModel(project, quality, (what, p) => { if (view.show === 'splats') setStatus(`${what}… ${Math.round(p * 100)}%`); })
       .then((sp) => {
-        if (!dev || G !== g || model?.origin !== origin || quality !== splatQuality.get()) return;
+        if (!dev || G !== g || model?.origin !== origin || quality !== splatQuality.get() || short !== splatShorten.get()) return;
         const D = splatData(sp.S, sp.n, origin), ord = new Uint32Array(Math.max(4, sp.n)), scratch = {}, v = viewKey();
         // (the first order made here, so the first picture is right; the worker's after)
         depthOrder(D, sp.n, v.e, v.fwd, ord, SF, scratch);
@@ -421,8 +421,8 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
       })
       .finally(() => {
         splatting = null;
-        // (the quality changed while it trained: now the one asked for)
-        if (open && view.show === 'splats' && G === g && !G?.splats && quality !== splatQuality.get()) loadSplats();
+        // (the quality, or shortening, changed while it trained: now the one asked for)
+        if (open && view.show === 'splats' && G === g && !G?.splats && (quality !== splatQuality.get() || short !== splatShorten.get())) loadSplats();
       });
   }
 
@@ -430,7 +430,7 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
     if (!model) return;
     const m = model.mesh, P = model.points;
     if (view.show === 'splats' && !G?.splats) return;
-    const what = view.show === 'splats' ? `${fmt(G.splats.n)} Gaussian splats: how the photos saw it (for looking, not measuring)`
+    const what = view.show === 'splats' ? `${fmt(G.splats.n)} Gaussian splats${splatShorten.get() ? ', needles shortened' : ''}: how the photos saw it (for looking, not measuring)`
       : view.show === 'points' && P
       ? `${fmt(P.n)} ${P.full ? '3D points' : P.dense ? 'dense points' : 'tie points (build with a dense point cloud for more)'}`
       : model.kind === 'full' ? `Full 3D: ${fmt(m.nt)} triangles, ${fmt(m.step * 100)} cm voxels, textured from the photos`
@@ -685,11 +685,13 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
   $('v3Colour').addEventListener('change', (e) => { view.colour = e.target.value; draw(); });
   $('v3Exag').addEventListener('input', (e) => { view.exag = +e.target.value; $('v3ExagVal').textContent = `×${view.exag}`; draw(); });
   $('v3Detail').addEventListener('change', (e) => { detail.set(e.target.value); if (open && dev) load(); });
-  $('v3Splat').addEventListener('change', (e) => {
-    splatQuality.set(e.target.value);
+  // (another quality, or needles shortened or not: the splats trained again, or the ones kept for it)
+  const splatsAgain = () => {
     if (G?.splats) { dropSplats(G.splats); G.splats = null; }
     if (open && dev && view.show === 'splats' && model && G) { loadSplats(); describe(); draw(); }
-  });
+  };
+  $('v3Splat').addEventListener('change', (e) => { splatQuality.set(e.target.value); splatsAgain(); });
+  $('v3Shorten').addEventListener('change', (e) => { splatShorten.set(e.target.checked); splatsAgain(); });
   $('v3Method').addEventListener('change', (e) => {
     method.set(e.target.value);
     const p = getProject(), many = !!p?.recon?.dense || resolveMethod(p, e.target.value) === 'full';
@@ -731,6 +733,7 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
     showMsg('');
     $('v3Detail').value = detail.get();
     $('v3Splat').value = splatQuality.get();
+    $('v3Shorten').checked = splatShorten.get();
     $('v3Method').value = method.get();
     const hasDense = !!project.recon.dense || resolveMethod(project, method.get()) === 'full';
     showBtns.forEach((b) => { if (b.dataset.v3show === 'points') b.textContent = hasDense ? 'Points' : 'Tie points'; });
