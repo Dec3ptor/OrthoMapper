@@ -33,26 +33,57 @@ export async function scanOf(files) {
   return null;
 }
 
-/** A video file ready to take frames from: { v, w, h, duration, frame(t) → Promise, close() }. */
+/**
+ * A video file ready to take frames from: { v, w, h, duration, seek(t) → Promise, close() }.
+ * Safari on iPhone and iPad loads nothing of a video that is off the page and has never played: so
+ * it goes on the page (out of sight, a few pixels), plays muted for a moment, and failing that is
+ * moved to its first frame; each step waits for the pictures, and says how far it got if they do not
+ * come.
+ */
 export async function openVideo(blob) {
   const v = document.createElement('video');
-  v.muted = true; v.playsInline = true; v.preload = 'auto';
-  const url = URL.createObjectURL(blob);
-  try {
-    await new Promise((res, rej) => {
-      const t = setTimeout(() => rej(new Error('the video did not load in 60 s')), 60000);
-      v.onloadeddata = () => { clearTimeout(t); res(); };
-      v.onerror = () => { clearTimeout(t); rej(new Error(`this browser could not play the video (${v.error?.message || `code ${v.error?.code}`}); the scanner records HEVC (H.265), which Safari, Edge and Chrome play on most computers with a graphics chip that decodes it`)); };
-      v.src = url;
-    });
-  } catch (e) { URL.revokeObjectURL(url); throw e; }
-  const seek = (t) => new Promise((res, rej) => {
-    const timer = setTimeout(() => { v.removeEventListener('seeked', done); rej(new Error(`the video would not go to ${t.toFixed(2)} s`)); }, 20000);
-    const done = () => { clearTimeout(timer); v.removeEventListener('seeked', done); res(); };
-    v.addEventListener('seeked', done);
-    v.currentTime = t;
+  v.muted = true; v.defaultMuted = true; v.playsInline = true; v.preload = 'auto';
+  v.setAttribute('muted', ''); v.setAttribute('playsinline', ''); v.setAttribute('webkit-playsinline', '');
+  Object.assign(v.style, { position: 'fixed', left: '0', bottom: '0', width: '4px', height: '4px', opacity: '0.01', pointerEvents: 'none' });
+  document.body.appendChild(v);
+  // (with a type: Safari will not play a blob without one)
+  const url = URL.createObjectURL(blob.type ? blob : blob.slice(0, blob.size, 'video/mp4'));
+  const close = () => { try { v.pause(); v.removeAttribute('src'); v.load(); } catch { /* ignore */ } v.remove(); URL.revokeObjectURL(url); };
+  const state = () => `ready state ${v.readyState}, network state ${v.networkState}, ${v.videoWidth} × ${v.videoHeight}`;
+  const bad = () => new Error(`this browser could not play the video (${v.error?.message || `code ${v.error?.code}`}); the scanner records HEVC (H.265), which Safari plays, and Chrome and Edge on most computers`);
+  // (until one of the events, the video's error, or the time is up)
+  const when = (events, ms, what) => new Promise((res, rej) => {
+    const off = () => { clearTimeout(timer); for (const e of events) v.removeEventListener(e, ok); v.removeEventListener('error', no); };
+    const ok = () => { off(); res(); }, no = () => { off(); rej(bad()); };
+    const timer = setTimeout(() => { off(); rej(new Error(`${what} (${state()})`)); }, ms);
+    for (const e of events) v.addEventListener(e, ok);
+    v.addEventListener('error', no);
   });
-  return { v, w: v.videoWidth, h: v.videoHeight, duration: v.duration, seek, close() { v.removeAttribute('src'); v.load(); URL.revokeObjectURL(url); } };
+  const sleep = (ms) => new Promise((res) => setTimeout(res, ms));
+  try {
+    const meta = when(['loadedmetadata'], 30000, 'the video gave no size or length in 30 s');
+    v.src = url;
+    v.load();
+    if (v.readyState < 1) await meta; else meta.catch(() => {});
+    if (v.readyState < 2) {
+      // (played muted for a moment: what makes Safari on iPhone load the pictures)
+      const data = when(['loadeddata', 'canplay'], 8000, 'no pictures yet');
+      try { await Promise.race([v.play(), sleep(3000)]); } catch { /* not allowed (low power mode): the next way */ }
+      v.pause();
+      if (v.readyState < 2) await data.catch(() => {}); else data.catch(() => {});
+    }
+    if (v.readyState < 2) {
+      // (else moved to its first frame)
+      const data = when(['seeked', 'loadeddata', 'canplay'], 30000, "the video's pictures did not load in 30 s");
+      v.currentTime = Math.min(0.01, (v.duration || 1) / 2);
+      await data;
+    }
+  } catch (e) { close(); throw e; }
+  const seek = async (t) => {
+    if (Math.abs(v.currentTime - t) > 1e-6) { const p = when(['seeked'], 20000, `the video would not go to ${t.toFixed(2)} s`); v.currentTime = t; await p; }
+    if (v.readyState < 2) await when(['loadeddata', 'canplay'], 10000, `no picture at ${t.toFixed(2)} s`);
+  };
+  return { v, w: v.videoWidth, h: v.videoHeight, duration: v.duration, seek, close };
 }
 
 const canvas = (w, h) => { const c = typeof OffscreenCanvas !== 'undefined' ? new OffscreenCanvas(w, h) : Object.assign(document.createElement('canvas'), { width: w, height: h }); return [c, c.getContext('2d', { willReadFrequently: true })]; };
@@ -63,7 +94,7 @@ const toJPEG = (c, q = 0.92) => (c.convertToBlob ? c.convertToBlob({ type: 'imag
  * along the way), their poses and the LiDAR points. log(msg, level), progress(what, fraction),
  * check() throws when cancelled. Returns { kind, name, views: [{ file, K, R, C, t }], cloud, info }.
  */
-export async function readStrayScan(src, { frames = 150, log = () => {}, progress = () => {}, check = () => {} } = {}) {
+export async function readStrayScan(src, { frames = 150, small: phone = false, log = () => {}, progress = () => {}, check = () => {} } = {}) {
   const t0 = performance.now();
   const text = async (k) => { const b = await src.file(k); return b ? b.text() : null; };
   const rows = parseOdometry(await text('odometry.csv'));
@@ -121,32 +152,45 @@ export async function readStrayScan(src, { frames = 150, log = () => {}, progres
 
     // the frames out of the video (a JPEG each for the splats) and their colours at the depth maps' size
     const [full, fctx] = canvas(vid.w, vid.h);
+    const dm0 = withDepth[0], [small, sctx] = dm0 ? canvas(dm0.w, dm0.h) : [null, null];
     const views = [], cloudFrames = [];
-    const tStart = rows[0].t;
+    const tStart = rows[0].t, tf = performance.now();
+    let blank = 0;
     for (let i = 0; i < pick.length; i++) {
       check();
       const r = pick[i];
       // (a third of a frame in: the frame's own picture, not its neighbour's)
       await vid.seek(Math.min(vid.duration - 1e-3, Math.max(0, r.t - tStart + 0.3 * dt)));
-      fctx.drawImage(vid.v, 0, 0, vid.w, vid.h);
+      // (a frame not drawn yet comes out black: drawn again a moment later)
+      let rgba = null;
+      for (let k = 0; k < 6; k++) {
+        fctx.drawImage(vid.v, 0, 0, vid.w, vid.h);
+        if (!small) break;
+        sctx.drawImage(full, 0, 0, small.width, small.height);
+        rgba = sctx.getImageData(0, 0, small.width, small.height).data;
+        let sum = 0;
+        for (let q = 0; q < rgba.length; q += 4 * 97) sum += rgba[q] + rgba[q + 1] + rgba[q + 2];
+        if (sum > 0) break;
+        if (k === 5) blank++;
+        await new Promise((res) => setTimeout(res, 150));
+      }
       const file = await toJPEG(full);
       const C = camOf(r);
       views.push({ file, K: Kv(r), R: C.R, C: C.C, t: r.t - tStart });
       const m = maps[i];
-      if (m) {
-        const [sm, sctx] = canvas(m.w, m.h);
-        sctx.drawImage(full, 0, 0, m.w, m.h);
-        cloudFrames.push({ ...m, ...C, rgba: sctx.getImageData(0, 0, m.w, m.h).data });
-      }
+      if (m) cloudFrames.push({ ...m, ...C, rgba: m.w === small.width && m.h === small.height ? rgba : null });
       progress('Taking the frames out of the video', (i + 1) / pick.length);
     }
+    log(`Frames out of the video: ${views.length} in ${((performance.now() - tf) / 1000).toFixed(0)} s${blank ? `; ${blank} came out black` : ''}.`, blank ? 'warn' : 'info');
 
-    // the LiDAR points: 1 cm voxels (coarser for a big space), at most 1.5 million
-    let voxel = 0.01;
+    // the LiDAR points: 1 cm voxels (coarser for a big space), at most 1.5 million (on a phone 1.5 cm,
+    // 800,000)
+    let voxel = phone ? 0.015 : 0.01;
+    const most = phone ? 8e5 : 1.5e6;
     if (cloudFrames.length) {
       progress('Joining the LiDAR points', 0);
       let cloud = lidarCloud(cloudFrames, { voxel });
-      if (cloud.n > 1.5e6) { voxel *= Math.sqrt(cloud.n / 1.5e6); cloud = lidarCloud(cloudFrames, { voxel, maxN: 1.5e6 }); }
+      if (cloud.n > most) { voxel *= Math.sqrt(cloud.n / most); cloud = lidarCloud(cloudFrames, { voxel, maxN: most }); }
       log(`LiDAR points: ${cloud.n.toLocaleString('en-GB')} at ${(voxel * 100).toFixed(1)} cm from ${cloudFrames.length} depth maps (confident depths within 4.5 m, seen at least twice).`);
       if (cloud.n < 500) throw new Error('the recording\'s depth maps gave too few points to start the splats from');
       log(`Phone scan read in ${((performance.now() - t0) / 1000).toFixed(0)} s.`);

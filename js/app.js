@@ -38,7 +38,7 @@ L.control.scale({ imperial: false, maxWidth: 160 }).addTo(map);
 const logLines = [];
 const CRUMB = 'om.buildRunning', LOWMEM = 'om.lowMem', PROC = 'om.processing', PHOTOCAP = 'om.photoCap', SHORTEN = 'om.splatShorten'; // see crumbCheck
 // shown in each build's log and in the report after a crash, to tell which version of the app ran
-const APP_VERSION = '2026-12-13h';
+const APP_VERSION = '2026-12-13i';
 let project = newProject();
 let viewer3d = null; // the 3D view (set up further down)
 let preset = localStorage.getItem('om.preset') || 'high';
@@ -485,7 +485,7 @@ async function openScan(sc) {
   try {
     addLog(`Reading the phone scan "${sc.name}" (${fmt(sc.size / 1048576, 0)} MB).`);
     project.scan = await readStrayScan(sc, {
-      frames: +$('scanFrames').value || 150, log: addLog,
+      frames: +$('scanFrames').value || 150, small: project.mobile || project.lowMem, log: addLog,
       progress: (what, f) => onProgress({ stage: what, f }), check: () => project.checkCancel(),
     });
     dropModel(project); viewer3d?.forget();

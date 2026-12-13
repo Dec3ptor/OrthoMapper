@@ -250,7 +250,7 @@ export function chooseAxes(frames, { gap = 3, pairs = 24 } = {}) {
 export function lidarCloud(frames, { voxel = 0.01, maxDepth = 4.5, minConf = 2, minSeen = 2, maxN = 2e6 } = {}) {
   // an open hash of voxel keys
   let cap = 1 << 20, keys = new Float64Array(cap).fill(-1), slot = new Int32Array(cap);
-  let n = 0, acc = new Float64Array(10 * 65536); // per voxel: x, y, z, r, g, b, nx, ny, nz, count
+  let n = 0, acc = new Float32Array(10 * 65536); // per voxel: x, y, z, r, g, b, nx, ny, nz, count (sums)
   const inv = 1 / voxel, OFF = 1 << 16, SPAN = 1 << 17; // (keys below 2^51: exact)
   const grow = () => {
     const ok = keys, os = slot;
@@ -262,7 +262,7 @@ export function lidarCloud(frames, { voxel = 0.01, maxDepth = 4.5, minConf = 2, 
     let h = hash(key, cap);
     while (keys[h] >= 0) { if (keys[h] === key) return slot[h]; h = (h + 1) & (cap - 1); }
     if (n * 2 >= cap) { grow(); return find(key); }
-    if (10 * (n + 1) > acc.length) { const a = new Float64Array(acc.length * 2); a.set(acc); acc = a; }
+    if (10 * (n + 1) > acc.length) { const a = new Float32Array(acc.length * 2); a.set(acc); acc = a; }
     keys[h] = key; slot[h] = n;
     return n++;
   };
