@@ -1,0 +1,822 @@
+// The flight simulator's 3D view: the mission flown over the real ground (heights from the online
+// elevation tiles, with satellite pictures or the street map on top), the route, the drone, what
+// its camera sees, and where each photo lands. WebGL 2, so it runs in any current browser,
+// phones included. The flight itself comes from flightsim.js.
+import { simulate, footprint, cameraAxes, rayGround, localFrame } from './flightsim.js';
+import { terrariumDem } from './terrain.js';
+import { SURROUNDINGS, tileZoom, loadTiles } from '../scene3d.js';
+
+const D2R = Math.PI / 180, FOV = 50 * D2R;
+const COLORS = ['#ff3d00', '#2979ff', '#00c853', '#d500f9', '#ffab00', '#00b8d4'];
+const SPEEDS = [1, 2, 5, 10, 20, 50];
+const hex = (h, a = 1) => [parseInt(h.slice(1, 3), 16) / 255, parseInt(h.slice(3, 5), 16) / 255, parseInt(h.slice(5, 7), 16) / 255, a];
+const clock = (x) => { const r = Math.max(0, Math.round(x)); return `${Math.floor(r / 60)}:${String(r % 60).padStart(2, '0')}`; };
+const fmt = (n, d = 0) => (n == null || !Number.isFinite(n) ? '–' : n.toLocaleString(undefined, { maximumFractionDigits: d, minimumFractionDigits: d }));
+
+// ---------------- matrices (column-major, as WebGL wants) ----------------
+function perspective(fovy, aspect, near, far) {
+  const f = 1 / Math.tan(fovy / 2), nf = 1 / (near - far);
+  return new Float32Array([f / aspect, 0, 0, 0, 0, f, 0, 0, 0, 0, (far + near) * nf, -1, 0, 0, 2 * far * near * nf, 0]);
+}
+const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+const norm = (a) => { const l = Math.hypot(...a) || 1; return [a[0] / l, a[1] / l, a[2] / l]; };
+function lookAt(eye, target, up) {
+  const z = norm(sub(eye, target)), x = norm(cross(up, z)), y = cross(z, x);
+  return new Float32Array([x[0], y[0], z[0], 0, x[1], y[1], z[1], 0, x[2], y[2], z[2], 0, -dot(x, eye), -dot(y, eye), -dot(z, eye), 1]);
+}
+function mul(a, b) {
+  const o = new Float32Array(16);
+  for (let c = 0; c < 4; c++) for (let r = 0; r < 4; r++) {
+    let s = 0;
+    for (let k = 0; k < 4; k++) s += a[k * 4 + r] * b[c * 4 + k];
+    o[c * 4 + r] = s;
+  }
+  return o;
+}
+const IDENT = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+
+// ---------------- shaders ----------------
+const TERRAIN_VS = `#version 300 es
+in vec3 aPos; in vec2 aUV; uniform mat4 uMVP; out vec2 vUV; out vec3 vW;
+void main() { vUV = aUV; vW = aPos; gl_Position = uMVP * vec4(aPos, 1.0); }`;
+const TERRAIN_FS = `#version 300 es
+precision highp float;
+in vec2 vUV; in vec3 vW; uniform sampler2D uTex; uniform int uMode; uniform vec3 uSun; out vec4 o;
+void main() {
+  vec3 n = normalize(cross(dFdx(vW), dFdy(vW)));
+  if (n.z < 0.0) n = -n;
+  float l = clamp(dot(n, uSun), 0.0, 1.0);
+  vec3 c;
+  if (uMode == 0) c = texture(uTex, vUV).rgb * (0.8 + 0.28 * l);
+  else {
+    vec2 q = vW.xy / 10.0, g = abs(fract(q - 0.5) - 0.5) / max(fwidth(q), vec2(1e-4));
+    float line = 1.0 - min(min(g.x, g.y), 1.0);
+    c = mix(vec3(0.6, 0.65, 0.58) * (0.5 + 0.55 * l), vec3(0.3, 0.36, 0.34), line * 0.6);
+  }
+  o = vec4(c, 1.0);
+}`;
+const LINE_VS = `#version 300 es
+in vec2 aCorner; in vec3 aA; in vec3 aB; in vec4 aCol; in float aS;
+uniform mat4 uMVP; uniform vec2 uHalf; uniform float uWidth; uniform float uS; uniform float uFade;
+out vec4 vCol;
+void main() {
+  vec4 pa = uMVP * vec4(aA, 1.0), pb = uMVP * vec4(aB, 1.0);
+  float e = 1e-3;
+  vCol = aCol;
+  if (pa.w < e && pb.w < e) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }
+  if (pa.w < e) pa = mix(pa, pb, (e - pa.w) / (pb.w - pa.w));
+  if (pb.w < e) pb = mix(pb, pa, (e - pb.w) / (pa.w - pb.w));
+  vec2 sa = pa.xy / pa.w * uHalf, sb = pb.xy / pb.w * uHalf, d = sb - sa;
+  float l = length(d);
+  d = l > 1e-4 ? d / l : vec2(1.0, 0.0);
+  vec4 p = aCorner.x < 0.5 ? pa : pb;
+  p.xy += vec2(-d.y, d.x) * aCorner.y * uWidth * 0.5 / uHalf * p.w;
+  p.z -= 0.0003 * p.w;
+  gl_Position = p;
+  if (aS > uS) vCol.a *= uFade;
+}`;
+const FLAT_FS = `#version 300 es
+precision highp float; in vec4 vCol; out vec4 o; void main() { if (vCol.a <= 0.0) discard; o = vCol; }`;
+const POINT_VS = `#version 300 es
+in vec3 aPos; in vec4 aCol; in float aSize; in float aT; uniform mat4 uMVP; uniform float uDpr; uniform float uT; out vec4 vCol;
+void main() {
+  gl_Position = uMVP * vec4(aPos, 1.0); gl_Position.z -= 0.0006 * gl_Position.w;
+  gl_PointSize = aSize * uDpr; vCol = aCol; if (aT > uT) vCol.a *= 0.4;
+}`;
+const POINT_FS = `#version 300 es
+precision highp float; in vec4 vCol; out vec4 o;
+void main() { vec2 q = gl_PointCoord * 2.0 - 1.0; float r = dot(q, q); if (r > 1.0) discard; o = vec4(r > 0.5 ? vec3(0.06) : vCol.rgb, vCol.a); }`;
+const SOLID_VS = `#version 300 es
+in vec3 aPos; in vec4 aCol; in float aT; uniform mat4 uMVP; uniform mat4 uModel; uniform float uT; out vec4 vCol;
+void main() { gl_Position = uMVP * uModel * vec4(aPos, 1.0); vCol = aCol; if (aT > uT) vCol.a = 0.0; }`;
+
+function program(gl, vs, fs) {
+  const sh = (type, src) => {
+    const s = gl.createShader(type);
+    gl.shaderSource(s, src); gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+    return s;
+  };
+  const p = gl.createProgram();
+  gl.attachShader(p, sh(gl.VERTEX_SHADER, vs)); gl.attachShader(p, sh(gl.FRAGMENT_SHADER, fs));
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+  const u = {}, a = {};
+  for (let i = 0, n = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS); i < n; i++) { const x = gl.getActiveUniform(p, i); u[x.name] = gl.getUniformLocation(p, x.name); }
+  for (let i = 0, n = gl.getProgramParameter(p, gl.ACTIVE_ATTRIBUTES); i < n; i++) { const x = gl.getActiveAttrib(p, i); a[x.name] = gl.getAttribLocation(p, x.name); }
+  return { p, u, a };
+}
+
+// ---------------- the drone, as triangles (metres, x right, y forward, z up) ----------------
+function droneMesh() {
+  const v = [];
+  const tri = (a, b, c, col) => { for (const q of [a, b, c]) v.push(q[0], q[1], q[2], ...col, -1); };
+  const quad = (a, b, c, d, col) => { tri(a, b, c, col); tri(a, c, d, col); };
+  const box = (cx, cy, cz, sx, sy, sz, col) => {
+    const x0 = cx - sx / 2, x1 = cx + sx / 2, y0 = cy - sy / 2, y1 = cy + sy / 2, z0 = cz - sz / 2, z1 = cz + sz / 2;
+    const top = col.map((c, i) => (i < 3 ? Math.min(1, c * 1.25) : c)), side = col.map((c, i) => (i < 3 ? c * 0.8 : c));
+    quad([x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1], top);
+    quad([x0, y0, z0], [x1, y0, z0], [x1, y1, z0], [x0, y1, z0], side);
+    quad([x0, y0, z0], [x1, y0, z0], [x1, y0, z1], [x0, y0, z1], side);
+    quad([x0, y1, z0], [x1, y1, z0], [x1, y1, z1], [x0, y1, z1], side);
+    quad([x0, y0, z0], [x0, y1, z0], [x0, y1, z1], [x0, y0, z1], col);
+    quad([x1, y0, z0], [x1, y1, z0], [x1, y1, z1], [x1, y0, z1], col);
+  };
+  const grey = [0.62, 0.66, 0.68, 1], dark = [0.12, 0.13, 0.14, 1];
+  box(0, 0, 0, 0.1, 0.2, 0.06, grey);
+  box(0, 0.115, -0.02, 0.05, 0.04, 0.04, dark); // the camera, at the front
+  const ends = [[0.13, 0.1], [-0.13, 0.1], [0.13, -0.1], [-0.13, -0.1]];
+  for (const [ex, ey] of ends) {
+    const l = Math.hypot(ex, ey), nx = (-ey / l) * 0.012, ny = (ex / l) * 0.012;
+    quad([nx, ny, 0.01], [ex + nx, ey + ny, 0.01], [ex - nx, ey - ny, 0.01], [-nx, -ny, 0.01], grey);
+    box(ex, ey, 0.02, 0.025, 0.025, 0.03, dark);
+    const col = ey > 0 ? [1, 0.45, 0.15, 0.8] : [0.95, 0.97, 1, 0.75]; // front rotors tinted: which way it faces
+    for (let k = 0; k < 16; k++) {
+      const a0 = (k / 16) * 2 * Math.PI, a1 = ((k + 1) / 16) * 2 * Math.PI, r = 0.075;
+      tri([ex, ey, 0.04], [ex + r * Math.cos(a0), ey + r * Math.sin(a0), 0.04], [ex + r * Math.cos(a1), ey + r * Math.sin(a1), 0.04], col);
+    }
+  }
+  return new Float32Array(v);
+}
+
+/**
+ * Open the simulator. o: { missions: [{ name, M (readWpml result) }], drones (DRONES), droneKey,
+ * home ([lat, lon] or null: under the first waypoint), battery (minutes), toast, onHome(latlon) }.
+ */
+export async function openSim(o) {
+  const ui = build();
+  const gl = ui.canvas.getContext('webgl2', { antialias: true, alpha: false, stencil: true, preserveDrawingBuffer: false });
+  if (!gl) { ui.root.remove(); o.toast?.('This browser cannot draw 3D (no WebGL 2).'); return; }
+  const aniso = gl.getExtension('EXT_texture_filter_anisotropic');
+  const blank = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, blank);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([128, 128, 128, 255]));
+  const P = {
+    terrain: program(gl, TERRAIN_VS, TERRAIN_FS), line: program(gl, LINE_VS, FLAT_FS),
+    point: program(gl, POINT_VS, POINT_FS), solid: program(gl, SOLID_VS, FLAT_FS),
+  };
+  const phone = Math.min(innerWidth, innerHeight) < 600 || /iPhone|Android.+Mobile/.test(navigator.userAgent);
+  const st = {
+    k: 0, drone: o.droneKey, battery: o.battery, home: o.home, homeGiven: !!o.home, ground: localStorage.getItem('om.simGround') || 'satellite',
+    t: 0, playing: false, speed: +(localStorage.getItem('om.simSpeed') || 10), follow: false, camMain: false, inset: true, prints: true, placing: false,
+  };
+  let S = null, terr = null, tex = null, texInfo = null, B = {}, view = null, closed = false, raf = 0, lastFrame = 0, hudAt = 0, loadId = 0;
+
+  // ---------------- buffers ----------------
+  const corner = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, corner);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([0, -1, 1, -1, 1, 1, 0, -1, 1, 1, 0, 1]), gl.STATIC_DRAW);
+  const droneBuf = gl.createBuffer(), droneV = droneMesh();
+  gl.bindBuffer(gl.ARRAY_BUFFER, droneBuf); gl.bufferData(gl.ARRAY_BUFFER, droneV, gl.STATIC_DRAW);
+  const lineSet = (data) => { const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.bufferData(gl.ARRAY_BUFFER, data, gl.DYNAMIC_DRAW); return { b, n: data.length / 11 }; };
+  const setLine = (set, data) => { gl.bindBuffer(gl.ARRAY_BUFFER, set.b); gl.bufferData(gl.ARRAY_BUFFER, data, gl.DYNAMIC_DRAW); set.n = data.length / 11; };
+  const freeSet = (s) => { if (s?.b) gl.deleteBuffer(s.b); };
+
+  // the ground's height above the take-off point's, in the local frame (bilinear over the grid)
+  const groundAbs = (x, y) => {
+    if (!terr) return 0;
+    const { x0, y0, cell, n, abs } = terr;
+    const fx = Math.max(0, Math.min(n - 1.001, (x - x0) / cell)), fy = Math.max(0, Math.min(n - 1.001, (y - y0) / cell));
+    const i = Math.floor(fx), j = Math.floor(fy), u = fx - i, v = fy - j, k = j * n + i;
+    return (abs[k] * (1 - u) + abs[k + 1] * u) * (1 - v) + (abs[k + n] * (1 - u) + abs[k + n + 1] * u) * v;
+  };
+  const ground = (x, y) => groundAbs(x, y) - (terr?.homeAbs ?? 0);
+
+  // ---------------- loading: the flight, the ground, the pictures ----------------
+  const status = (s) => { ui.status.textContent = s; };
+  const mission = () => o.missions[st.k];
+  const droneP = () => ({ ...o.drones[st.drone], battery: st.battery });
+  let frame = null;
+  function fly() {
+    const M = mission().M;
+    const home = st.home || [M.waypoints[0].lat, M.waypoints[0].lon];
+    frame ||= localFrame(home[0], home[1]);
+    return simulate(M, { drone: droneP(), home, frame, ground: terr ? ground : null, battery: st.battery, homeAlt: terr ? terr.homeAbs : 0 });
+  }
+
+  async function load() {
+    const id = ++loadId;
+    frame = null; terr = null;
+    status('Working out the flight…');
+    S = fly();
+    // the ground to show: the route, where the photos look, and some margin
+    const xs = [S.home[0]], ys = [S.home[1]];
+    for (const g of S.segs) { xs.push(g.b[0]); ys.push(g.b[1]); }
+    const d = o.drones[st.drone];
+    for (const ph of S.photos.filter((_, i) => i % Math.max(1, Math.floor(S.photos.length / 300)) === 0)) {
+      for (const c of footprint(ph, d.hfov, d.vfov, () => 0, { maxDist: 300 }).corners) { xs.push(c[0]); ys.push(c[1]); }
+    }
+    const pad = 40;
+    let x0 = Math.min(...xs) - pad, x1 = Math.max(...xs) + pad, y0 = Math.min(...ys) - pad, y1 = Math.max(...ys) + pad;
+    const size = Math.min(4000, Math.max(x1 - x0, y1 - y0, 200)), cx = (x0 + x1) / 2, cy = (y0 + y1) / 2;
+    x0 = cx - size / 2; y0 = cy - size / 2;
+    const n = phone ? 129 : 193, cell = size / (n - 1);
+    const [s0, w0] = frame.toLL(x0, y0), [n0, e0] = frame.toLL(x0 + size, y0 + size);
+    const bbox = [[s0, w0], [n0, e0]];
+    const abs = new Float32Array(n * n);
+    let heights = 'none';
+    status('Getting the ground heights…');
+    try {
+      const dem = await Promise.race([terrariumDem(bbox, undefined, { maxTiles: 16 }), new Promise((_, rej) => setTimeout(() => rej(new Error('timed out')), 25000))]);
+      for (let j = 0; j < n; j++) for (let i = 0; i < n; i++) {
+        const [la, lo] = frame.toLL(x0 + i * cell, y0 + j * cell);
+        abs[j * n + i] = dem.at(la, lo) ?? NaN;
+      }
+      let sum = 0, cnt = 0;
+      for (const h of abs) if (Number.isFinite(h)) { sum += h; cnt++; }
+      for (let k = 0; k < abs.length; k++) if (!Number.isFinite(abs[k])) abs[k] = cnt ? sum / cnt : 0;
+      heights = dem.source;
+    } catch (e) { abs.fill(0); heights = null; }
+    if (id !== loadId || closed) return;
+    terr = { x0, y0, cell, n, abs, size, bbox, heights, homeAbs: 0 };
+    terr.homeAbs = groundAbs(S.home[0], S.home[1]);
+    S = fly();
+    makeTerrain();
+    makeRoute();
+    if (!view) resetView();
+    status('');
+    describe();
+    showWarnings();
+    loadImagery();
+    kick();
+  }
+
+  async function loadImagery() {
+    const src = SURROUNDINGS[st.ground];
+    if (!terr) return;
+    const hcredit = terr.heights ? 'Heights: Terrarium tiles (AWS open data)' : '';
+    if (!src) { texInfo = null; ui.credit.textContent = hcredit; describe(); kick(); return; }
+    const id = loadId, maxTex = Math.min(gl.getParameter(gl.MAX_TEXTURE_SIZE), phone ? 2048 : 4096);
+    const lat = (terr.bbox[0][0] + terr.bbox[1][0]) / 2;
+    let z = tileZoom(lat, terr.size, maxTex, src.maxZ);
+    // no more tiles than fit the texture
+    const across = (zz) => Math.ceil((terr.size / ((156543.03392 * Math.cos(lat * D2R) * 256) / 2 ** zz))) + 1;
+    while (z > 1 && across(z) * 256 > maxTex) z--;
+    ui.credit.textContent = `${src.credit}${hcredit ? ` · ${hcredit}` : ''}`;
+    status(`Getting the ${st.ground === 'satellite' ? 'satellite pictures' : 'street map'}…`);
+    try {
+      const T = await loadTiles(src, terr.bbox, z);
+      if (id !== loadId || closed || SURROUNDINGS[st.ground] !== src) return;
+      if (!tex) tex = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, T.canvas);
+      gl.generateMipmap(gl.TEXTURE_2D);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      if (aniso) gl.texParameterf(gl.TEXTURE_2D, aniso.TEXTURE_MAX_ANISOTROPY_EXT, Math.min(8, gl.getParameter(aniso.MAX_TEXTURE_MAX_ANISOTROPY_EXT)));
+      texInfo = T;
+      makeTerrain();
+      if (T.failed && !T.ok) { texInfo = null; status('The map pictures did not load (offline?): the ground is plain.'); } else describe();
+    } catch { status('The map pictures did not load: the ground is plain.'); texInfo = null; }
+    kick();
+  }
+
+  function makeTerrain() {
+    const { x0, y0, cell, n, abs, homeAbs } = terr;
+    const v = new Float32Array(n * n * 5), uv = [0, 0];
+    for (let j = 0; j < n; j++) for (let i = 0; i < n; i++) {
+      const k = j * n + i, x = x0 + i * cell, y = y0 + j * cell;
+      v[5 * k] = x; v[5 * k + 1] = y; v[5 * k + 2] = abs[k] - homeAbs;
+      if (texInfo) { const [la, lo] = frame.toLL(x, y); texInfo.uv(la, lo, uv); v[5 * k + 3] = uv[0]; v[5 * k + 4] = uv[1]; }
+    }
+    if (!B.terrain) {
+      const idx = new Uint32Array((n - 1) * (n - 1) * 6);
+      let q = 0;
+      for (let j = 0; j < n - 1; j++) for (let i = 0; i < n - 1; i++) {
+        const a = j * n + i;
+        idx.set([a, a + 1, a + n + 1, a, a + n + 1, a + n], q); q += 6;
+      }
+      B.terrain = { v: gl.createBuffer(), i: gl.createBuffer(), count: idx.length };
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, B.terrain.i); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, idx, gl.STATIC_DRAW);
+    }
+    gl.bindBuffer(gl.ARRAY_BUFFER, B.terrain.v); gl.bufferData(gl.ARRAY_BUFFER, v, gl.STATIC_DRAW);
+  }
+
+  // the route, waypoints, photos and footprints of the flight S
+  function makeRoute() {
+    const W = S.waypoints, photoAt = new Map();
+    for (const ph of S.photos) if (ph.wp >= 0 && !photoAt.has(ph.wp)) photoAt.set(ph.wp, ph);
+    // each run of waypoints at one height, camera pitch and way of facing: one colour (as the planner's flights)
+    const keys = [], keyOf = (i) => `${W[i].height}|${photoAt.get(i)?.pitch ?? ''}|${W[i].headingMode}`;
+    const col = W.map((_, i) => {
+      if (!photoAt.has(i)) return null;
+      const k = keyOf(i);
+      if (keys[keys.length - 1] !== k) keys.push(k);
+      return COLORS[(keys.length - 1) % COLORS.length];
+    });
+    const shootsLeg = new Set();
+    for (const g of mission().M.groups) if (g.trigger === 'multipleDistance' || g.trigger === 'multipleTiming') for (let i = g.start; i < g.end; i++) shootsLeg.add(i);
+    const L = [];
+    const seg = (a, b, c, s) => L.push(a[0], a[1], a[2], b[0], b[1], b[2], ...c, s);
+    for (const g of S.segs) {
+      if (g.len <= 0) continue;
+      let c = [0.86, 0.9, 0.92, 0.9];
+      if (g.phase === 'Mission' && g.wp >= 0) {
+        const to = g.wp + 1, k = col[to] || (shootsLeg.has(g.wp) ? col[g.wp] || COLORS[0] : null);
+        const vertical = Math.hypot(g.b[0] - g.a[0], g.b[1] - g.a[1]) < 0.5;
+        if (k && !vertical) c = hex(k, 1);
+      }
+      seg(g.a, g.b, c, g.s0);
+    }
+    freeSet(B.route); B.route = lineSet(new Float32Array(L));
+    // drop lines from each waypoint to the ground, and the take-off point's ring
+    const D = [];
+    for (const w of W) seg2(D, [w.x, w.y, w.z], [w.x, w.y, ground(w.x, w.y)], [1, 1, 1, 0.22]);
+    const [hx, hy] = S.home, hz = ground(hx, hy) + 0.15;
+    for (let k = 0; k < 32; k++) {
+      const a0 = (k / 32) * 2 * Math.PI, a1 = ((k + 1) / 32) * 2 * Math.PI, r = 3;
+      seg2(D, [hx + r * Math.cos(a0), hy + r * Math.sin(a0), ground(hx + r * Math.cos(a0), hy + r * Math.sin(a0)) + 0.15], [hx + r * Math.cos(a1), hy + r * Math.sin(a1), ground(hx + r * Math.cos(a1), hy + r * Math.sin(a1)) + 0.15], [1, 0.84, 0.1, 1]);
+    }
+    seg2(D, [hx - 1.6, hy, hz], [hx + 1.6, hy, hz], [1, 0.84, 0.1, 1]);
+    freeSet(B.drops); B.drops = lineSet(new Float32Array(D));
+    // waypoint and photo markers
+    const pts = [];
+    W.forEach((w, i) => { const ph = photoAt.get(i); pts.push(w.x, w.y, w.z, ...(col[i] ? hex(col[i]) : [1, 1, 1, 0.8]), col[i] ? 7 : 4, ph ? ph.t : 0); });
+    for (const ph of S.photos) if (ph.wp < 0) pts.push(ph.x, ph.y, ph.z, 1, 0.85, 0.2, 1, 4.5, ph.t);
+    pts.push(hx, hy, hz, 1, 0.84, 0.1, 1, 10, -1);
+    if (!B.points) B.points = { b: gl.createBuffer() };
+    gl.bindBuffer(gl.ARRAY_BUFFER, B.points.b); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(pts), gl.STATIC_DRAW);
+    B.points.n = pts.length / 9;
+    // where each photo lands: a grid of rays draped on the ground, faint, so overlaps show darker
+    const d = o.drones[st.drone], G = S.photos.length > 1500 ? 2 : 4, F = [];
+    for (const ph of S.photos) {
+      const grid = [];
+      const { f, r, u } = cameraAxes(ph.yaw, ph.pitch), th = Math.tan(d.hfov / 2), tv = Math.tan(d.vfov / 2);
+      let ok = true;
+      for (let j = 0; j <= G && ok; j++) for (let i = 0; i <= G; i++) {
+        const sx = (2 * i) / G - 1, sy = 1 - (2 * j) / G;
+        const dir = norm([f[0] + sx * th * r[0] + sy * tv * u[0], f[1] + sx * th * r[1] + sy * tv * u[1], f[2] + sx * th * r[2] + sy * tv * u[2]]);
+        const h = rayGround([ph.x, ph.y, ph.z], dir, ground, 600);
+        if (!h[3]) { ok = false; break; }
+        grid.push([h[0], h[1], h[2] + 0.2]);
+      }
+      if (!ok) continue;
+      const c = [0.25, 0.85, 1, 0.07];
+      for (let j = 0; j < G; j++) for (let i = 0; i < G; i++) {
+        const a = grid[j * (G + 1) + i], b = grid[j * (G + 1) + i + 1], cc = grid[(j + 1) * (G + 1) + i + 1], dd = grid[(j + 1) * (G + 1) + i];
+        for (const q of [a, b, cc, a, cc, dd]) F.push(q[0], q[1], q[2], ...c, ph.t);
+      }
+    }
+    if (!B.prints) B.prints = { b: gl.createBuffer() };
+    gl.bindBuffer(gl.ARRAY_BUFFER, B.prints.b); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(F), gl.STATIC_DRAW);
+    B.prints.n = F.length / 8;
+    B.live ||= lineSet(new Float32Array(0));
+    if (!B.liveFill) B.liveFill = { b: gl.createBuffer(), n: 0 };
+    ui.time.max = S.stats.duration.toFixed(1);
+    st.t = Math.min(st.t, S.stats.duration);
+  }
+  function seg2(arr, a, b, c) { arr.push(a[0], a[1], a[2], b[0], b[1], b[2], ...c, -1); }
+
+  // ---------------- the view ----------------
+  function resetView() {
+    const xs = S.waypoints.map((w) => w.x), ys = S.waypoints.map((w) => w.y);
+    const x0 = Math.min(...xs, S.home[0]), x1 = Math.max(...xs, S.home[0]), y0 = Math.min(...ys, S.home[1]), y1 = Math.max(...ys, S.home[1]);
+    const span = Math.max(x1 - x0, y1 - y0, 60), cx = (x0 + x1) / 2, cy = (y0 + y1) / 2;
+    view = { target: [cx, cy, ground(cx, cy) + S.stats.maxHeight * 0.3], yaw: 25, pitch: 38, dist: span * 1.5 + S.stats.maxHeight };
+  }
+  const eyeOf = (v) => {
+    const cp = Math.cos(v.pitch * D2R), f = [Math.sin(v.yaw * D2R) * cp, Math.cos(v.yaw * D2R) * cp, -Math.sin(v.pitch * D2R)];
+    return { eye: [v.target[0] - f[0] * v.dist, v.target[1] - f[1] * v.dist, v.target[2] - f[2] * v.dist], f };
+  };
+
+  function draw(now) {
+    const W = ui.canvas.width, H = ui.canvas.height;
+    gl.viewport(0, 0, W, H);
+    gl.disable(gl.SCISSOR_TEST);
+    gl.clearColor(0.16, 0.2, 0.22, 1);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    if (!S || !terr || !view) return;
+    const pose = S.at(st.t);
+    if (st.follow) view.target = [pose.x, pose.y, pose.z];
+    // the main view: the orbit view, or the drone's camera (4:3, letterboxed)
+    const dpr = ui.canvas.width / ui.canvas.clientWidth || 1;
+    const top = (ui.top.offsetHeight + 4) * dpr, bottom = (ui.bar.offsetHeight + 4) * dpr;
+    ui.root.style.setProperty('--simbar', `${ui.bar.offsetHeight}px`);
+    if (st.camMain) {
+      let w = W, h = (W * 3) / 4;
+      if (h > H - top - bottom) { h = H - top - bottom; w = (h * 4) / 3; }
+      scene({ x: (W - w) / 2, y: bottom + (H - top - bottom - h) / 2, w, h }, camOf(pose, w / h), pose, true);
+    } else scene({ x: 0, y: 0, w: W, h: H }, orbitCam(W / H), pose, false);
+    // the small view: the other one
+    ui.inset.hidden = !st.inset;
+    if (st.inset) {
+      const narrow = ui.canvas.clientWidth < 700;
+      const iw = Math.round(Math.min(W * (narrow ? 0.46 : 0.3), 420 * dpr)), ih = Math.round((iw * 3) / 4), m = Math.round(10 * dpr);
+      // wide screens: top right; narrow ones: above the bar (and the credit line), clear of the readouts
+      const y = narrow ? bottom + Math.round(16 * dpr) : H - top - ih;
+      const r = { x: W - iw - m, y, w: iw, h: ih };
+      Object.assign(ui.inset.style, { width: `${iw / dpr}px`, height: `${ih / dpr}px`, top: `${(H - y - ih) / dpr}px`, right: `${m / dpr}px` });
+      scene(r, st.camMain ? orbitCam(iw / ih) : camOf(pose, iw / ih), pose, !st.camMain, true);
+      ui.insetLabel.textContent = st.camMain ? 'Overview' : `Camera · ${fmt(pose.pitch)}° · facing ${fmt(pose.yaw)}°`;
+    }
+    ui.compass.style.transform = `rotate(${-view.yaw}deg)`;
+    if (now - hudAt > 90 || !st.playing) { hudAt = now; hud(pose); }
+  }
+  function orbitCam(aspect) {
+    const { eye, f } = eyeOf(view);
+    const near = Math.max(0.3, view.dist / 400), far = Math.max(6000, view.dist * 20);
+    const up = Math.abs(f[2]) > 0.999 ? [Math.sin(view.yaw * D2R), Math.cos(view.yaw * D2R), 0] : [0, 0, 1];
+    return { vp: mul(perspective(FOV, aspect, near, far), lookAt(eye, [eye[0] + f[0], eye[1] + f[1], eye[2] + f[2]], up)), eye, fov: FOV };
+  }
+  function camOf(pose, aspect) {
+    const d = o.drones[st.drone], { f, u } = cameraAxes(pose.yaw, pose.pitch), eye = [pose.x, pose.y, pose.z - 0.05];
+    // the photo's own field of view: 4:3, the long side across
+    const fov = aspect >= 4 / 3 ? d.vfov : 2 * Math.atan(Math.tan(d.hfov / 2) / aspect);
+    return { vp: mul(perspective(fov, aspect, 0.3, 6000), lookAt(eye, [eye[0] + f[0], eye[1] + f[1], eye[2] + f[2]], u)), eye, fov };
+  }
+
+  function scene(r, cam, pose, fromDrone, inset = false) {
+    gl.enable(gl.SCISSOR_TEST);
+    gl.viewport(r.x, r.y, r.w, r.h); gl.scissor(r.x, r.y, r.w, r.h);
+    gl.clearColor(0.55, 0.66, 0.74, 1);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT | gl.STENCIL_BUFFER_BIT);
+    gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LEQUAL); gl.depthMask(true);
+    gl.disable(gl.CULL_FACE);
+    gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    const dpr = ui.canvas.width / ui.canvas.clientWidth || 1;
+    // ground
+    {
+      const { p, u, a } = P.terrain;
+      gl.useProgram(p);
+      gl.uniformMatrix4fv(u.uMVP, false, cam.vp);
+      gl.uniform3f(u.uSun, -0.45, 0.35, 0.82);
+      gl.uniform1i(u.uMode, texInfo ? 0 : 1);
+      gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, texInfo ? tex : blank); gl.uniform1i(u.uTex, 0);
+      gl.bindBuffer(gl.ARRAY_BUFFER, B.terrain.v);
+      gl.enableVertexAttribArray(a.aPos); gl.vertexAttribPointer(a.aPos, 3, gl.FLOAT, false, 20, 0);
+      gl.enableVertexAttribArray(a.aUV); gl.vertexAttribPointer(a.aUV, 2, gl.FLOAT, false, 20, 12);
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, B.terrain.i);
+      gl.drawElements(gl.TRIANGLES, B.terrain.count, gl.UNSIGNED_INT, 0);
+      gl.disableVertexAttribArray(a.aUV);
+    }
+    // the photos taken so far, faint on the ground: more overlap, stronger, up to six (the stencil counts)
+    gl.depthMask(false);
+    gl.enable(gl.POLYGON_OFFSET_FILL); gl.polygonOffset(-2, -4);
+    if (st.prints && B.prints.n && !fromDrone) {
+      gl.enable(gl.STENCIL_TEST); gl.stencilFunc(gl.GREATER, 6, 0xff); gl.stencilOp(gl.KEEP, gl.KEEP, gl.INCR);
+      solid(B.prints.b, B.prints.n, cam.vp, IDENT, st.t);
+      gl.disable(gl.STENCIL_TEST);
+    }
+    // what the camera sees now
+    const live = liveFootprint(pose);
+    if (!fromDrone && live.fill.length) {
+      gl.bindBuffer(gl.ARRAY_BUFFER, B.liveFill.b); gl.bufferData(gl.ARRAY_BUFFER, live.fill, gl.DYNAMIC_DRAW);
+      solid(B.liveFill.b, live.fill.length / 8, cam.vp, IDENT, 1e9);
+    }
+    gl.disable(gl.POLYGON_OFFSET_FILL);
+    gl.depthMask(true);
+    // lines: the route (flown so far bright), drop lines, the camera's view
+    const half = [r.w / 2, r.h / 2];
+    lines(B.route, cam.vp, half, (inset ? 2 : 3) * dpr, pose.s, 0.5);
+    if (!fromDrone) {
+      lines(B.drops, cam.vp, half, 1.2 * dpr, 1e12, 1);
+      setLine(B.live, live.lines);
+      lines(B.live, cam.vp, half, 1.5 * dpr, 1e12, 1);
+    }
+    // markers
+    {
+      const { p, u, a } = P.point;
+      gl.useProgram(p);
+      gl.uniformMatrix4fv(u.uMVP, false, cam.vp); gl.uniform1f(u.uDpr, dpr * (inset ? 0.8 : 1)); gl.uniform1f(u.uT, st.t + 1e-3);
+      gl.bindBuffer(gl.ARRAY_BUFFER, B.points.b);
+      const s = 36;
+      gl.enableVertexAttribArray(a.aPos); gl.vertexAttribPointer(a.aPos, 3, gl.FLOAT, false, s, 0);
+      gl.enableVertexAttribArray(a.aCol); gl.vertexAttribPointer(a.aCol, 4, gl.FLOAT, false, s, 12);
+      gl.enableVertexAttribArray(a.aSize); gl.vertexAttribPointer(a.aSize, 1, gl.FLOAT, false, s, 28);
+      gl.enableVertexAttribArray(a.aT); gl.vertexAttribPointer(a.aT, 1, gl.FLOAT, false, s, 32);
+      gl.drawArrays(gl.POINTS, 0, B.points.n);
+      for (const k of ['aPos', 'aCol', 'aSize', 'aT']) gl.disableVertexAttribArray(a[k]);
+    }
+    // the drone, drawn bigger than it is so it shows from afar
+    if (!fromDrone) {
+      const dist = Math.hypot(cam.eye[0] - pose.x, cam.eye[1] - pose.y, cam.eye[2] - pose.z);
+      const k = Math.max(1, ((inset ? 30 : 44) * dpr / r.h) * 2 * Math.tan(cam.fov / 2) * dist / 0.3);
+      const c = Math.cos(-pose.yaw * D2R), s = Math.sin(-pose.yaw * D2R);
+      const M = new Float32Array([c * k, s * k, 0, 0, -s * k, c * k, 0, 0, 0, 0, k, 0, pose.x, pose.y, pose.z, 1]);
+      gl.disable(gl.DEPTH_TEST); // always on top: it is in the air
+      solid(droneBuf, droneV.length / 8, cam.vp, M, 1e9);
+      gl.enable(gl.DEPTH_TEST);
+    }
+    gl.disable(gl.SCISSOR_TEST);
+  }
+  function solid(buf, n, vp, model, t) {
+    const { p, u, a } = P.solid;
+    gl.useProgram(p);
+    gl.uniformMatrix4fv(u.uMVP, false, vp); gl.uniformMatrix4fv(u.uModel, false, model); gl.uniform1f(u.uT, t);
+    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+    gl.enableVertexAttribArray(a.aPos); gl.vertexAttribPointer(a.aPos, 3, gl.FLOAT, false, 32, 0);
+    gl.enableVertexAttribArray(a.aCol); gl.vertexAttribPointer(a.aCol, 4, gl.FLOAT, false, 32, 12);
+    gl.enableVertexAttribArray(a.aT); gl.vertexAttribPointer(a.aT, 1, gl.FLOAT, false, 32, 28);
+    gl.drawArrays(gl.TRIANGLES, 0, n);
+    for (const k of ['aPos', 'aCol', 'aT']) gl.disableVertexAttribArray(a[k]);
+  }
+  function lines(set, vp, half, width, sNow, fade) {
+    if (!set?.n) return;
+    const { p, u, a } = P.line;
+    gl.useProgram(p);
+    gl.uniformMatrix4fv(u.uMVP, false, vp); gl.uniform2f(u.uHalf, half[0], half[1]); gl.uniform1f(u.uWidth, width);
+    gl.uniform1f(u.uS, sNow); gl.uniform1f(u.uFade, fade);
+    gl.bindBuffer(gl.ARRAY_BUFFER, corner);
+    gl.enableVertexAttribArray(a.aCorner); gl.vertexAttribPointer(a.aCorner, 2, gl.FLOAT, false, 0, 0); gl.vertexAttribDivisor(a.aCorner, 0);
+    gl.bindBuffer(gl.ARRAY_BUFFER, set.b);
+    const s = 44;
+    for (const [k, n, off] of [['aA', 3, 0], ['aB', 3, 12], ['aCol', 4, 24], ['aS', 1, 40]]) {
+      gl.enableVertexAttribArray(a[k]); gl.vertexAttribPointer(a[k], n, gl.FLOAT, false, s, off); gl.vertexAttribDivisor(a[k], 1);
+    }
+    gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, set.n);
+    for (const k of ['aA', 'aB', 'aCol', 'aS']) { gl.vertexAttribDivisor(a[k], 0); gl.disableVertexAttribArray(a[k]); }
+    gl.disableVertexAttribArray(a.aCorner);
+  }
+  // the camera's view now: lines from the drone to the corners of where it looks, that outline, a fill
+  function liveFootprint(pose) {
+    const d = o.drones[st.drone], G = 6, { f, r, u } = cameraAxes(pose.yaw, pose.pitch), th = Math.tan(d.hfov / 2), tv = Math.tan(d.vfov / 2);
+    const ray = (sx, sy) => {
+      const dir = norm([f[0] + sx * th * r[0] + sy * tv * u[0], f[1] + sx * th * r[1] + sy * tv * u[1], f[2] + sx * th * r[2] + sy * tv * u[2]]);
+      const h = rayGround([pose.x, pose.y, pose.z], dir, ground, 400);
+      // looking above the horizon: a short line that way, no outline
+      return h[3] ? h : [pose.x + dir[0] * 30, pose.y + dir[1] * 30, pose.z + dir[2] * 30, false];
+    };
+    const ring = [];
+    for (let i = 0; i < G; i++) ring.push(ray(-1 + (2 * i) / G, 1));
+    for (let i = 0; i < G; i++) ring.push(ray(1, 1 - (2 * i) / G));
+    for (let i = 0; i < G; i++) ring.push(ray(1 - (2 * i) / G, -1));
+    for (let i = 0; i < G; i++) ring.push(ray(-1, -1 + (2 * i) / G));
+    const L = [], c = [1, 1, 1, 0.85], o2 = [pose.x, pose.y, pose.z];
+    for (let k = 0; k < ring.length; k++) { const a = ring[k], b = ring[(k + 1) % ring.length]; if (a[3] && b[3]) L.push(a[0], a[1], a[2] + 0.2, b[0], b[1], b[2] + 0.2, ...c, -1); }
+    for (const k of [0, G, 2 * G, 3 * G]) L.push(...o2, ring[k][0], ring[k][1], ring[k][2], 1, 1, 1, 0.5, -1);
+    const F = [], ctr = ray(0, 0);
+    if (ring.every((q) => q[3])) for (let k = 0; k < ring.length; k++) {
+      const a = ring[k], b = ring[(k + 1) % ring.length];
+      for (const q of [ctr, a, b]) F.push(q[0], q[1], q[2] + 0.25, 1, 1, 1, 0.16, -1);
+    }
+    return { lines: new Float32Array(L), fill: new Float32Array(F) };
+  }
+
+  // ---------------- what it says ----------------
+  function describe() {
+    const s = S.stats, m = mission();
+    ui.title.textContent = o.missions.length > 1 ? `${m.name} (${st.k + 1} of ${o.missions.length})` : m.name;
+    status(`${clock(s.duration)} · ${fmt(s.photos)} photos · ${fmt(s.distance / 1000, 2)} km · ${o.drones[st.drone].name}`);
+    ui.clockAll = clock(s.duration);
+  }
+  function hud(pose) {
+    const s = S.stats, agl = pose.z - ground(pose.x, pose.y), from = Math.hypot(pose.x - S.home[0], pose.y - S.home[1]);
+    let n = 0;
+    for (const ph of S.photos) if (ph.t <= st.t + 1e-6) n++; else break;
+    const left = Math.max(0, 1 - st.t / (s.battery * 60));
+    const wp = pose.wp >= 0 ? `Waypoint ${pose.wp + 1} of ${s.waypoints}` : '';
+    ui.hud.innerHTML =
+      `<div class="sim-phase"><b>${pose.phase}</b> ${wp}</div>` +
+      `<div><span>Height</span><b>${fmt(pose.z)} m</b></div><div><span>Above ground</span><b class="${agl < 5 && pose.phase !== 'Take-off' && pose.phase !== 'Landing' ? 'bad' : ''}">${fmt(agl)} m</b></div>` +
+      `<div><span>Speed</span><b>${fmt(pose.v, 1)} m/s</b></div><div><span>From home</span><b>${fmt(from)} m</b></div>` +
+      `<div><span>Photos</span><b>${fmt(n)} / ${fmt(s.photos)}</b></div>` +
+      `<div><span>Battery</span><b class="${left < 0.15 ? 'bad' : left < 0.3 ? 'warn' : ''}">~${fmt(left * 100)}%</b></div>`;
+    ui.clock.textContent = `${clock(st.t)} / ${ui.clockAll}`;
+    if (document.activeElement !== ui.time) ui.time.value = st.t.toFixed(1);
+    ui.play.textContent = st.playing ? '❚❚' : '▶';
+    ui.play.setAttribute('aria-label', st.playing ? 'Pause' : 'Play');
+  }
+  function showWarnings() {
+    const w = S.warnings.slice();
+    if (!terr?.heights) w.unshift({ level: 'warn', text: 'The ground heights did not load (offline?): the ground is shown flat, so the height above it is not known.' });
+    if (!st.homeGiven) w.unshift({ level: 'info', text: 'Take-off assumed under the first waypoint. Heights are above where you take off: Options, then Move take-off, to put it where you will stand.' });
+    else w.unshift({ level: 'info', text: 'Heights are above the take-off point (the yellow ring): take off from there, or the whole flight moves up or down with you.' });
+    ui.warnList.innerHTML = w.map((x) => `<li class="${x.level}">${x.text}</li>`).join('');
+    const bad = w.filter((x) => x.level === 'bad').length, warn = w.filter((x) => x.level === 'warn').length;
+    ui.warnBtn.textContent = bad ? `⚠ ${bad + warn} to check` : warn ? `⚠ ${warn} to check` : 'ⓘ Notes';
+    ui.warnBtn.className = `sim-chip sim-warnbtn ${bad ? 'bad' : warn ? 'warn' : ''}`;
+    if (bad) ui.warn.hidden = false;
+  }
+
+  // ---------------- playing ----------------
+  function kick() { if (!raf && !closed) raf = requestAnimationFrame(tick); }
+  function tick(now) {
+    raf = 0;
+    if (closed) return;
+    resize();
+    const dt = lastFrame ? Math.min(0.1, (now - lastFrame) / 1000) : 0;
+    lastFrame = now;
+    if (st.playing && S) {
+      st.t += dt * st.speed;
+      if (st.t >= S.stats.duration) { st.t = S.stats.duration; st.playing = false; }
+    }
+    draw(now);
+    if (st.playing) kick(); else lastFrame = 0;
+  }
+  function resize() {
+    const dpr = Math.min(2, devicePixelRatio || 1), w = Math.round(ui.canvas.clientWidth * dpr), h = Math.round(ui.canvas.clientHeight * dpr);
+    if (ui.canvas.width !== w || ui.canvas.height !== h) { ui.canvas.width = w; ui.canvas.height = h; }
+  }
+
+  // ---------------- touch and mouse ----------------
+  const ptrs = new Map();
+  let downAt = null, lastTap = 0;
+  const cv = ui.canvas;
+  cv.addEventListener('contextmenu', (e) => e.preventDefault());
+  cv.addEventListener('pointerdown', (e) => {
+    cv.setPointerCapture(e.pointerId);
+    ptrs.set(e.pointerId, { x: e.clientX, y: e.clientY, b: e.button, shift: e.shiftKey });
+    if (ptrs.size === 1) downAt = { x: e.clientX, y: e.clientY, t: performance.now() };
+    ui.opts.hidden = true;
+  });
+  cv.addEventListener('pointermove', (e) => {
+    const p = ptrs.get(e.pointerId);
+    if (!p || !view || st.camMain) { if (p) { p.x = e.clientX; p.y = e.clientY; } return; }
+    const dx = e.clientX - p.x, dy = e.clientY - p.y;
+    if (ptrs.size === 1) {
+      if (p.b === 2 || p.shift) pan(dx, dy);
+      else { view.yaw = (view.yaw - dx * 0.3 + 360) % 360; view.pitch = Math.max(3, Math.min(89.5, view.pitch + dy * 0.25)); }
+    } else if (ptrs.size === 2) {
+      const [a, b] = [...ptrs.values()], other = a === p ? b : a;
+      const d0 = Math.hypot(p.x - other.x, p.y - other.y), d1 = Math.hypot(e.clientX - other.x, e.clientY - other.y);
+      if (d0 > 10 && d1 > 10) view.dist = Math.max(5, Math.min(20000, view.dist * (d0 / d1)));
+      pan(dx / 2, dy / 2);
+    }
+    p.x = e.clientX; p.y = e.clientY;
+    kick();
+  });
+  const up = (e) => {
+    ptrs.delete(e.pointerId);
+    if (downAt && ptrs.size === 0 && Math.hypot(e.clientX - downAt.x, e.clientY - downAt.y) < 8 && performance.now() - downAt.t < 450) {
+      const now = performance.now();
+      if (st.placing) placeHome(e);
+      else if (now - lastTap < 320) centreOn(e);
+      lastTap = now;
+    }
+    if (!ptrs.size) downAt = null;
+  };
+  cv.addEventListener('pointerup', up);
+  cv.addEventListener('pointercancel', (e) => { ptrs.delete(e.pointerId); downAt = null; });
+  cv.addEventListener('wheel', (e) => { e.preventDefault(); if (!view) return; view.dist = Math.max(5, Math.min(20000, view.dist * Math.exp(e.deltaY * 0.0012))); kick(); }, { passive: false });
+  function pan(dx, dy) {
+    if (st.follow) { st.follow = false; syncButtons(); }
+    const k = (view.dist * 2 * Math.tan(FOV / 2)) / cv.clientHeight, y = view.yaw * D2R;
+    const r = [Math.cos(y), -Math.sin(y)], f = [Math.sin(y), Math.cos(y)];
+    view.target[0] += (-dx * r[0] + dy * f[0] / Math.max(0.3, Math.sin(view.pitch * D2R))) * k;
+    view.target[1] += (-dx * r[1] + dy * f[1] / Math.max(0.3, Math.sin(view.pitch * D2R))) * k;
+  }
+  // the ground under a point on the screen (orbit view)
+  function pick(e) {
+    const rect = cv.getBoundingClientRect(), nx = ((e.clientX - rect.left) / rect.width) * 2 - 1, ny = 1 - ((e.clientY - rect.top) / rect.height) * 2;
+    const { eye, f } = eyeOf(view), y = view.yaw * D2R, rgt = [Math.cos(y), -Math.sin(y), 0], u = cross(rgt, f), t = Math.tan(FOV / 2), asp = rect.width / rect.height;
+    const d = norm([f[0] + nx * t * asp * rgt[0] + ny * t * u[0], f[1] + nx * t * asp * rgt[1] + ny * t * u[1], f[2] + nx * t * asp * rgt[2] + ny * t * u[2]]);
+    const h = rayGround(eye, d, ground, view.dist * 20 + 5000);
+    return h[3] ? h : null;
+  }
+  function centreOn(e) {
+    if (st.camMain) return;
+    const h = pick(e);
+    if (!h) return;
+    st.follow = false; syncButtons();
+    view.target = [h[0], h[1], h[2]];
+    view.dist = Math.max(20, view.dist * 0.6);
+    kick();
+  }
+  function placeHome(e) {
+    const h = pick(e);
+    st.placing = false; ui.root.classList.remove('sim-placing'); ui.moveHome.classList.remove('on');
+    if (!h) { o.toast?.('Tap on the ground.'); return; }
+    st.home = frame.toLL(h[0], h[1]); st.homeGiven = true;
+    o.onHome?.(st.home);
+    refly();
+    o.toast?.('Take-off moved: heights are now above that spot.');
+  }
+  function refly() {
+    if (!terr) return;
+    // outside the ground loaded: load it again around the new place
+    if (st.home) {
+      const [x, y] = frame.toXY(st.home[0], st.home[1]);
+      if (x < terr.x0 || y < terr.y0 || x > terr.x0 + terr.size || y > terr.y0 + terr.size) { view = null; load(); return; }
+      terr.homeAbs = groundAbs(x, y);
+    }
+    S = fly();
+    makeTerrain(); makeRoute(); describe(); showWarnings(); kick();
+  }
+
+  // ---------------- buttons ----------------
+  function syncButtons() {
+    ui.follow.classList.toggle('on', st.follow); ui.follow.setAttribute('aria-pressed', st.follow);
+    ui.cam.classList.toggle('on', st.camMain); ui.cam.setAttribute('aria-pressed', st.camMain);
+    for (const b of ui.groundSeg.querySelectorAll('button')) b.classList.toggle('on', b.dataset.g === st.ground);
+    ui.prints.checked = st.prints; ui.insetBox.checked = st.inset;
+  }
+  ui.play.addEventListener('click', () => {
+    if (!S) return;
+    if (!st.playing && st.t >= S.stats.duration - 0.01) st.t = 0;
+    st.playing = !st.playing;
+    if (st.playing && !st.follow && view && view.dist > 400) { st.follow = true; view.dist = Math.min(view.dist, 160); syncButtons(); }
+    lastFrame = 0; kick();
+  });
+  ui.time.addEventListener('input', () => { st.t = +ui.time.value; kick(); });
+  ui.speed.innerHTML = SPEEDS.map((s) => `<option value="${s}">${s}×</option>`).join('');
+  ui.speed.value = SPEEDS.includes(st.speed) ? st.speed : 10;
+  ui.speed.addEventListener('change', () => { st.speed = +ui.speed.value; localStorage.setItem('om.simSpeed', st.speed); });
+  ui.follow.addEventListener('click', () => {
+    st.follow = !st.follow;
+    if (st.follow && view) view.dist = Math.min(view.dist, 160);
+    syncButtons(); kick();
+  });
+  ui.cam.addEventListener('click', () => { st.camMain = !st.camMain; syncButtons(); kick(); });
+  const whole = () => { st.follow = false; st.camMain = false; resetView(); syncButtons(); ui.opts.hidden = true; kick(); };
+  ui.reset.addEventListener('click', whole);
+  ui.whole.addEventListener('click', whole);
+  ui.compassBtn.addEventListener('click', () => { if (view) { view.yaw = 0; kick(); } });
+  ui.optsBtn.addEventListener('click', () => { ui.opts.hidden = !ui.opts.hidden; });
+  ui.warnBtn.addEventListener('click', () => { ui.warn.hidden = !ui.warn.hidden; });
+  ui.warnClose.addEventListener('click', () => { ui.warn.hidden = true; });
+  ui.groundSeg.addEventListener('click', (e) => {
+    const g = e.target.closest('button')?.dataset.g;
+    if (!g || g === st.ground) return;
+    st.ground = g; localStorage.setItem('om.simGround', g); syncButtons();
+    texInfo = null; if (terr) makeTerrain(); loadImagery(); kick();
+  });
+  ui.prints.addEventListener('change', () => { st.prints = ui.prints.checked; kick(); });
+  ui.insetBox.addEventListener('change', () => { st.inset = ui.insetBox.checked; kick(); });
+  ui.droneSel.innerHTML = Object.entries(o.drones).map(([k, d]) => `<option value="${k}">${d.name}</option>`).join('');
+  ui.droneSel.value = st.drone;
+  ui.droneSel.addEventListener('change', () => { st.drone = ui.droneSel.value; refly(); });
+  ui.batt.value = st.battery;
+  ui.batt.addEventListener('change', () => { const b = +ui.batt.value; if (b > 0) { st.battery = b; refly(); } });
+  ui.moveHome.addEventListener('click', () => {
+    st.placing = !st.placing;
+    ui.moveHome.classList.toggle('on', st.placing); ui.root.classList.toggle('sim-placing', st.placing);
+    if (st.placing) { st.camMain = false; syncButtons(); ui.opts.hidden = true; o.toast?.('Tap the ground where you will take off.'); }
+  });
+  ui.missionRow.hidden = o.missions.length < 2;
+  ui.missionSel.innerHTML = o.missions.map((m, k) => `<option value="${k}">${m.name}</option>`).join('');
+  ui.missionSel.addEventListener('change', () => { st.k = +ui.missionSel.value; st.t = 0; st.playing = false; refly(); });
+  const close = () => {
+    closed = true; cancelAnimationFrame(raf);
+    removeEventListener('keydown', onKey); removeEventListener('resize', kick);
+    gl.getExtension('WEBGL_lose_context')?.loseContext();
+    ui.root.remove();
+    if (!document.querySelector('.view3d:not([hidden])')) document.body.classList.remove('v3-open');
+  };
+  const onKey = (e) => {
+    if (e.key === 'Escape') { if (!ui.opts.hidden) ui.opts.hidden = true; else close(); }
+    else if (e.key === ' ' && e.target === document.body) { e.preventDefault(); ui.play.click(); }
+  };
+  ui.close.addEventListener('click', close);
+  addEventListener('keydown', onKey);
+  addEventListener('resize', kick);
+  syncButtons();
+  resize();
+  kick();
+  try { await load(); } catch (e) { status(`Could not simulate it: ${e.message}`); }
+  return { close, state: () => ({ t: st.t, duration: S?.stats.duration, stats: S?.stats, warnings: S?.warnings, playing: st.playing, imagery: !!texInfo, heights: terr?.heights }) };
+}
+
+// ---------------- the page ----------------
+function build() {
+  const root = document.createElement('div');
+  root.className = 'view3d sim';
+  root.setAttribute('role', 'dialog');
+  root.setAttribute('aria-label', 'Flight simulation');
+  root.innerHTML = `
+    <canvas class="sim-canvas"></canvas>
+    <div class="v3-top sim-top">
+      <div class="sim-head"><strong class="sim-title">Flight simulation</strong><span class="v3-status sim-status">Loading…</span></div>
+      <button class="sim-chip sim-warnbtn" type="button">ⓘ Notes</button>
+      <button class="v3-close sim-close" type="button" aria-label="Close">✕</button>
+    </div>
+    <div class="sim-warn" hidden><button class="sim-warnclose" type="button" aria-label="Hide">✕</button><ul class="advice sim-warnlist"></ul></div>
+    <div class="sim-hud"></div>
+    <div class="sim-inset"><span class="sim-insetlabel">Camera</span></div>
+    <button class="v3-compass sim-compass" type="button" aria-label="Face north"><span>N</span></button>
+    <div class="sim-opts" hidden>
+      <div class="sim-optrow"><span>Ground</span><div class="seg sim-ground"><button type="button" data-g="satellite">Satellite</button><button type="button" data-g="map">Street map</button><button type="button" data-g="plain">Plain</button></div></div>
+      <label class="sim-optrow sim-mission"><span>Mission</span><select class="sim-missionsel"></select></label>
+      <label class="sim-optrow"><span>Drone</span><select class="sim-drone"></select></label>
+      <label class="sim-optrow"><span>Battery (min)</span><input class="sim-batt" type="number" min="5" max="60" step="1"></label>
+      <label class="sim-optrow"><input type="checkbox" class="sim-prints"> Where the photos land</label>
+      <label class="sim-optrow"><input type="checkbox" class="sim-insetbox"> Small second view</label>
+      <div class="sim-optrow"><button type="button" class="btn sim-movehome">Move take-off</button><span class="muted small">Heights are above where you take off.</span></div>
+      <div class="sim-optrow"><button type="button" class="btn sim-whole">Show the whole route</button></div>
+    </div>
+    <div class="v3-bar sim-bar">
+      <button class="btn sim-play" type="button" aria-label="Play">▶</button>
+      <input class="sim-time" type="range" min="0" max="1" step="0.1" value="0" aria-label="Time">
+      <span class="sim-clock">0:00</span>
+      <select class="sim-speed" aria-label="Speed"></select>
+      <button class="btn sim-follow" type="button" aria-pressed="false">Follow</button>
+      <button class="btn sim-cam" type="button" aria-pressed="false">Camera</button>
+      <button class="btn sim-reset" type="button" aria-label="Whole route">⟲</button>
+      <button class="btn sim-optsbtn" type="button" aria-label="Options">⚙</button>
+    </div>
+    <div class="sim-credit"></div>`;
+  document.body.appendChild(root);
+  const q = (s) => root.querySelector(s);
+  return {
+    root, canvas: q('.sim-canvas'), top: q('.sim-top'), bar: q('.sim-bar'), title: q('.sim-title'), status: q('.sim-status'),
+    close: q('.sim-close'), hud: q('.sim-hud'), inset: q('.sim-inset'), insetLabel: q('.sim-insetlabel'), compass: q('.sim-compass span'), compassBtn: q('.sim-compass'),
+    play: q('.sim-play'), time: q('.sim-time'), clock: q('.sim-clock'), speed: q('.sim-speed'), follow: q('.sim-follow'), cam: q('.sim-cam'),
+    reset: q('.sim-reset'), whole: q('.sim-whole'), optsBtn: q('.sim-optsbtn'), opts: q('.sim-opts'), groundSeg: q('.sim-ground'), prints: q('.sim-prints'), insetBox: q('.sim-insetbox'),
+    droneSel: q('.sim-drone'), batt: q('.sim-batt'), moveHome: q('.sim-movehome'), missionRow: q('.sim-mission'), missionSel: q('.sim-missionsel'),
+    warn: q('.sim-warn'), warnList: q('.sim-warnlist'), warnBtn: q('.sim-warnbtn'), warnClose: q('.sim-warnclose'), credit: q('.sim-credit'), clockAll: '',
+  };
+}

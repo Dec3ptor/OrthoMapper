@@ -357,6 +357,43 @@ export function initPlanner(map, L, { toast }) {
     } catch (err) { placeholder = null; $('mPlaceholderInfo').textContent = `Could not read it: ${err.message}`; }
   });
 
+  // ---- the flight simulated in 3D: the very KMZ each mission downloads as, or one opened ----
+  async function simulateMissions(missions, { droneKey = sel.value, home = takeoff } = {}) {
+    const { openSim } = await import('./sim3d.js');
+    document.body.classList.add('v3-open');
+    const sim = await openSim({ missions, drones: DRONES, droneKey, home: home ? home.slice() : null, battery: +$('mBattery').value || drone().battery, toast });
+    if (sim) window.omSim = sim; // (for tests)
+  }
+  $('mSim').addEventListener('click', async () => {
+    if (!plan) { toast('Outline an area first.'); return; }
+    const d = drone(), ph = placeholder && placeholder.app === d.app ? placeholder : null;
+    try {
+      const { readWpml } = await import('./flightsim.js');
+      const missions = [];
+      for (let k = 0; k < plan.missions.length; k++) {
+        const r = await buildMissionKmz(plan.missions[k], plan, d, ph, { name: `Mapping ${k + 1}` });
+        missions.push({ name: plan.missions.length > 1 ? `Mission ${k + 1}` : 'This plan', M: readWpml(r.waylines) });
+      }
+      await simulateMissions(missions);
+    } catch (e) { toast(`Could not simulate it: ${e.message}`); }
+  });
+  $('mSimFile').addEventListener('change', async (e) => {
+    const f = e.target.files[0];
+    e.target.value = '';
+    if (!f) return;
+    try {
+      const { missionFromKmz, readWpml } = await import('./flightsim.js');
+      const M = /\.kmz$/i.test(f.name) ? await missionFromKmz(await f.arrayBuffer()) : readWpml(await f.text());
+      if (!M.waypoints.length) throw new Error('no waypoints in it');
+      // the drone its codes name (DJI Pilot 2's Mavic 3 E/T), else the one chosen here
+      const code = M.config.drone, own = drone();
+      const droneKey = code === 77 ? (M.config.droneSub === 1 ? 'm3t' : 'm3e') : own.app === 'fly' ? sel.value : 'mini5pro';
+      // the take-off point marked here, when it is by this mission
+      const w = M.waypoints[0], near = takeoff && Math.hypot((takeoff[0] - w.lat) * 111320, (takeoff[1] - w.lon) * 111320 * Math.cos(w.lat * Math.PI / 180)) < 500;
+      await simulateMissions([{ name: f.name.replace(/\.(kmz|wpml|kml)$/i, ''), M }], { droneKey, home: near ? takeoff : null });
+    } catch (err) { toast(`Could not read it: ${err.message}`); }
+  });
+
   function save() {
     const o = { drone: sel.value, area, takeoff, flights, cur };
     for (const f of fields) o[f] = $(f).value;

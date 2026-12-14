@@ -653,6 +653,44 @@ The planner shows lines, photo count, flying time, heights, motion-blur and inte
 splits large areas into several missions by waypoint limit and battery. It then writes a KMZ for the
 drone's app.
 
+**Simulate the flight in 3D.** *Simulate the flight in 3D* (under the plan's numbers) flies the
+plan before you do: the very KMZ each mission downloads as, so what you watch is what the drone is
+given. *Simulate a KMZ file* does the same for any DJI waypoint mission (DJI Fly or DJI Pilot 2,
+`.kmz`, or its `waylines.wpml` or `template.kml`), one made here earlier or elsewhere.
+
+- **The ground** is the real ground: heights from the online elevation tiles, with satellite
+  pictures, the street map or plain shading on top (*Options*). The route is drawn over it in the
+  planner's colours (each run of waypoints at one height and camera angle its own colour; climbs,
+  take-off and the way home in grey), with a thin line down from each waypoint to the ground.
+- **The flight** is worked out from the mission's own settings: take-off to the safe height, the
+  way to the first waypoint, each leg at its waypoint's speed with speeding up and slowing down
+  (2 m/s²), stopping at each waypoint or flying through it as its turn mode says, turning in place
+  where the heading changes, the actions at each waypoint in order (camera tilt, pause, photo),
+  photos every so many metres or seconds where the mission says so, and the end (home at the
+  return height and land, land where it finishes, or hover). Speeds, the photo time and the
+  battery come from the drone chosen (*Options*, *Drone*); the take-off climb is 4 m/s and the
+  descent 3 m/s. Stopping for every photo takes longer than the planner's quick estimate: with
+  162 stops, 20 minutes where the plan says 14.
+- **Watching it**: ▶ plays it (1× to 50×), the slider goes to any moment, *Follow* keeps the drone
+  in the middle, and *Camera* shows what its camera sees (the photo's own 4:3 view at its tilt and
+  heading, on the satellite picture) with the overview in the small view, or the other way round.
+  The faint blue on the ground is where the photos taken so far land, stronger where they overlap
+  (up to six); the white outline is what the camera sees now. The readouts give the height above
+  take-off and above the ground under the drone, the speed, the distance from home, the photos
+  taken and an estimate of the battery left (of the minutes set).
+- **What to check**: *Notes* lists anything to look at: the route going into or near the ground
+  (bare-earth heights: trees, poles and buildings are not in them), over 120 m above the ground,
+  more than 500 m away, longer than the battery, more waypoints than the drone takes, faster than
+  it flies or shoots.
+- **Take-off**: heights in a DJI mission are above where you take off, so where you stand matters.
+  The planner's take-off point is used when there is one (a KMZ file uses it when it is within
+  500 m of the first waypoint); else the take-off is assumed under the first waypoint. *Move
+  take-off* (*Options*), then a tap on the ground, puts it where you will stand, and the flight is
+  worked out again from there.
+
+It is a model, not DJI's own simulator: wind, the drone's own braking and turning, and DJI Fly's
+checks are not in it. Watch the first real flight closely.
+
 ## Hosting on GitHub Pages
 
 The app is plain static files (ES modules, no build step), so it can be served from the repository:
