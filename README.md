@@ -662,6 +662,15 @@ given. *Simulate a KMZ file* does the same for any DJI waypoint mission (DJI Fly
   pictures, the street map or plain shading on top (*Options*). The route is drawn over it in the
   planner's colours (each run of waypoints at one height and camera angle its own colour; climbs,
   take-off and the way home in grey), with a thin line down from each waypoint to the ground.
+- **Your own map as the ground.** Where this project's map covers the flight, the simulator uses
+  it (*Options*, *Your map*: *Off*, *Map* or *3D model*): the map's picture on its own surface,
+  with the satellite pictures and elevation tiles around it. *3D model* shows the full 3D model
+  instead, when one has been made. *Open a GeoTIFF…* takes a map from anywhere (an ortho, a DSM or
+  DTM, or one of each, in WGS84, Web Mercator or UTM). The map's heights can be in any height
+  system: they are lined up with the elevation tiles where both have ground (by the open ground,
+  not the trees), and *Notes* says how well they agree. Over your map the height above ground
+  counts trees and roofs, when its surface has them (a dense point cloud, or a DSM file); the tie
+  points' surface alone is too coarse for that. Splats are not shown in the simulator.
 - **The flight** is worked out from the mission's own settings: take-off to the safe height, the
   way to the first waypoint, each leg at its waypoint's speed with speeding up and slowing down
   (2 m/s²), stopping at each waypoint or flying through it as its turn mode says, turning in place

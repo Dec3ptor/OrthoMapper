@@ -87,3 +87,15 @@ test('heights above the ground: rising ground is warned about; a footprint match
   const h = rayGround([0, 0, 50], [0, Math.SQRT1_2, -Math.SQRT1_2], (x, y) => y * 0.5);
   assert.ok(Math.abs(h[2] - h[1] * 0.5) < 1e-3 && h[3] === true);
 });
+
+test('your own map: its heights lined up with the elevation tiles by the open ground, not the trees', async () => {
+  const { fitOffset } = await import('../js/mission/site.js');
+  // the tiles at about 100 m; the map in a height system 45 m lower, with trees 15 m tall over 30% of it
+  const s = [];
+  for (let i = 0; i < 1000; i++) s.push([100 + (i % 7) * 0.1, 55 + (i % 10 < 3 ? 15 : 0) + (i % 5) * 0.05]);
+  const f = fitOffset(s);
+  assert.ok(Math.abs(f.offset - 45) < 0.8, `offset ${f.offset}`);
+  assert.ok(f.spread < 1);
+  assert.equal(f.n, 1000);
+  assert.deepEqual(fitOffset([]), { offset: 0, spread: null, n: 0 });
+});

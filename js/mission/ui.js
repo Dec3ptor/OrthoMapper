@@ -21,7 +21,7 @@ const PRESETS = {
   hills: { mPattern: 'grid', mFront: 80, mSide: 70, mPitch: -90, mAlt: 80, mTrigger: 'waypoint', mHover: 0, mTerrain: 'online' },
 };
 
-export function initPlanner(map, L, { toast }) {
+export function initPlanner(map, L, { toast, getProject = () => null }) {
   const group = L.layerGroup();
   const planLayer = L.layerGroup().addTo(group);
   let area = [];
@@ -361,7 +361,14 @@ export function initPlanner(map, L, { toast }) {
   async function simulateMissions(missions, { droneKey = sel.value, home = takeoff } = {}) {
     const { openSim } = await import('./sim3d.js');
     document.body.classList.add('v3-open');
-    const sim = await openSim({ missions, drones: DRONES, droneKey, home: home ? home.slice() : null, battery: +$('mBattery').value || drone().battery, toast });
+    // this project's own map, as the ground where it covers the flight
+    const site = async (bbox) => {
+      const pr = getProject();
+      if (!pr?.recon) return null;
+      const { projectSite } = await import('./site.js');
+      return projectSite(pr, { maxSide: Math.min(innerWidth, innerHeight) < 600 ? 2048 : 4096, near: bbox });
+    };
+    const sim = await openSim({ missions, drones: DRONES, droneKey, home: home ? home.slice() : null, battery: +$('mBattery').value || drone().battery, toast, site });
     if (sim) window.omSim = sim; // (for tests)
   }
   $('mSim').addEventListener('click', async () => {

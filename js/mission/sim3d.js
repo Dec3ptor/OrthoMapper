@@ -1,8 +1,10 @@
 // The flight simulator's 3D view: the mission flown over the real ground (heights from the online
 // elevation tiles, with satellite pictures or the street map on top), the route, the drone, what
 // its camera sees, and where each photo lands. WebGL 2, so it runs in any current browser,
-// phones included. The flight itself comes from flightsim.js.
+// phones included. The flight itself comes from flightsim.js. Your own map can be the ground where it
+// covers: this project's map and surface (or its full 3D model), or GeoTIFF files (site.js).
 import { simulate, footprint, cameraAxes, rayGround, localFrame } from './flightsim.js';
+import { siteFromFiles, fitOffset } from './site.js';
 import { terrariumDem } from './terrain.js';
 import { SURROUNDINGS, tileZoom, loadTiles } from '../scene3d.js';
 
@@ -11,6 +13,7 @@ const COLORS = ['#ff3d00', '#2979ff', '#00c853', '#d500f9', '#ffab00', '#00b8d4'
 const SPEEDS = [1, 2, 5, 10, 20, 50];
 const hex = (h, a = 1) => [parseInt(h.slice(1, 3), 16) / 255, parseInt(h.slice(3, 5), 16) / 255, parseInt(h.slice(5, 7), 16) / 255, a];
 const clock = (x) => { const r = Math.max(0, Math.round(x)); return `${Math.floor(r / 60)}:${String(r % 60).padStart(2, '0')}`; };
+const esc = (t) => String(t).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
 const fmt = (n, d = 0) => (n == null || !Number.isFinite(n) ? '–' : n.toLocaleString(undefined, { maximumFractionDigits: d, minimumFractionDigits: d }));
 
 // ---------------- matrices (column-major, as WebGL wants) ----------------
@@ -36,6 +39,7 @@ function mul(a, b) {
   return o;
 }
 const IDENT = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+const lift = (dz) => new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, dz, 1]);
 
 // ---------------- shaders ----------------
 const TERRAIN_VS = `#version 300 es
@@ -143,7 +147,8 @@ function droneMesh() {
 
 /**
  * Open the simulator. o: { missions: [{ name, M (readWpml result) }], drones (DRONES), droneKey,
- * home ([lat, lon] or null: under the first waypoint), battery (minutes), toast, onHome(latlon) }.
+ * home ([lat, lon] or null: under the first waypoint), battery (minutes), toast, onHome(latlon),
+ * site(bbox) → a promise of this project's map there (site.js projectSite), or null }.
  */
 export async function openSim(o) {
   const ui = build();
@@ -161,8 +166,11 @@ export async function openSim(o) {
   const st = {
     k: 0, drone: o.droneKey, battery: o.battery, home: o.home, homeGiven: !!o.home, ground: localStorage.getItem('om.simGround') || 'satellite',
     t: 0, playing: false, speed: +(localStorage.getItem('om.simSpeed') || 10), follow: false, camMain: false, inset: true, prints: true, placing: false,
+    mine: 'map', // your own map: 'off', 'map' (its picture on its heights) or 'model' (its full 3D model)
   };
   let S = null, terr = null, tex = null, texInfo = null, B = {}, view = null, closed = false, raf = 0, lastFrame = 0, hudAt = 0, loadId = 0;
+  // your map (site.js), its heights on a grid in this frame, how they were lined up, its pictures
+  let mine = null, siteG = null, siteFit = null, siteMsg = '', siteTex = null, modelTex = null;
 
   // ---------------- buffers ----------------
   const corner = gl.createBuffer();
@@ -173,14 +181,58 @@ export async function openSim(o) {
   const lineSet = (data) => { const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.bufferData(gl.ARRAY_BUFFER, data, gl.DYNAMIC_DRAW); return { b, n: data.length / 11 }; };
   const setLine = (set, data) => { gl.bindBuffer(gl.ARRAY_BUFFER, set.b); gl.bufferData(gl.ARRAY_BUFFER, data, gl.DYNAMIC_DRAW); set.n = data.length / 11; };
   const freeSet = (s) => { if (s?.b) gl.deleteBuffer(s.b); };
+  // a textured mesh: vertices x, y, z, u, v; Uint32 indices
+  const meshOf = (v, idx) => {
+    const m = { v: gl.createBuffer(), i: gl.createBuffer(), count: idx.length };
+    gl.bindBuffer(gl.ARRAY_BUFFER, m.v); gl.bufferData(gl.ARRAY_BUFFER, v, gl.STATIC_DRAW);
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, m.i); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, idx, gl.STATIC_DRAW);
+    return m;
+  };
+  const freeMesh = (m) => { if (m) { gl.deleteBuffer(m.v); gl.deleteBuffer(m.i); } };
+  /** A picture into a texture (made smaller when it is bigger than the GPU takes), with mipmaps. */
+  function setTex(t, canvas) {
+    const max = Math.min(gl.getParameter(gl.MAX_TEXTURE_SIZE), phone ? 4096 : 8192);
+    let src = canvas;
+    if (canvas.width > max || canvas.height > max) {
+      const f = max / Math.max(canvas.width, canvas.height);
+      src = document.createElement('canvas');
+      src.width = Math.max(1, Math.floor(canvas.width * f)); src.height = Math.max(1, Math.floor(canvas.height * f));
+      src.getContext('2d').drawImage(canvas, 0, 0, src.width, src.height);
+    }
+    gl.bindTexture(gl.TEXTURE_2D, t);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, src);
+    gl.generateMipmap(gl.TEXTURE_2D);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    if (aniso) gl.texParameterf(gl.TEXTURE_2D, aniso.TEXTURE_MAX_ANISOTROPY_EXT, Math.min(8, gl.getParameter(aniso.MAX_TEXTURE_MAX_ANISOTROPY_EXT)));
+    if (src !== canvas) src.width = src.height = 0;
+    return t;
+  }
 
-  // the ground's height above the take-off point's, in the local frame (bilinear over the grid)
-  const groundAbs = (x, y) => {
+  // the elevation tiles' height (above sea level), in the local frame (bilinear over the grid)
+  const demAbs = (x, y) => {
     if (!terr) return 0;
     const { x0, y0, cell, n, abs } = terr;
     const fx = Math.max(0, Math.min(n - 1.001, (x - x0) / cell)), fy = Math.max(0, Math.min(n - 1.001, (y - y0) / cell));
     const i = Math.floor(fx), j = Math.floor(fy), u = fx - i, v = fy - j, k = j * n + i;
     return (abs[k] * (1 - u) + abs[k + 1] * u) * (1 - v) + (abs[k + n] * (1 - u) + abs[k + n + 1] * u) * v;
+  };
+  // your map's height there (lined up with the tiles), NaN where it has none
+  const siteAbs = (x, y) => {
+    const { x0, y0, cell, nx, ny, abs } = siteG;
+    const fx = (x - x0) / cell, fy = (y - y0) / cell;
+    if (!(fx >= 0 && fy >= 0 && fx < nx - 1 && fy < ny - 1)) return NaN;
+    const i = fx | 0, j = fy | 0, u = fx - i, v = fy - j, k = j * nx + i;
+    return (abs[k] * (1 - u) + abs[k + 1] * u) * (1 - v) + (abs[k + nx] * (1 - u) + abs[k + nx + 1] * u) * v;
+  };
+  const siteOn = () => !!(mine && siteG && st.mine !== 'off');
+  // the ground: your map's surface where it has one (trees and roofs included), else the tiles'
+  const groundAbs = (x, y) => {
+    if (siteOn()) { const h = siteAbs(x, y); if (h === h) return h; }
+    return demAbs(x, y);
   };
   const ground = (x, y) => groundAbs(x, y) - (terr?.homeAbs ?? 0);
 
@@ -189,9 +241,10 @@ export async function openSim(o) {
   const mission = () => o.missions[st.k];
   const droneP = () => ({ ...o.drones[st.drone], battery: st.battery });
   let frame = null;
+  const homeLL = () => st.home || [mission().M.waypoints[0].lat, mission().M.waypoints[0].lon];
   function fly() {
     const M = mission().M;
-    const home = st.home || [M.waypoints[0].lat, M.waypoints[0].lon];
+    const home = homeLL();
     frame ||= localFrame(home[0], home[1]);
     return simulate(M, { drone: droneP(), home, frame, ground: terr ? ground : null, battery: st.battery, homeAlt: terr ? terr.homeAbs : 0 });
   }
@@ -217,6 +270,8 @@ export async function openSim(o) {
     const bbox = [[s0, w0], [n0, e0]];
     const abs = new Float32Array(n * n);
     let heights = 'none';
+    // this project's map, when it is there (made while the heights come)
+    const siteP = !mine && o.site ? Promise.resolve().then(() => o.site(bbox)).catch(() => null) : null;
     status('Getting the ground heights…');
     try {
       const dem = await Promise.race([terrariumDem(bbox, undefined, { maxTiles: 16 }), new Promise((_, rej) => setTimeout(() => rej(new Error('timed out')), 25000))]);
@@ -229,8 +284,14 @@ export async function openSim(o) {
       for (let k = 0; k < abs.length; k++) if (!Number.isFinite(abs[k])) abs[k] = cnt ? sum / cnt : 0;
       heights = dem.source;
     } catch (e) { abs.fill(0); heights = null; }
+    if (siteP) {
+      status('Getting your map…');
+      const got = await siteP;
+      if (got && !mine) mine = got;
+    }
     if (id !== loadId || closed) return;
     terr = { x0, y0, cell, n, abs, size, bbox, heights, homeAbs: 0 };
+    buildSite();
     terr.homeAbs = groundAbs(S.home[0], S.home[1]);
     S = fly();
     makeTerrain();
@@ -259,16 +320,7 @@ export async function openSim(o) {
     try {
       const T = await loadTiles(src, terr.bbox, z);
       if (id !== loadId || closed || SURROUNDINGS[st.ground] !== src) return;
-      if (!tex) tex = gl.createTexture();
-      gl.bindTexture(gl.TEXTURE_2D, tex);
-      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, T.canvas);
-      gl.generateMipmap(gl.TEXTURE_2D);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-      if (aniso) gl.texParameterf(gl.TEXTURE_2D, aniso.TEXTURE_MAX_ANISOTROPY_EXT, Math.min(8, gl.getParameter(aniso.MAX_TEXTURE_MAX_ANISOTROPY_EXT)));
+      setTex(tex ||= gl.createTexture(), T.canvas);
       texInfo = T;
       makeTerrain();
       if (T.failed && !T.ok) { texInfo = null; status('The map pictures did not load (offline?): the ground is plain.'); } else describe();
@@ -279,9 +331,11 @@ export async function openSim(o) {
   function makeTerrain() {
     const { x0, y0, cell, n, abs, homeAbs } = terr;
     const v = new Float32Array(n * n * 5), uv = [0, 0];
+    // under your map, the tiles' ground is kept below it (so it never shows through)
+    const low = siteOn() ? lowUnderSite() : null;
     for (let j = 0; j < n; j++) for (let i = 0; i < n; i++) {
       const k = j * n + i, x = x0 + i * cell, y = y0 + j * cell;
-      v[5 * k] = x; v[5 * k + 1] = y; v[5 * k + 2] = abs[k] - homeAbs;
+      v[5 * k] = x; v[5 * k + 1] = y; v[5 * k + 2] = (low ? Math.min(abs[k], low[k]) : abs[k]) - homeAbs;
       if (texInfo) { const [la, lo] = frame.toLL(x, y); texInfo.uv(la, lo, uv); v[5 * k + 3] = uv[0]; v[5 * k + 4] = uv[1]; }
     }
     if (!B.terrain) {
@@ -295,6 +349,127 @@ export async function openSim(o) {
       gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, B.terrain.i); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, idx, gl.STATIC_DRAW);
     }
     gl.bindBuffer(gl.ARRAY_BUFFER, B.terrain.v); gl.bufferData(gl.ARRAY_BUFFER, v, gl.STATIC_DRAW);
+    // a map with no picture of its own wears the satellite pictures
+    if (siteG && !mine.image) makeSiteMesh();
+  }
+
+  // ---------------- your own map ----------------
+  /** Your map on a grid in this frame (over the ground loaded), its heights lined up with the tiles'. */
+  function buildSite() {
+    siteG = null; siteFit = null; siteMsg = '';
+    freeMesh(B.site); B.site = null; freeMesh(B.model); B.model = null;
+    if (!mine || !terr) { syncMine(); return; }
+    let ax = Infinity, ay = Infinity, bx = -Infinity, by = -Infinity;
+    const [[s0, w0], [n0, e0]] = mine.bbox;
+    for (const [la, lo] of [[s0, w0], [s0, e0], [n0, w0], [n0, e0]]) {
+      const [x, y] = frame.toXY(la, lo);
+      ax = Math.min(ax, x); bx = Math.max(bx, x); ay = Math.min(ay, y); by = Math.max(by, y);
+    }
+    ax = Math.max(ax, terr.x0); ay = Math.max(ay, terr.y0); bx = Math.min(bx, terr.x0 + terr.size); by = Math.min(by, terr.y0 + terr.size);
+    if (!(bx - ax > 2 && by - ay > 2)) { siteMsg = 'outside'; syncMine(); return; }
+    // its heights may be in any height system: lined up with the tiles' where both have one
+    if (mine.heights) {
+      const samples = [];
+      for (let j = 0; j < 64; j++) for (let i = 0; i < 64; i++) {
+        const x = ax + ((bx - ax) * (i + 0.5)) / 64, y = ay + ((by - ay) * (j + 0.5)) / 64, [la, lo] = frame.toLL(x, y);
+        if (!mine.valid(la, lo)) continue;
+        const h = mine.height(la, lo);
+        if (h != null) samples.push([demAbs(x, y), h]);
+      }
+      if (samples.length >= 20) siteFit = fitOffset(samples);
+    }
+    const cell = Math.max(0.4, Math.max(bx - ax, by - ay) / (phone ? 256 : 400));
+    const nx = Math.max(2, Math.ceil((bx - ax) / cell) + 1), ny = Math.max(2, Math.ceil((by - ay) / cell) + 1);
+    const abs = new Float32Array(nx * ny);
+    let any = 0;
+    for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) {
+      const x = ax + i * cell, y = ay + j * cell, [la, lo] = frame.toLL(x, y);
+      let h = NaN;
+      if (mine.valid(la, lo)) {
+        if (siteFit) { const z = mine.height(la, lo); if (z != null) h = z + siteFit.offset; } else h = demAbs(x, y);
+      }
+      abs[j * nx + i] = h;
+      if (h === h) any++;
+    }
+    if (!any) { siteMsg = 'outside'; syncMine(); return; }
+    siteG = { x0: ax, y0: ay, cell, nx, ny, abs };
+    makeSiteMesh();
+    if (st.mine === 'model') makeModel();
+    syncMine();
+  }
+  /** The mesh of your map: its grid, the triangles it has heights for, its picture (or the tiles'). */
+  function makeSiteMesh() {
+    freeMesh(B.site); B.site = null;
+    const { x0, y0, cell, nx, ny, abs } = siteG, img = mine.image, v = new Float32Array(nx * ny * 5), uv = [0, 0];
+    for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) {
+      const k = j * nx + i, x = x0 + i * cell, y = y0 + j * cell;
+      v[5 * k] = x; v[5 * k + 1] = y; v[5 * k + 2] = abs[k] === abs[k] ? abs[k] : 0;
+      const src = img || texInfo;
+      if (src) { const [la, lo] = frame.toLL(x, y); src.uv(la, lo, uv); v[5 * k + 3] = uv[0]; v[5 * k + 4] = uv[1]; }
+    }
+    const idx = new Uint32Array((nx - 1) * (ny - 1) * 6);
+    let q = 0;
+    const ok = (k) => abs[k] === abs[k];
+    for (let j = 0; j < ny - 1; j++) for (let i = 0; i < nx - 1; i++) {
+      const a = j * nx + i, b = a + 1, c = a + nx + 1, d = a + nx;
+      if (ok(a) && ok(b) && ok(c)) { idx[q++] = a; idx[q++] = b; idx[q++] = c; }
+      if (ok(a) && ok(c) && ok(d)) { idx[q++] = a; idx[q++] = c; idx[q++] = d; }
+    }
+    if (!q) return;
+    B.site = meshOf(v, idx.subarray(0, q));
+    if (img && !siteTex) siteTex = setTex(gl.createTexture(), img.canvas);
+  }
+  /** This project's full 3D model, moved into this frame and up by the same amount as the map. */
+  function makeModel() {
+    freeMesh(B.model); B.model = null;
+    const md = mine?.model;
+    if (!md || !siteFit) return;
+    const m = md.mesh, [ox, oy] = m.origin || [0, 0], nv = m.nv ?? m.pos.length / 3;
+    // from the model's frame to this one: over a site's size, a turn and a shift (three points fix it)
+    const P = (dx, dy) => { const [la, lo] = md.toLL(ox + dx, oy + dy); return frame.toXY(la, lo); };
+    const p0 = P(0, 0), px = P(100, 0), py = P(0, 100);
+    const a = (px[0] - p0[0]) / 100, b = (py[0] - p0[0]) / 100, c = (px[1] - p0[1]) / 100, d = (py[1] - p0[1]) / 100;
+    const v = new Float32Array(nv * 5), pos = m.pos, tuv = m.uv, dz = siteFit.offset;
+    for (let k = 0; k < nv; k++) {
+      const X = pos[3 * k], Y = pos[3 * k + 1];
+      v[5 * k] = p0[0] + a * X + b * Y; v[5 * k + 1] = p0[1] + c * X + d * Y; v[5 * k + 2] = pos[3 * k + 2] + dz;
+      v[5 * k + 3] = tuv[2 * k]; v[5 * k + 4] = tuv[2 * k + 1];
+    }
+    B.model = meshOf(v, m.nt ? m.idx.subarray(0, m.nt * 3) : m.idx);
+    if (!modelTex) modelTex = setTex(gl.createTexture(), md.canvas);
+  }
+  /** The lowest of your map in each cell of the tiles' grid, less half a metre, at the cells' corners. */
+  function lowUnderSite() {
+    const { x0, y0, cell, n } = terr, G = siteG, m = new Float32Array((n - 1) * (n - 1)).fill(Infinity);
+    for (let j = 0; j < G.ny; j++) for (let i = 0; i < G.nx; i++) {
+      const h = G.abs[j * G.nx + i];
+      if (!(h === h)) continue;
+      const ci = Math.floor((G.x0 + i * G.cell - x0) / cell), cj = Math.floor((G.y0 + j * G.cell - y0) / cell);
+      if (ci < 0 || cj < 0 || ci >= n - 1 || cj >= n - 1) continue;
+      const q = cj * (n - 1) + ci;
+      if (h < m[q]) m[q] = h;
+    }
+    const low = new Float32Array(n * n).fill(Infinity);
+    for (let cj = 0; cj < n - 1; cj++) for (let ci = 0; ci < n - 1; ci++) {
+      const h = m[cj * (n - 1) + ci] - 0.5;
+      if (h === Infinity) continue;
+      for (const k of [cj * n + ci, cj * n + ci + 1, (cj + 1) * n + ci, (cj + 1) * n + ci + 1]) if (h < low[k]) low[k] = h;
+    }
+    return low;
+  }
+  function dropSite() {
+    freeMesh(B.site); freeMesh(B.model); B.site = B.model = null;
+    if (siteTex) gl.deleteTexture(siteTex);
+    if (modelTex) gl.deleteTexture(modelTex);
+    siteTex = modelTex = null; siteG = null; siteFit = null; mine = null;
+  }
+  function syncMine() {
+    ui.mineSeg.hidden = !mine;
+    ui.mineModel.hidden = !(mine?.model && siteFit);
+    if (st.mine === 'model' && ui.mineModel.hidden) st.mine = 'map';
+    for (const b of ui.mineSeg.querySelectorAll('button')) b.classList.toggle('on', b.dataset.m === st.mine);
+    ui.mineInfo.textContent = !mine ? 'Your own map (and its heights) in place of the satellite pictures where it covers.'
+      : siteMsg === 'outside' ? `${mine.name}: not under this flight.` : mine.name;
   }
 
   // the route, waypoints, photos and footprints of the flight S
@@ -452,6 +627,21 @@ export async function openSim(o) {
       gl.enableVertexAttribArray(a.aUV); gl.vertexAttribPointer(a.aUV, 2, gl.FLOAT, false, 20, 12);
       gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, B.terrain.i);
       gl.drawElements(gl.TRIANGLES, B.terrain.count, gl.UNSIGNED_INT, 0);
+      // your map, or its 3D model, on top (its heights are above sea level: moved to the take-off's)
+      const own = st.mine === 'model' && B.model ? B.model : siteOn() ? B.site : null;
+      if (own) {
+        const t = own === B.model ? modelTex : mine.image ? siteTex : texInfo ? tex : null;
+        gl.uniformMatrix4fv(u.uMVP, false, mul(cam.vp, lift(-terr.homeAbs)));
+        gl.uniform1i(u.uMode, t ? 0 : 1);
+        gl.bindTexture(gl.TEXTURE_2D, t || blank);
+        gl.enable(gl.POLYGON_OFFSET_FILL); gl.polygonOffset(-1, -2);
+        gl.bindBuffer(gl.ARRAY_BUFFER, own.v);
+        gl.vertexAttribPointer(a.aPos, 3, gl.FLOAT, false, 20, 0);
+        gl.vertexAttribPointer(a.aUV, 2, gl.FLOAT, false, 20, 12);
+        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, own.i);
+        gl.drawElements(gl.TRIANGLES, own.count, gl.UNSIGNED_INT, 0);
+        gl.disable(gl.POLYGON_OFFSET_FILL);
+      }
       gl.disableVertexAttribArray(a.aUV);
     }
     // the photos taken so far, faint on the ground: more overlap, stronger, up to six (the stencil counts)
@@ -583,7 +773,16 @@ export async function openSim(o) {
   }
   function showWarnings() {
     const w = S.warnings.slice();
-    if (!terr?.heights) w.unshift({ level: 'warn', text: 'The ground heights did not load (offline?): the ground is shown flat, so the height above it is not known.' });
+    if (!terr?.heights) w.unshift({ level: 'warn', text: `The ground heights did not load (offline?): the ground is shown flat${siteOn() && siteFit ? ' outside your map' : ''}, so the height above it is not known.` });
+    if (mine && st.mine !== 'off') {
+      if (!siteG) w.unshift({ level: 'info', text: `Your map (${esc(mine.name)}) is not under this flight.` });
+      else if (siteFit) {
+        const agree = siteFit.spread != null && terr?.heights ? ` (lined up with the elevation tiles to about ±${fmt(Math.max(0.5, siteFit.spread / 2), 1)} m)` : '';
+        w.unshift({ level: 'info', text: mine.coarse
+          ? `Over your map the ground is ${esc(mine.note)}${agree}. That is coarse: make the map with a dense point cloud and its trees and roofs count in the height above ground too.`
+          : `Over your map the ground is ${esc(mine.note || 'its own heights')}${agree}: trees and roofs count in the height above ground.` });
+      } else w.unshift({ level: 'info', text: 'Your map has no heights of its own: it is laid on the elevation tiles\' ground.' });
+    }
     if (!st.homeGiven) w.unshift({ level: 'info', text: 'Take-off assumed under the first waypoint. Heights are above where you take off: Options, then Move take-off, to put it where you will stand.' });
     else w.unshift({ level: 'info', text: 'Heights are above the take-off point (the yellow ring): take off from there, or the whole flight moves up or down with you.' });
     ui.warnList.innerHTML = w.map((x) => `<li class="${x.level}">${x.text}</li>`).join('');
@@ -689,11 +888,9 @@ export async function openSim(o) {
   function refly() {
     if (!terr) return;
     // outside the ground loaded: load it again around the new place
-    if (st.home) {
-      const [x, y] = frame.toXY(st.home[0], st.home[1]);
-      if (x < terr.x0 || y < terr.y0 || x > terr.x0 + terr.size || y > terr.y0 + terr.size) { view = null; load(); return; }
-      terr.homeAbs = groundAbs(x, y);
-    }
+    const [x, y] = frame.toXY(...homeLL());
+    if (x < terr.x0 || y < terr.y0 || x > terr.x0 + terr.size || y > terr.y0 + terr.size) { view = null; load(); return; }
+    terr.homeAbs = groundAbs(x, y);
     S = fly();
     makeTerrain(); makeRoute(); describe(); showWarnings(); kick();
   }
@@ -735,6 +932,28 @@ export async function openSim(o) {
     st.ground = g; localStorage.setItem('om.simGround', g); syncButtons();
     texInfo = null; if (terr) makeTerrain(); loadImagery(); kick();
   });
+  ui.mineSeg.addEventListener('click', (e) => {
+    const m = e.target.closest('button')?.dataset.m;
+    if (!m || m === st.mine || !mine) return;
+    st.mine = m;
+    if (m === 'model' && !B.model) makeModel();
+    syncMine(); refly();
+  });
+  ui.mineFile.addEventListener('change', async () => {
+    const files = [...ui.mineFile.files];
+    ui.mineFile.value = '';
+    if (!files.length) return;
+    status('Opening your map…');
+    try {
+      const got = await siteFromFiles(files, { maxSide: phone ? 2048 : 4096 });
+      if (closed) return;
+      dropSite();
+      mine = got; st.mine = 'map';
+      buildSite();
+      if (!siteG) o.toast?.('That map is not under this flight.');
+      refly();
+    } catch (e) { describe(); o.toast?.(`Could not open it: ${e.message}`); }
+  });
   ui.prints.addEventListener('change', () => { st.prints = ui.prints.checked; kick(); });
   ui.insetBox.addEventListener('change', () => { st.inset = ui.insetBox.checked; kick(); });
   ui.droneSel.innerHTML = Object.entries(o.drones).map(([k, d]) => `<option value="${k}">${d.name}</option>`).join('');
@@ -765,10 +984,12 @@ export async function openSim(o) {
   addEventListener('keydown', onKey);
   addEventListener('resize', kick);
   syncButtons();
+  syncMine();
   resize();
   kick();
   try { await load(); } catch (e) { status(`Could not simulate it: ${e.message}`); }
-  return { close, state: () => ({ t: st.t, duration: S?.stats.duration, stats: S?.stats, warnings: S?.warnings, playing: st.playing, imagery: !!texInfo, heights: terr?.heights }) };
+  return { close, state: () => ({ t: st.t, duration: S?.stats.duration, stats: S?.stats, warnings: S?.warnings, playing: st.playing, imagery: !!texInfo, heights: terr?.heights,
+    mine: st.mine, site: mine ? { name: mine.name, fit: siteFit, cells: siteG ? siteG.nx * siteG.ny : 0, mesh: B.site?.count || 0, model: B.model?.count || 0 } : null, ground }) };
 }
 
 // ---------------- the page ----------------
@@ -790,6 +1011,8 @@ function build() {
     <button class="v3-compass sim-compass" type="button" aria-label="Face north"><span>N</span></button>
     <div class="sim-opts" hidden>
       <div class="sim-optrow"><span>Ground</span><div class="seg sim-ground"><button type="button" data-g="satellite">Satellite</button><button type="button" data-g="map">Street map</button><button type="button" data-g="plain">Plain</button></div></div>
+      <div class="sim-optrow"><span>Your map</span><div class="seg sim-mine" hidden><button type="button" data-m="off">Off</button><button type="button" data-m="map">Map</button><button type="button" data-m="model" class="sim-minemodel">3D model</button></div></div>
+      <div class="sim-optrow sim-minerow"><label class="btn">Open a GeoTIFF…<input type="file" class="sim-minefile" accept=".tif,.tiff,image/tiff" multiple hidden></label><span class="muted small sim-mineinfo"></span></div>
       <label class="sim-optrow sim-mission"><span>Mission</span><select class="sim-missionsel"></select></label>
       <label class="sim-optrow"><span>Drone</span><select class="sim-drone"></select></label>
       <label class="sim-optrow"><span>Battery (min)</span><input class="sim-batt" type="number" min="5" max="60" step="1"></label>
@@ -816,6 +1039,7 @@ function build() {
     close: q('.sim-close'), hud: q('.sim-hud'), inset: q('.sim-inset'), insetLabel: q('.sim-insetlabel'), compass: q('.sim-compass span'), compassBtn: q('.sim-compass'),
     play: q('.sim-play'), time: q('.sim-time'), clock: q('.sim-clock'), speed: q('.sim-speed'), follow: q('.sim-follow'), cam: q('.sim-cam'),
     reset: q('.sim-reset'), whole: q('.sim-whole'), optsBtn: q('.sim-optsbtn'), opts: q('.sim-opts'), groundSeg: q('.sim-ground'), prints: q('.sim-prints'), insetBox: q('.sim-insetbox'),
+    mineSeg: q('.sim-mine'), mineModel: q('.sim-minemodel'), mineFile: q('.sim-minefile'), mineInfo: q('.sim-mineinfo'),
     droneSel: q('.sim-drone'), batt: q('.sim-batt'), moveHome: q('.sim-movehome'), missionRow: q('.sim-mission'), missionSel: q('.sim-missionsel'),
     warn: q('.sim-warn'), warnList: q('.sim-warnlist'), warnBtn: q('.sim-warnbtn'), warnClose: q('.sim-warnclose'), credit: q('.sim-credit'), clockAll: '',
   };

@@ -471,3 +471,6 @@ function gcpTable(G, esc, A = null) {
 }
 
 export { decodeTile };
+/** For the flight simulator: the map as one Web Mercator canvas, and the surface it was drawn on. */
+export { compose as composeOrtho, denseDSM };
+export const dsmOf = (r) => (r.dense ? denseDSM(r.dense) : r.surface);
