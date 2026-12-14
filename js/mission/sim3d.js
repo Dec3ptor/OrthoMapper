@@ -832,13 +832,14 @@ export async function openSim(o) {
 
   // ---------------- touch and mouse ----------------
   const ptrs = new Map();
-  let downAt = null, lastTap = 0;
+  let downAt = null, lastTap = 0, twoMoved = 0;
   const cv = ui.canvas;
   cv.addEventListener('contextmenu', (e) => e.preventDefault());
   cv.addEventListener('pointerdown', (e) => {
     cv.setPointerCapture(e.pointerId);
     ptrs.set(e.pointerId, { x: e.clientX, y: e.clientY, b: e.button, shift: e.shiftKey });
     if (ptrs.size === 1) downAt = { x: e.clientX, y: e.clientY, t: performance.now() };
+    twoMoved = 0;
     ui.opts.hidden = true;
   });
   cv.addEventListener('pointermove', (e) => {
@@ -846,15 +847,25 @@ export async function openSim(o) {
     if (!p || !view || st.camMain) { if (p) { p.x = e.clientX; p.y = e.clientY; } return; }
     const dx = e.clientX - p.x, dy = e.clientY - p.y;
     if (ptrs.size === 1) {
+      // as the 3D view: the ground turns with the finger (drag down to look down more)
       if (p.b === 2 || p.shift) pan(dx, dy);
-      else { view.yaw = (view.yaw - dx * 0.3 + 360) % 360; view.pitch = Math.max(3, Math.min(89.5, view.pitch + dy * 0.25)); }
+      else { view.yaw = (view.yaw + dx * 0.33 + 360) % 360; view.pitch = Math.max(3, Math.min(89.5, view.pitch + dy * 0.28)); }
+      p.x = e.clientX; p.y = e.clientY;
     } else if (ptrs.size === 2) {
-      const [a, b] = [...ptrs.values()], other = a === p ? b : a;
-      const d0 = Math.hypot(p.x - other.x, p.y - other.y), d1 = Math.hypot(e.clientX - other.x, e.clientY - other.y);
-      if (d0 > 10 && d1 > 10) view.dist = Math.max(5, Math.min(20000, view.dist * (d0 / d1)));
-      pan(dx / 2, dy / 2);
-    }
-    p.x = e.clientX; p.y = e.clientY;
+      // two fingers: move with them, pinch to zoom, twist to turn
+      const [a, b] = [...ptrs.values()];
+      const before = { mx: (a.x + b.x) / 2, my: (a.y + b.y) / 2, d: Math.hypot(a.x - b.x, a.y - b.y), ang: Math.atan2(b.y - a.y, b.x - a.x) };
+      p.x = e.clientX; p.y = e.clientY;
+      const after = { mx: (a.x + b.x) / 2, my: (a.y + b.y) / 2, d: Math.hypot(a.x - b.x, a.y - b.y), ang: Math.atan2(b.y - a.y, b.x - a.x) };
+      // (while following the drone, a pinch or twist keeps following: only a clear move lets go)
+      twoMoved += Math.hypot(after.mx - before.mx, after.my - before.my);
+      if (!st.follow || twoMoved > 40) pan(after.mx - before.mx, after.my - before.my);
+      if (before.d > 10 && after.d > 10) view.dist = Math.max(5, Math.min(20000, view.dist * (before.d / after.d)));
+      let da = after.ang - before.ang;
+      if (da > Math.PI) da -= 2 * Math.PI;
+      if (da < -Math.PI) da += 2 * Math.PI;
+      view.yaw = (view.yaw - da / D2R + 360) % 360;
+    } else { p.x = e.clientX; p.y = e.clientY; }
     kick();
   });
   const up = (e) => {
