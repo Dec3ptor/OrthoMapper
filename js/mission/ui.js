@@ -278,6 +278,11 @@ export function initPlanner(map, L, { toast, getProject = () => null }) {
   }
   function doPlan() {
     triggerUi();
+    // a take-off point left from another area (more than 5 km from this one): not this area's
+    if (takeoff && area.length >= 3 && area.every((q) => Math.hypot((takeoff[0] - q[0]) * 111320, (takeoff[1] - q[1]) * 111320 * Math.cos(q[0] * Math.PI / 180)) > 5000)) {
+      takeoff = null; showTakeoff(); save();
+      if ($('mTerrain').value !== 'off') toast('The take-off point was far from this area: it is now at the area\'s first corner. Drag it to where you will stand.');
+    }
     if ($('mTerrain').value !== 'off' && !takeoff && area.length >= 3) { takeoff = area[0].slice(); showTakeoff(); }
     if (demStale()) { updateTerrain(); }
     planLayer.clearLayers();

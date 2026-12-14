@@ -12,7 +12,14 @@ const D2R = Math.PI / 180, FOV = 50 * D2R;
 const COLORS = ['#ff3d00', '#2979ff', '#00c853', '#d500f9', '#ffab00', '#00b8d4'];
 const SPEEDS = [1, 2, 5, 10, 20, 50];
 const hex = (h, a = 1) => [parseInt(h.slice(1, 3), 16) / 255, parseInt(h.slice(3, 5), 16) / 255, parseInt(h.slice(5, 7), 16) / 255, a];
-const clock = (x) => { const r = Math.max(0, Math.round(x)); return `${Math.floor(r / 60)}:${String(r % 60).padStart(2, '0')}`; };
+const clock = (x) => {
+  const r = Math.max(0, Math.round(x)), ss = String(r % 60).padStart(2, '0');
+  return r >= 3600 ? `${Math.floor(r / 3600)}:${String(Math.floor(r / 60) % 60).padStart(2, '0')}:${ss}` : `${Math.floor(r / 60)}:${ss}`;
+};
+// metres between two [lat, lon] (close enough for a few km)
+const metres = (a, b) => Math.hypot((a[0] - b[0]) * 111320, (a[1] - b[1]) * 111320 * Math.cos(a[0] * D2R));
+// a take-off point further than this from every waypoint is not this mission's (one left from another area)
+const FAR_HOME = 5000;
 const esc = (t) => String(t).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
 const fmt = (n, d = 0) => (n == null || !Number.isFinite(n) ? '–' : n.toLocaleString(undefined, { maximumFractionDigits: d, minimumFractionDigits: d }));
 
@@ -241,6 +248,14 @@ export async function openSim(o) {
   const mission = () => o.missions[st.k];
   const droneP = () => ({ ...o.drones[st.drone], battery: st.battery });
   let frame = null;
+  // a take-off point far from this mission's waypoints: not used (under the first waypoint instead)
+  function checkHome() {
+    st.homeFar = 0;
+    if (!st.home) return;
+    const d = Math.min(...mission().M.waypoints.map((w) => metres(st.home, [w.lat, w.lon])));
+    if (d > FAR_HOME) { st.homeFar = d; st.home = null; st.homeGiven = false; }
+  }
+  checkHome();
   const homeLL = () => st.home || [mission().M.waypoints[0].lat, mission().M.waypoints[0].lon];
   function fly() {
     const M = mission().M;
@@ -254,15 +269,17 @@ export async function openSim(o) {
     frame = null; terr = null;
     status('Working out the flight…');
     S = fly();
-    // the ground to show: the route, where the photos look, and some margin
-    const xs = [S.home[0]], ys = [S.home[1]];
-    for (const g of S.segs) { xs.push(g.b[0]); ys.push(g.b[1]); }
+    // the ground to show: the mission, where the photos look, the way there and home, and some
+    // margin; when that is more than 4 km across, the mission and where its photos look
+    const xs = [], ys = [];
+    for (const g of S.segs) if (g.phase === 'Mission') { xs.push(g.b[0]); ys.push(g.b[1]); }
     const d = o.drones[st.drone];
     for (const ph of S.photos.filter((_, i) => i % Math.max(1, Math.floor(S.photos.length / 300)) === 0)) {
       for (const c of footprint(ph, d.hfov, d.vfov, () => 0, { maxDist: 300 }).corners) { xs.push(c[0]); ys.push(c[1]); }
     }
-    const pad = 40;
-    let x0 = Math.min(...xs) - pad, x1 = Math.max(...xs) + pad, y0 = Math.min(...ys) - pad, y1 = Math.max(...ys) + pad;
+    const pad = 40, box = (X, Y) => [Math.min(...X) - pad, Math.min(...Y) - pad, Math.max(...X) + pad, Math.max(...Y) + pad];
+    const all = box([...xs, S.home[0], ...S.segs.map((g) => g.b[0])], [...ys, S.home[1], ...S.segs.map((g) => g.b[1])]);
+    let [x0, y0, x1, y1] = xs.length && Math.max(all[2] - all[0], all[3] - all[1]) > 4000 ? box(xs, ys) : all;
     const size = Math.min(4000, Math.max(x1 - x0, y1 - y0, 200)), cx = (x0 + x1) / 2, cy = (y0 + y1) / 2;
     x0 = cx - size / 2; y0 = cy - size / 2;
     const n = phone ? 129 : 193, cell = size / (n - 1);
@@ -785,6 +802,7 @@ export async function openSim(o) {
     }
     if (!st.homeGiven) w.unshift({ level: 'info', text: 'Take-off assumed under the first waypoint. Heights are above where you take off: Options, then Move take-off, to put it where you will stand.' });
     else w.unshift({ level: 'info', text: 'Heights are above the take-off point (the yellow ring): take off from there, or the whole flight moves up or down with you.' });
+    if (st.homeFar) w.unshift({ level: 'warn', text: `The take-off point marked in the planner is ${fmt(st.homeFar / 1000, st.homeFar < 1e5 ? 1 : 0)} km from this mission (left from another area?), so it is not used.` });
     ui.warnList.innerHTML = w.map((x) => `<li class="${x.level}">${x.text}</li>`).join('');
     const bad = w.filter((x) => x.level === 'bad').length, warn = w.filter((x) => x.level === 'warn').length;
     ui.warnBtn.textContent = bad ? `⚠ ${bad + warn} to check` : warn ? `⚠ ${warn} to check` : 'ⓘ Notes';
@@ -968,7 +986,7 @@ export async function openSim(o) {
   });
   ui.missionRow.hidden = o.missions.length < 2;
   ui.missionSel.innerHTML = o.missions.map((m, k) => `<option value="${k}">${m.name}</option>`).join('');
-  ui.missionSel.addEventListener('change', () => { st.k = +ui.missionSel.value; st.t = 0; st.playing = false; refly(); });
+  ui.missionSel.addEventListener('change', () => { st.k = +ui.missionSel.value; st.t = 0; st.playing = false; checkHome(); refly(); });
   const close = () => {
     closed = true; cancelAnimationFrame(raf);
     removeEventListener('keydown', onKey); removeEventListener('resize', kick);
