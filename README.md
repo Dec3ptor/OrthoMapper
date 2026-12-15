@@ -651,7 +651,9 @@ model of buildings, orbit of a structure, hilly site) or set it up yourself:
 
 The planner shows lines, photo count, flying time, heights, motion-blur and interval checks, and
 splits large areas into several missions by waypoint limit and battery. It then writes a KMZ for the
-drone's app.
+drone's app. A plan of more than 20 000 photos is not made: the planner says so (with about how many
+photos it would take) and notes it in the processing log. Outline a smaller area, or several, fly
+higher, or use less overlap.
 
 **Simulate the flight in 3D.** *Simulate the flight in 3D* (under the plan's numbers) flies the
 plan before you do: the very KMZ each mission downloads as, so what you watch is what the drone is

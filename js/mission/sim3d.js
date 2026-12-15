@@ -299,7 +299,12 @@ export async function openSim(o) {
       return [X, Y];
     };
     const pad = 40, join = (L) => [L.flatMap((q) => q[0]), L.flatMap((q) => q[1])];
-    const box = ([X, Y]) => (X.length ? [Math.min(...X) - pad, Math.min(...Y) - pad, Math.max(...X) + pad, Math.max(...Y) + pad] : null);
+    const box = ([X, Y]) => {
+      if (!X.length) return null;
+      let a = Infinity, b2 = Infinity, c = -Infinity, e = -Infinity;
+      for (let i = 0; i < X.length; i++) { if (X[i] < a) a = X[i]; if (X[i] > c) c = X[i]; if (Y[i] < b2) b2 = Y[i]; if (Y[i] > e) e = Y[i]; }
+      return [a - pad, b2 - pad, c + pad, e + pad];
+    };
     const span = (b) => (b ? Math.max(b[2] - b[0], b[3] - b[1]) : Infinity);
     const every = o.missions.length > 1 ? o.missions.map((_, k) => (k === st.k ? S : fly(k))) : [S];
     const cands = [box(join(every.map((F) => pts(F, true)))), box(join(every.map((F) => pts(F, false)))), box(pts(S, true)), box(pts(S, false))].filter(Boolean);

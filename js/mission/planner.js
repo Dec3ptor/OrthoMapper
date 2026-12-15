@@ -38,6 +38,17 @@ export function planMission(area, p) {
  * through what it was flying round. Returns planMission's result for the whole route, its fields
  * of one flight from the first, and flights: each one's own (pattern, height, photos, time…).
  */
+/** The most photos one plan makes: past this it is not made (too big to fly, or to make a map of, here). */
+export const MAX_PLAN_PHOTOS = 20000;
+const fmtN = (x) => Math.round(x).toLocaleString('en');
+/** An error for a plan too big to make (err.tooBig: true, err.photos: about how many). */
+function tooBig(photos, why = '') {
+  const e = new Error(`This plan would take about ${fmtN(photos)} photos, more than the ${fmtN(MAX_PLAN_PHOTOS)} the planner makes${why}. ` +
+    'Outline a smaller area (or split it into several), fly higher, or use less overlap.');
+  e.tooBig = true; e.photos = photos;
+  return e;
+}
+
 export function planFlights(area, flights, shared = {}) {
   if (!area || area.length < 3 || !flights?.length) return null;
   const lat0 = area.reduce((s, q) => s + q[0], 0) / area.length, lon0 = area.reduce((s, q) => s + q[1], 0) / area.length;
@@ -45,6 +56,8 @@ export function planFlights(area, flights, shared = {}) {
   const toLL = (e, n) => { const g = frame.toGeodetic(e, n, 0); return [g[0], g[1]]; };
   const poly = area.map(([la, lo]) => { const e = frame.toENU(la, lo, 0); return [e[0], e[1]]; });
   const F = flights.map((f) => flightPlan({ ...shared, ...f }, poly, toLL));
+  const photosAll = F.reduce((a, f) => a + f.lines.reduce((b, L) => b + L.photos, 0), 0);
+  if (photosAll > MAX_PLAN_PHOTOS) throw tooBig(photosAll, ' (all its flights together)');
   const d = F[0].p.drone, many = F.length > 1;
   // advice: each flight's, once when several say the same, else named by its flight
   const advice = [], seen = new Map();
@@ -170,6 +183,11 @@ function flightPlan(p, poly, toLL) {
     orbitInfo = { center: toLL(c[0], c[1]), radius: r, photos: n, step: 360 / n };
   } else {
     const ob = pattern === 'oblique' ? p.height * Math.tan((90 + pitch) * DEG) : 0; // the tilted view looks this far ahead
+    // too big (or overlap so high the lines never end): said before any line is made
+    if (!(lineSpacing > 0.2 && photoSpacing > 0.2)) throw new Error('The overlap is too high for this height: the lines or the photos would be less than 20 cm apart.');
+    const m = margin + ob, per = poly.reduce((a, q, i) => a + dist(q, poly[(i + 1) % poly.length]), 0);
+    const est = ((pattern === 'double' || pattern === 'oblique' ? 2 : 1) * (polygonAreaXY(poly) + per * m + Math.PI * m * m)) / (lineSpacing * photoSpacing);
+    if (est > MAX_PLAN_PHOTOS * 1.05) throw tooBig(est);
     const passes = [planGrid(poly, angle, lineSpacing, photoSpacing, margin + ob, fp)];
     if (pattern === 'double' || pattern === 'oblique') passes.push(secondPass(passes[0], planGrid(poly, angle + 90, lineSpacing, photoSpacing, margin + ob, fp)));
     lines = passes.flatMap((g) => g.lines);
@@ -211,8 +229,8 @@ function flightPlan(p, poly, toLL) {
       if (missing) advice.push({ level: 'warn', text: `${missing} waypoint(s) are outside the height map and fly at ${p.height} m above take-off.` });
     }
   }
-  const heights = lines.flatMap((L) => L.points.map((q) => q.height ?? p.height));
-  const hMax = Math.max(...heights), hMin = Math.min(...heights);
+  let hMax = -Infinity, hMin = Infinity;
+  for (const L of lines) for (const q of L.points) { const h = q.height ?? p.height; if (h > hMax) hMax = h; if (h < hMin) hMin = h; }
 
   // speed: limited by the photo interval (when shooting on the move), motion blur and the drone
   const blurLimit = (0.5 * fp.gsd) / (1 / 1000); // ≤ 0.5 px blur at 1/1000 s

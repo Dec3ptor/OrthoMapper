@@ -209,3 +209,18 @@ test('a plan of several flights: orbit, a higher orbit, then a grid, one route t
   assert.ok(Math.abs(t.lat - wq[i + 1].lat) < 1e-9 && wq[i + 1].height === 30, 'then descends onto the orbit');
   assert.equal(q.end, 'goHome');
 });
+
+test('a plan too big to make is refused before it is made, with how many photos it would take', async () => {
+  const { MAX_PLAN_PHOTOS } = await import('../js/mission/planner.js');
+  const sq = (d) => [[52.40, 0.10], [52.40, 0.10 + d * 1.6], [52.40 + d, 0.10 + d * 1.6], [52.40 + d, 0.10]];
+  const f = { pattern: 'double', height: 30, front: 0.8, side: 0.7, margin: 15, trigger: 'waypoint', pitch: -90, hover: 1 };
+  const t0 = performance.now();
+  assert.throws(() => planFlights(sq(0.2), [f], { drone: DRONES.mini5pro }), (e) => e.tooBig && e.photos > MAX_PLAN_PHOTOS && /photos/.test(e.message));
+  assert.ok(performance.now() - t0 < 200, 'refused straight away');
+  // several flights that are each fine but too many together
+  const g = { ...f, pattern: 'grid', height: 60 };
+  const one = planFlights(sq(0.012), [g], { drone: DRONES.mini5pro });
+  assert.ok(one.total.photos < MAX_PLAN_PHOTOS);
+  const k = Math.ceil(MAX_PLAN_PHOTOS / one.total.photos) + 1;
+  assert.throws(() => planFlights(sq(0.012), Array.from({ length: k }, () => g), { drone: DRONES.mini5pro }), (e) => e.tooBig);
+});

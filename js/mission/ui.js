@@ -21,14 +21,14 @@ const PRESETS = {
   hills: { mPattern: 'grid', mFront: 80, mSide: 70, mPitch: -90, mAlt: 80, mTrigger: 'waypoint', mHover: 0, mTerrain: 'online' },
 };
 
-export function initPlanner(map, L, { toast, getProject = () => null }) {
+export function initPlanner(map, L, { toast, getProject = () => null, log = () => {} }) {
   const group = L.layerGroup();
   const planLayer = L.layerGroup().addTo(group);
   let area = [];
   let markers = [];
   let poly = null;
   let drawing = false;
-  let plan = null;
+  let plan = null, planErr = null, lastPlanErr = '';
   let placeholder = null;
 
   // ---- drones ----
@@ -286,14 +286,27 @@ export function initPlanner(map, L, { toast, getProject = () => null }) {
     if ($('mTerrain').value !== 'off' && !takeoff && area.length >= 3) { takeoff = area[0].slice(); showTakeoff(); }
     if (demStale()) { updateTerrain(); }
     planLayer.clearLayers();
-    plan = area.length >= 3 ? planFlights(area, flights.map(flightParams), shared()) : null;
+    // a plan too big to make (or settings that cannot make one): not made, and said here and in the log
+    planErr = null;
+    try { plan = area.length >= 3 ? planFlights(area, flights.map(flightParams), shared()) : null; } catch (e) { plan = null; planErr = e; }
     renderFlights();
     const st = $('mStats');
     if (!plan) {
+      $('mMissions').innerHTML = '';
+      if (planErr) {
+        const msg = planErr.message || String(planErr);
+        st.innerHTML = '<p class="small" style="grid-column:1/-1"><b>No flight plan made.</b></p>';
+        const li = document.createElement('li');
+        li.className = 'bad'; li.textContent = msg;
+        $('mAdvice').replaceChildren(li);
+        if (msg !== lastPlanErr) { log(`Flight plan not made: ${msg}`, 'warn'); lastPlanErr = msg; }
+        return;
+      }
       st.innerHTML = '<p class="muted small" style="grid-column:1/-1">Outline an area on the map to see the flight plan.</p>';
-      $('mAdvice').innerHTML = ''; $('mMissions').innerHTML = '';
+      $('mAdvice').innerHTML = '';
       return;
     }
+    lastPlanErr = '';
     const T = plan.total, F = plan.flights[cur] || plan.flights[0], many = plan.flights.length > 1, of = many ? ` (flight ${cur + 1})` : '';
     const stat = (l, v) => `<div class="stat"><b>${v}</b><span>${l}</span></div>`;
     const heightStat = plan.terrain || many ? stat('height above take-off', `${fmt(plan.minHeight)}–${fmt(plan.maxHeight)} m`) : '';
@@ -314,7 +327,7 @@ export function initPlanner(map, L, { toast, getProject = () => null }) {
         style = st2; run.push(w[i]);
       }
       if (run.length > 1) line(run, style);
-      if (w.length <= 1500) for (const q of w) if (!q.transit) L.circleMarker([q.lat, q.lon], { radius: 2.5, color: colOf(q), weight: 1, fillOpacity: 1, interactive: false }).addTo(planLayer);
+      if (w.length <= 1500 && plan.total.waypoints <= 6000) for (const q of w) if (!q.transit) L.circleMarker([q.lat, q.lon], { radius: 2.5, color: colOf(q), weight: 1, fillOpacity: 1, interactive: false }).addTo(planLayer);
       const s = w[0];
       L.marker([s.lat, s.lon], { icon: L.divIcon({ className: '', html: `<div style="background:${colOf(s)};color:#fff;border-radius:10px;padding:0 6px;font-weight:700;font-size:12px;white-space:nowrap">Start ${plan.missions.length > 1 ? k + 1 : ''}</div>`, iconAnchor: [0, 22] }), interactive: false }).addTo(planLayer);
     });
@@ -380,7 +393,7 @@ export function initPlanner(map, L, { toast, getProject = () => null }) {
   }
   // every mission of the plan (each its own battery), starting with mission `start`
   async function simulatePlan(start = 0) {
-    if (!plan) { toast('Outline an area first.'); return; }
+    if (!plan) { toast(planErr ? 'No flight plan was made: see the planner for why.' : 'Outline an area first.'); return; }
     const d = drone(), ph = placeholder && placeholder.app === d.app ? placeholder : null;
     try {
       const { readWpml } = await import('./flightsim.js');
