@@ -655,8 +655,15 @@ drone's app.
 
 **Simulate the flight in 3D.** *Simulate the flight in 3D* (under the plan's numbers) flies the
 plan before you do: the very KMZ each mission downloads as, so what you watch is what the drone is
-given. *Simulate a KMZ file* does the same for any DJI waypoint mission (DJI Fly or DJI Pilot 2,
-`.kmz`, or its `waylines.wpml` or `template.kml`), one made here earlier or elsewhere.
+given. *Simulate KMZ files* does the same for any DJI waypoint missions (DJI Fly or DJI Pilot 2,
+`.kmz`, or its `waylines.wpml` or `template.kml`), made here earlier or elsewhere: one file, or
+several at once.
+
+- **Several missions** (a plan split for the battery or the waypoint limit, or several files):
+  all of them are in the simulator. *Mission 1 of 3 ▾* at the top lists them, each with its time,
+  photos and distance and the total; tap one to show it. They are flown one after another, each
+  on a new battery (untick it in the list to stop at the end of each). The other missions' routes
+  are drawn faintly. In the planner, ▶ next to a mission opens the simulator at that mission.
 
 - **The ground** is the real ground: heights from the online elevation tiles, with satellite
   pictures, the street map or plain shading on top (*Options*). The route is drawn over it in the

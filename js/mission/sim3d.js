@@ -153,7 +153,8 @@ function droneMesh() {
 }
 
 /**
- * Open the simulator. o: { missions: [{ name, M (readWpml result) }], drones (DRONES), droneKey,
+ * Open the simulator. o: { missions: [{ name, M (readWpml result), home? (its own take-off) }], start
+ * (the mission shown first), drones (DRONES), droneKey,
  * home ([lat, lon] or null: under the first waypoint), battery (minutes), toast, onHome(latlon),
  * site(bbox) → a promise of this project's map there (site.js projectSite), or null }.
  */
@@ -171,10 +172,16 @@ export async function openSim(o) {
   };
   const phone = Math.min(innerWidth, innerHeight) < 600 || /iPhone|Android.+Mobile/.test(navigator.userAgent);
   const st = {
-    k: 0, drone: o.droneKey, battery: o.battery, home: o.home, homeGiven: !!o.home, ground: localStorage.getItem('om.simGround') || 'satellite',
+    k: Math.max(0, Math.min(o.missions.length - 1, o.start || 0)), drone: o.droneKey, battery: o.battery, home: o.home, homeGiven: !!o.home, ground: localStorage.getItem('om.simGround') || 'satellite',
     t: 0, playing: false, speed: +(localStorage.getItem('om.simSpeed') || 10), follow: false, camMain: false, inset: true, prints: true, placing: false,
     mine: 'map', // your own map: 'off', 'map' (its picture on its heights) or 'model' (its full 3D model)
+    chain: o.missions.length > 1, // several missions: one after another (each on a new battery)
+    moved: null, // the take-off point moved here (kept for every mission near it)
   };
+  // each mission's own take-off point, when it has one
+  const homeOf = (k) => { const m = o.missions[k]; return st.moved || ('home' in m ? m.home : o.home) || null; };
+  st.home = homeOf(st.k); st.homeGiven = !!st.home;
+  let allS = [], warnOpened = false; // every mission's flight (this one's is S)
   let S = null, terr = null, tex = null, texInfo = null, B = {}, view = null, closed = false, raf = 0, lastFrame = 0, hudAt = 0, loadId = 0;
   // your map (site.js), its heights on a grid in this frame, how they were lined up, its pictures
   let mine = null, siteG = null, siteFit = null, siteMsg = '', siteTex = null, modelTex = null;
@@ -248,20 +255,29 @@ export async function openSim(o) {
   const mission = () => o.missions[st.k];
   const droneP = () => ({ ...o.drones[st.drone], battery: st.battery });
   let frame = null;
-  // a take-off point far from this mission's waypoints: not used (under the first waypoint instead)
+  // a take-off point far from a mission's waypoints: not used (under its first waypoint instead)
+  const farFrom = (h, M) => Math.min(...M.waypoints.map((w) => metres(h, [w.lat, w.lon])));
   function checkHome() {
     st.homeFar = 0;
     if (!st.home) return;
-    const d = Math.min(...mission().M.waypoints.map((w) => metres(st.home, [w.lat, w.lon])));
+    const d = farFrom(st.home, mission().M);
     if (d > FAR_HOME) { st.homeFar = d; st.home = null; st.homeGiven = false; }
   }
   checkHome();
-  const homeLL = () => st.home || [mission().M.waypoints[0].lat, mission().M.waypoints[0].lon];
-  function fly() {
-    const M = mission().M;
-    const home = homeLL();
+  const firstWp = (M) => [M.waypoints[0].lat, M.waypoints[0].lon];
+  const homeLL = () => st.home || firstWp(mission().M);
+  /** Mission k's flight (this one's, or another's from its own take-off point). */
+  function fly(k = st.k) {
+    const M = o.missions[k].M;
+    let home = homeLL();
+    if (k !== st.k) { const h = homeOf(k); home = h && farFrom(h, M) <= FAR_HOME ? h : firstWp(M); }
     frame ||= localFrame(home[0], home[1]);
-    return simulate(M, { drone: droneP(), home, frame, ground: terr ? ground : null, battery: st.battery, homeAlt: terr ? terr.homeAbs : 0 });
+    let g = null, alt = 0;
+    if (terr && k === st.k) { g = ground; alt = terr.homeAbs; }
+    else if (terr) { const [hx, hy] = frame.toXY(home[0], home[1]); alt = groundAbs(hx, hy); g = (x, y) => groundAbs(x, y) - alt; }
+    const F = simulate(M, { drone: droneP(), home, frame, ground: g, battery: st.battery, homeAlt: alt });
+    F.homeAbs = alt;
+    return F;
   }
 
   async function load() {
@@ -269,17 +285,25 @@ export async function openSim(o) {
     frame = null; terr = null;
     status('Working out the flight…');
     S = fly();
-    // the ground to show: the mission, where the photos look, the way there and home, and some
-    // margin; when that is more than 4 km across, the mission and where its photos look
-    const xs = [], ys = [];
-    for (const g of S.segs) if (g.phase === 'Mission') { xs.push(g.b[0]); ys.push(g.b[1]); }
+    // the ground to show, the first of these that is at most 4 km across: every mission with the
+    // ways there and home; every mission; this one with its ways; this one. A mission is where it
+    // flies and where its photos look, with some margin.
     const d = o.drones[st.drone];
-    for (const ph of S.photos.filter((_, i) => i % Math.max(1, Math.floor(S.photos.length / 300)) === 0)) {
-      for (const c of footprint(ph, d.hfov, d.vfov, () => 0, { maxDist: 300 }).corners) { xs.push(c[0]); ys.push(c[1]); }
-    }
-    const pad = 40, box = (X, Y) => [Math.min(...X) - pad, Math.min(...Y) - pad, Math.max(...X) + pad, Math.max(...Y) + pad];
-    const all = box([...xs, S.home[0], ...S.segs.map((g) => g.b[0])], [...ys, S.home[1], ...S.segs.map((g) => g.b[1])]);
-    let [x0, y0, x1, y1] = xs.length && Math.max(all[2] - all[0], all[3] - all[1]) > 4000 ? box(xs, ys) : all;
+    const pts = (F, wide) => {
+      const X = [], Y = [];
+      for (const g of F.segs) if (wide || g.phase === 'Mission') { X.push(g.b[0]); Y.push(g.b[1]); }
+      if (wide) { X.push(F.home[0]); Y.push(F.home[1]); }
+      for (const ph of F.photos.filter((_, i) => i % Math.max(1, Math.floor(F.photos.length / 300)) === 0)) {
+        for (const c of footprint(ph, d.hfov, d.vfov, () => 0, { maxDist: 300 }).corners) { X.push(c[0]); Y.push(c[1]); }
+      }
+      return [X, Y];
+    };
+    const pad = 40, join = (L) => [L.flatMap((q) => q[0]), L.flatMap((q) => q[1])];
+    const box = ([X, Y]) => (X.length ? [Math.min(...X) - pad, Math.min(...Y) - pad, Math.max(...X) + pad, Math.max(...Y) + pad] : null);
+    const span = (b) => (b ? Math.max(b[2] - b[0], b[3] - b[1]) : Infinity);
+    const every = o.missions.length > 1 ? o.missions.map((_, k) => (k === st.k ? S : fly(k))) : [S];
+    const cands = [box(join(every.map((F) => pts(F, true)))), box(join(every.map((F) => pts(F, false)))), box(pts(S, true)), box(pts(S, false))].filter(Boolean);
+    let [x0, y0, x1, y1] = cands.find((bb) => span(bb) <= 4000) || cands[cands.length - 1];
     const size = Math.min(4000, Math.max(x1 - x0, y1 - y0, 200)), cx = (x0 + x1) / 2, cy = (y0 + y1) / 2;
     x0 = cx - size / 2; y0 = cy - size / 2;
     const n = phone ? 129 : 193, cell = size / (n - 1);
@@ -313,6 +337,7 @@ export async function openSim(o) {
     S = fly();
     makeTerrain();
     makeRoute();
+    makeOthers();
     if (!view) resetView();
     status('');
     describe();
@@ -679,6 +704,7 @@ export async function openSim(o) {
     gl.depthMask(true);
     // lines: the route (flown so far bright), drop lines, the camera's view
     const half = [r.w / 2, r.h / 2];
+    if (B.others?.n && !fromDrone) lines(B.others, cam.vp, half, 1.2 * dpr, 1e12, 1);
     lines(B.route, cam.vp, half, (inset ? 2 : 3) * dpr, pose.s, 0.5);
     if (!fromDrone) {
       lines(B.drops, cam.vp, half, 1.2 * dpr, 1e12, 1);
@@ -767,7 +793,7 @@ export async function openSim(o) {
   // ---------------- what it says ----------------
   function describe() {
     const s = S.stats, m = mission();
-    ui.title.textContent = o.missions.length > 1 ? `${m.name} (${st.k + 1} of ${o.missions.length})` : m.name;
+    ui.title.textContent = m.name;
     status(`${clock(s.duration)} · ${fmt(s.photos)} photos · ${fmt(s.distance / 1000, 2)} km · ${o.drones[st.drone].name}`);
     ui.clockAll = clock(s.duration);
   }
@@ -807,7 +833,8 @@ export async function openSim(o) {
     const bad = w.filter((x) => x.level === 'bad').length, warn = w.filter((x) => x.level === 'warn').length;
     ui.warnBtn.textContent = bad ? `⚠ ${bad + warn} to check` : warn ? `⚠ ${warn} to check` : 'ⓘ Notes';
     ui.warnBtn.className = `sim-chip sim-warnbtn ${bad ? 'bad' : warn ? 'warn' : ''}`;
-    if (bad) ui.warn.hidden = false;
+    // (open by itself once, or when the take-off point moved: not on every mission)
+    if (bad && !warnOpened) { ui.warn.hidden = false; warnOpened = true; }
   }
 
   // ---------------- playing ----------------
@@ -820,7 +847,11 @@ export async function openSim(o) {
     lastFrame = now;
     if (st.playing && S) {
       st.t += dt * st.speed;
-      if (st.t >= S.stats.duration) { st.t = S.stats.duration; st.playing = false; }
+      if (st.t >= S.stats.duration) {
+        st.t = S.stats.duration; st.playing = false;
+        // the next mission, on a new battery
+        if (st.chain && st.k < o.missions.length - 1) goMission(st.k + 1, true);
+      }
     }
     draw(now);
     if (st.playing) kick(); else lastFrame = 0;
@@ -840,7 +871,7 @@ export async function openSim(o) {
     ptrs.set(e.pointerId, { x: e.clientX, y: e.clientY, b: e.button, shift: e.shiftKey });
     if (ptrs.size === 1) downAt = { x: e.clientX, y: e.clientY, t: performance.now() };
     twoMoved = 0;
-    ui.opts.hidden = true;
+    ui.opts.hidden = true; ui.mlist.hidden = true;
   });
   cv.addEventListener('pointermove', (e) => {
     const p = ptrs.get(e.pointerId);
@@ -909,19 +940,61 @@ export async function openSim(o) {
     const h = pick(e);
     st.placing = false; ui.root.classList.remove('sim-placing'); ui.moveHome.classList.remove('on');
     if (!h) { o.toast?.('Tap on the ground.'); return; }
-    st.home = frame.toLL(h[0], h[1]); st.homeGiven = true;
+    st.home = frame.toLL(h[0], h[1]); st.homeGiven = true; st.moved = st.home;
     o.onHome?.(st.home);
     refly();
     o.toast?.('Take-off moved: heights are now above that spot.');
   }
   function refly() {
     if (!terr) return;
-    // outside the ground loaded: load it again around the new place
+    // a mission mostly off the ground loaded (another mission's, far away): load it again there
+    const inBox = ([x, y]) => x >= terr.x0 && y >= terr.y0 && x <= terr.x0 + terr.size && y <= terr.y0 + terr.size;
+    const W = mission().M.waypoints;
+    if (W.filter((w) => inBox(frame.toXY(w.lat, w.lon))).length < W.length / 2) { view = null; load(); return; }
     const [x, y] = frame.toXY(...homeLL());
-    if (x < terr.x0 || y < terr.y0 || x > terr.x0 + terr.size || y > terr.y0 + terr.size) { view = null; load(); return; }
     terr.homeAbs = groundAbs(x, y);
     S = fly();
-    makeTerrain(); makeRoute(); describe(); showWarnings(); kick();
+    makeTerrain(); makeRoute(); makeOthers(); describe(); showWarnings(); kick();
+  }
+
+  // ---------------- several missions ----------------
+  /** The other missions' routes, thin and pale; and every mission's numbers for the list. */
+  function makeOthers() {
+    allS = o.missions.map((_, k) => (k === st.k ? S : fly(k)));
+    const L = [];
+    allS.forEach((F, k) => {
+      if (k === st.k) return;
+      const dz = F.homeAbs - terr.homeAbs;
+      for (const g of F.segs) if (g.len > 0) L.push(g.a[0], g.a[1], g.a[2] + dz, g.b[0], g.b[1], g.b[2] + dz, 0.85, 0.9, 1, g.phase === 'Mission' ? 0.32 : 0.12, -1);
+    });
+    freeSet(B.others); B.others = lineSet(new Float32Array(L));
+    syncMissions();
+  }
+  function syncMissions() {
+    const n = o.missions.length;
+    ui.mbtn.hidden = n < 2;
+    if (n < 2) return;
+    ui.mbtn.textContent = `Mission ${st.k + 1} of ${n} ▾`;
+    const tot = allS.reduce((a, F) => a + (F?.stats.duration || 0), 0), photos = allS.reduce((a, F) => a + (F?.stats.photos || 0), 0);
+    ui.mtot.textContent = `${n} missions · ${clock(tot)} flying in all · ${fmt(photos)} photos · a battery each`;
+    ui.chain.checked = st.chain;
+    ui.mrows.innerHTML = o.missions.map((m, k) => {
+      const F = allS[k], bad = F?.warnings.some((w) => w.level === 'bad');
+      return `<button type="button" class="sim-mrow${k === st.k ? ' on' : ''}" data-k="${k}"><b>${k + 1}. ${esc(m.name)}</b>` +
+        `<span>${F ? `${clock(F.stats.duration)} · ${fmt(F.stats.photos)} photos · ${fmt(F.stats.distance / 1000, 2)} km` : ''}${bad ? ' · <i class="bad">⚠ to check</i>' : ''}</span></button>`;
+    }).join('');
+  }
+  /** Show mission k (from its start); playing on when `play`. */
+  function goMission(k, play = false) {
+    if (k < 0 || k >= o.missions.length) return;
+    const was = st.k;
+    st.k = k; st.t = 0; st.playing = play; lastFrame = 0;
+    st.home = homeOf(k); st.homeGiven = !!st.home;
+    checkHome();
+    if (k !== was || !terr) refly(); else { describe(); kick(); }
+    if (!play && !st.follow && S && terr) resetView();
+    ui.mbtn.classList.remove('flash'); void ui.mbtn.offsetWidth; ui.mbtn.classList.add('flash');
+    kick();
   }
 
   // ---------------- buttons ----------------
@@ -952,8 +1025,8 @@ export async function openSim(o) {
   ui.reset.addEventListener('click', whole);
   ui.whole.addEventListener('click', whole);
   ui.compassBtn.addEventListener('click', () => { if (view) { view.yaw = 0; kick(); } });
-  ui.optsBtn.addEventListener('click', () => { ui.opts.hidden = !ui.opts.hidden; });
-  ui.warnBtn.addEventListener('click', () => { ui.warn.hidden = !ui.warn.hidden; });
+  ui.optsBtn.addEventListener('click', () => { ui.opts.hidden = !ui.opts.hidden; if (!ui.opts.hidden) ui.mlist.hidden = true; });
+  ui.warnBtn.addEventListener('click', () => { ui.warn.hidden = !ui.warn.hidden; if (!ui.warn.hidden) ui.mlist.hidden = true; });
   ui.warnClose.addEventListener('click', () => { ui.warn.hidden = true; });
   ui.groundSeg.addEventListener('click', (e) => {
     const g = e.target.closest('button')?.dataset.g;
@@ -995,9 +1068,14 @@ export async function openSim(o) {
     ui.moveHome.classList.toggle('on', st.placing); ui.root.classList.toggle('sim-placing', st.placing);
     if (st.placing) { st.camMain = false; syncButtons(); ui.opts.hidden = true; o.toast?.('Tap the ground where you will take off.'); }
   });
-  ui.missionRow.hidden = o.missions.length < 2;
-  ui.missionSel.innerHTML = o.missions.map((m, k) => `<option value="${k}">${m.name}</option>`).join('');
-  ui.missionSel.addEventListener('change', () => { st.k = +ui.missionSel.value; st.t = 0; st.playing = false; checkHome(); refly(); });
+  ui.mbtn.addEventListener('click', () => { ui.mlist.hidden = !ui.mlist.hidden; if (!ui.mlist.hidden) { ui.warn.hidden = true; ui.opts.hidden = true; } });
+  ui.mrows.addEventListener('click', (e) => {
+    const b = e.target.closest('[data-k]');
+    if (!b) return;
+    ui.mlist.hidden = true;
+    if (+b.dataset.k !== st.k) goMission(+b.dataset.k, false);
+  });
+  ui.chain.addEventListener('change', () => { st.chain = ui.chain.checked; });
   const close = () => {
     closed = true; cancelAnimationFrame(raf);
     removeEventListener('keydown', onKey); removeEventListener('resize', kick);
@@ -1006,7 +1084,8 @@ export async function openSim(o) {
     if (!document.querySelector('.view3d:not([hidden])')) document.body.classList.remove('v3-open');
   };
   const onKey = (e) => {
-    if (e.key === 'Escape') { if (!ui.opts.hidden) ui.opts.hidden = true; else close(); }
+    if (e.key === 'Escape') { if (!ui.opts.hidden) ui.opts.hidden = true; else if (!ui.mlist.hidden) ui.mlist.hidden = true; else close(); }
+    else if ((e.key === ']' || e.key === '[') && o.missions.length > 1) goMission(st.k + (e.key === ']' ? 1 : -1), st.playing);
     else if (e.key === ' ' && e.target === document.body) { e.preventDefault(); ui.play.click(); }
   };
   ui.close.addEventListener('click', close);
@@ -1014,10 +1093,12 @@ export async function openSim(o) {
   addEventListener('resize', kick);
   syncButtons();
   syncMine();
+  syncMissions();
   resize();
   kick();
   try { await load(); } catch (e) { status(`Could not simulate it: ${e.message}`); }
   return { close, state: () => ({ t: st.t, duration: S?.stats.duration, stats: S?.stats, warnings: S?.warnings, playing: st.playing, imagery: !!texInfo, heights: terr?.heights,
+    k: st.k, missions: o.missions.length, total: allS.reduce((a, F) => a + (F?.stats.duration || 0), 0), home: st.home,
     mine: st.mine, site: mine ? { name: mine.name, fit: siteFit, cells: siteG ? siteG.nx * siteG.ny : 0, mesh: B.site?.count || 0, model: B.model?.count || 0 } : null, ground }) };
 }
 
@@ -1030,10 +1111,11 @@ function build() {
   root.innerHTML = `
     <canvas class="sim-canvas"></canvas>
     <div class="v3-top sim-top">
-      <div class="sim-head"><strong class="sim-title">Flight simulation</strong><span class="v3-status sim-status">Loading…</span></div>
+      <div class="sim-head"><div class="sim-headrow"><strong class="sim-title">Flight simulation</strong><button class="sim-mbtn" type="button" hidden></button></div><span class="v3-status sim-status">Loading…</span></div>
       <button class="sim-chip sim-warnbtn" type="button">ⓘ Notes</button>
       <button class="v3-close sim-close" type="button" aria-label="Close">✕</button>
     </div>
+    <div class="sim-mlist" hidden><div class="sim-mtot"></div><label class="sim-optrow"><input type="checkbox" class="sim-chain"> Fly them one after another (each on a new battery)</label><div class="sim-mrows"></div></div>
     <div class="sim-warn" hidden><button class="sim-warnclose" type="button" aria-label="Hide">✕</button><ul class="advice sim-warnlist"></ul></div>
     <div class="sim-hud"></div>
     <div class="sim-inset"><span class="sim-insetlabel">Camera</span></div>
@@ -1042,7 +1124,6 @@ function build() {
       <div class="sim-optrow"><span>Ground</span><div class="seg sim-ground"><button type="button" data-g="satellite">Satellite</button><button type="button" data-g="map">Street map</button><button type="button" data-g="plain">Plain</button></div></div>
       <div class="sim-optrow"><span>Your map</span><div class="seg sim-mine" hidden><button type="button" data-m="off">Off</button><button type="button" data-m="map">Map</button><button type="button" data-m="model" class="sim-minemodel">3D model</button></div></div>
       <div class="sim-optrow sim-minerow"><label class="btn">Open a GeoTIFF…<input type="file" class="sim-minefile" accept=".tif,.tiff,image/tiff" multiple hidden></label><span class="muted small sim-mineinfo"></span></div>
-      <label class="sim-optrow sim-mission"><span>Mission</span><select class="sim-missionsel"></select></label>
       <label class="sim-optrow"><span>Drone</span><select class="sim-drone"></select></label>
       <label class="sim-optrow"><span>Battery (min)</span><input class="sim-batt" type="number" min="5" max="60" step="1"></label>
       <label class="sim-optrow"><input type="checkbox" class="sim-prints"> Where the photos land</label>
@@ -1069,7 +1150,8 @@ function build() {
     play: q('.sim-play'), time: q('.sim-time'), clock: q('.sim-clock'), speed: q('.sim-speed'), follow: q('.sim-follow'), cam: q('.sim-cam'),
     reset: q('.sim-reset'), whole: q('.sim-whole'), optsBtn: q('.sim-optsbtn'), opts: q('.sim-opts'), groundSeg: q('.sim-ground'), prints: q('.sim-prints'), insetBox: q('.sim-insetbox'),
     mineSeg: q('.sim-mine'), mineModel: q('.sim-minemodel'), mineFile: q('.sim-minefile'), mineInfo: q('.sim-mineinfo'),
-    droneSel: q('.sim-drone'), batt: q('.sim-batt'), moveHome: q('.sim-movehome'), missionRow: q('.sim-mission'), missionSel: q('.sim-missionsel'),
+    droneSel: q('.sim-drone'), batt: q('.sim-batt'), moveHome: q('.sim-movehome'),
+    mbtn: q('.sim-mbtn'), mlist: q('.sim-mlist'), mtot: q('.sim-mtot'), chain: q('.sim-chain'), mrows: q('.sim-mrows'),
     warn: q('.sim-warn'), warnList: q('.sim-warnlist'), warnBtn: q('.sim-warnbtn'), warnClose: q('.sim-warnclose'), credit: q('.sim-credit'), clockAll: '',
   };
 }

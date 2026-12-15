@@ -325,8 +325,10 @@ export function initPlanner(map, L, { toast, getProject = () => null }) {
     }
     const fl = (m) => (many ? `flight${m.flights.length > 1 ? 's' : ''} ${m.flights.map((x) => x + 1).join(', ')}: ` : '');
     $('mMissions').innerHTML = plan.missions.length > 1 ? plan.missions.map((m, k) =>
-      `<div class="mission-row"><span class="sw" style="background:${COLORS[(m.flights[0] ?? 0) % COLORS.length]}"></span>Mission ${k + 1}: ${fl(m)}${m.waypointsLL.length} waypoints, ${m.photos} photos, ~${fmt(m.time / 60)} min <button class="btn small" data-m="${k}">KMZ</button></div>`).join('') : '';
+      `<div class="mission-row"><span class="sw" style="background:${COLORS[(m.flights[0] ?? 0) % COLORS.length]}"></span>Mission ${k + 1}: ${fl(m)}${m.waypointsLL.length} waypoints, ${m.photos} photos, ~${fmt(m.time / 60)} min <button class="btn small" data-sim="${k}" aria-label="Simulate mission ${k + 1}">▶</button><button class="btn small" data-m="${k}">KMZ</button></div>`).join('') : '';
     $('mMissions').querySelectorAll('[data-m]').forEach((b) => b.addEventListener('click', () => exportMission(+b.dataset.m)));
+    $('mMissions').querySelectorAll('[data-sim]').forEach((b) => b.addEventListener('click', () => simulatePlan(+b.dataset.sim)));
+    $('mSim').textContent = plan.missions.length > 1 ? `▶ Simulate the ${plan.missions.length} missions in 3D` : '▶ Simulate the flight in 3D';
   }
 
   async function exportMission(k) {
@@ -363,7 +365,7 @@ export function initPlanner(map, L, { toast, getProject = () => null }) {
   });
 
   // ---- the flight simulated in 3D: the very KMZ each mission downloads as, or one opened ----
-  async function simulateMissions(missions, { droneKey = sel.value, home = takeoff } = {}) {
+  async function simulateMissions(missions, { droneKey = sel.value, home = takeoff, start = 0 } = {}) {
     const { openSim } = await import('./sim3d.js');
     document.body.classList.add('v3-open');
     // this project's own map, as the ground where it covers the flight
@@ -373,10 +375,11 @@ export function initPlanner(map, L, { toast, getProject = () => null }) {
       const { projectSite } = await import('./site.js');
       return projectSite(pr, { maxSide: Math.min(innerWidth, innerHeight) < 600 ? 2048 : 4096, near: bbox });
     };
-    const sim = await openSim({ missions, drones: DRONES, droneKey, home: home ? home.slice() : null, battery: +$('mBattery').value || drone().battery, toast, site });
+    const sim = await openSim({ missions, drones: DRONES, droneKey, home: home ? home.slice() : null, battery: +$('mBattery').value || drone().battery, toast, site, start });
     if (sim) window.omSim = sim; // (for tests)
   }
-  $('mSim').addEventListener('click', async () => {
+  // every mission of the plan (each its own battery), starting with mission `start`
+  async function simulatePlan(start = 0) {
     if (!plan) { toast('Outline an area first.'); return; }
     const d = drone(), ph = placeholder && placeholder.app === d.app ? placeholder : null;
     try {
@@ -386,23 +389,31 @@ export function initPlanner(map, L, { toast, getProject = () => null }) {
         const r = await buildMissionKmz(plan.missions[k], plan, d, ph, { name: `Mapping ${k + 1}` });
         missions.push({ name: plan.missions.length > 1 ? `Mission ${k + 1}` : 'This plan', M: readWpml(r.waylines) });
       }
-      await simulateMissions(missions);
+      await simulateMissions(missions, { start });
     } catch (e) { toast(`Could not simulate it: ${e.message}`); }
-  });
+  }
+  $('mSim').addEventListener('click', () => simulatePlan(0));
+  // KMZ files: one or several (each a mission, in file-name order)
   $('mSimFile').addEventListener('change', async (e) => {
-    const f = e.target.files[0];
+    const files = [...e.target.files].sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
     e.target.value = '';
-    if (!f) return;
+    if (!files.length) return;
     try {
       const { missionFromKmz, readWpml } = await import('./flightsim.js');
-      const M = /\.kmz$/i.test(f.name) ? await missionFromKmz(await f.arrayBuffer()) : readWpml(await f.text());
-      if (!M.waypoints.length) throw new Error('no waypoints in it');
-      // the drone its codes name (DJI Pilot 2's Mavic 3 E/T), else the one chosen here
-      const code = M.config.drone, own = drone();
-      const droneKey = code === 77 ? (M.config.droneSub === 1 ? 'm3t' : 'm3e') : own.app === 'fly' ? sel.value : 'mini5pro';
-      // the take-off point marked here, when it is by this mission
-      const w = M.waypoints[0], near = takeoff && Math.hypot((takeoff[0] - w.lat) * 111320, (takeoff[1] - w.lon) * 111320 * Math.cos(w.lat * Math.PI / 180)) < 500;
-      await simulateMissions([{ name: f.name.replace(/\.(kmz|wpml|kml)$/i, ''), M }], { droneKey, home: near ? takeoff : null });
+      const missions = [];
+      let droneKey = null;
+      for (const f of files) {
+        let M;
+        try { M = /\.kmz$/i.test(f.name) ? await missionFromKmz(await f.arrayBuffer()) : readWpml(await f.text()); } catch (err) { throw new Error(`${f.name}: ${err.message}`); }
+        if (!M.waypoints.length) throw new Error(`${f.name}: no waypoints in it`);
+        // the drone its codes name (DJI Pilot 2's Mavic 3 E/T), else the one chosen here
+        const code = M.config.drone, own = drone();
+        droneKey ||= code === 77 ? (M.config.droneSub === 1 ? 'm3t' : 'm3e') : own.app === 'fly' ? sel.value : 'mini5pro';
+        // the take-off point marked here, when it is by this mission
+        const w = M.waypoints[0], near = takeoff && Math.hypot((takeoff[0] - w.lat) * 111320, (takeoff[1] - w.lon) * 111320 * Math.cos(w.lat * Math.PI / 180)) < 500;
+        missions.push({ name: f.name.replace(/\.(kmz|wpml|kml)$/i, ''), M, home: near ? takeoff.slice() : null });
+      }
+      await simulateMissions(missions, { droneKey, home: missions[0].home });
     } catch (err) { toast(`Could not read it: ${err.message}`); }
   });
 
