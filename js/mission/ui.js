@@ -19,6 +19,25 @@ const PRESETS = {
   oblique: { mPattern: 'oblique', mFront: 80, mSide: 70, mPitch: -60, mAlt: 60, mTrigger: 'waypoint', mHover: 1, mTerrain: 'off' },
   orbit: { mPattern: 'orbit', mFront: 85, mPitch: -90, mAlt: 40, mMargin: 15, mHover: 1, mTerrain: 'off' },
   hills: { mPattern: 'grid', mFront: 80, mSide: 70, mPitch: -90, mAlt: 80, mTrigger: 'waypoint', mHover: 0, mTerrain: 'online' },
+  // 3D models and splats: views from many heights and angles. A preset with flights sets them all.
+  // A building: a low orbit looking across at it, a higher one looking down (each a photo every 6–8°,
+  // the height no more than doubling), then a cross-hatch with the camera tilted for the roofs and
+  // what is round it. A wider area: an oblique cross-hatch (four directions) and a straight-down grid.
+  splat: {
+    mTerrain: 'off',
+    flights: [
+      { mPattern: 'orbit', mAlt: 25, mPitch: -30, mFront: 90, mMargin: 15, mHover: 1 },
+      { mPattern: 'orbit', mAlt: 45, mPitch: -50, mFront: 88, mMargin: 25, mHover: 1 },
+      { mPattern: 'oblique', mAlt: 60, mPitch: -60, mFront: 80, mSide: 70, mMargin: 10, mTrigger: 'waypoint', mHover: 1 },
+    ],
+  },
+  splatwide: {
+    mTerrain: 'off',
+    flights: [
+      { mPattern: 'oblique', mAlt: 60, mPitch: -45, mFront: 80, mSide: 70, mMargin: 10, mTrigger: 'waypoint', mHover: 1 },
+      { mPattern: 'grid', mAlt: 80, mPitch: -90, mFront: 80, mSide: 70, mMargin: 10, mTrigger: 'waypoint', mHover: 1 },
+    ],
+  },
 };
 
 export function initPlanner(map, L, { toast, getProject = () => null, log = () => {} }) {
@@ -69,10 +88,20 @@ export function initPlanner(map, L, { toast, getProject = () => null, log = () =
   $('mEnd').addEventListener('change', replan);
   $('mAlt').addEventListener('input', () => { $('mPreset').value = 'custom'; });
   $('mPreset').addEventListener('change', () => {
-    const P = PRESETS[$('mPreset').value];
+    const key = $('mPreset').value, P = PRESETS[key];
     if (!P) return;
-    for (const [k, v] of Object.entries(P)) $(k).value = v;
-    syncGsd(); terrainChanged(); replan();
+    const { flights: set, ...fieldsOf } = P;
+    for (const [k, v] of Object.entries(fieldsOf)) $(k).value = v;
+    if (set) {
+      // a preset of several flights: they replace the plan's flights (each from the one being edited)
+      const base = readFlight();
+      flights = set.map((f) => ({ ...base, ...Object.fromEntries(Object.entries(f).map(([k, v]) => [k, String(v)])), mPreset: key }));
+      cur = 0;
+      writeFlight(flights[0]);
+      fitRoute = true;
+      toast(`${flights.length} flights set up: ${flights.map(flightName).join(', then ')}. Tap one in the list below to change it.`);
+    }
+    syncGsd(); terrainChanged(); renderFlights(); replan();
   });
 
   // ---- following the ground ----

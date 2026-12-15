@@ -122,6 +122,12 @@ export function planFlights(area, flights, shared = {}) {
   const total = missions.reduce((a, m) => ({ time: a.time + m.time, distance: a.distance + m.distance, photos: a.photos + m.photos, waypoints: a.waypoints + m.waypoints }), { time: 0, distance: 0, photos: 0, waypoints: 0 });
   if (missions.length > 1) advice.push({ level: 'info', text: `Split into ${missions.length} missions (waypoint limit ${maxWp} / about ${Math.round(maxTime / 60)} min of flying each).` });
   if (many && F.some((f, k) => k && Math.abs(f.p.height - F[k - 1].p.height) >= 2)) advice.push({ level: 'info', text: 'Between flights at different heights the drone climbs before it moves on, or moves before it comes down, so it does not cut through what it was flying round.' });
+  // 3D models and splats: the photos of each flight must match the others', and orbits join up
+  // only when each is no more than twice as high as the one below it
+  const hs = F.filter((f) => f.orbitInfo).map((f) => f.p.height).sort((a, b) => a - b);
+  const gap = hs.findIndex((h, i) => i && h > 2 * hs[i - 1] + 1);
+  if (gap > 0) advice.push({ level: 'warn', text: `The orbits at ${Math.round(hs[gap - 1])} m and ${Math.round(hs[gap])} m are far apart: one more than twice as high as the other sees it too differently for the photos to join up. Add an orbit between them.` });
+  if (F.some((f) => f.pitch > -85)) advice.push({ level: 'info', text: 'For a 3D model or splats, set the camera by hand before you fly so every photo matches: fixed exposure (shutter 1/500 s or faster), fixed white balance, focus fixed (at infinity) and no zoom. Fly in even light (overcast, or the sun high) and fly all the flights in one go: shadows and light that change between photos show as blotches and floaters.' });
   const end = shared.end || 'goHome';
   // each flight's own numbers
   const perFlight = F.map((f, k) => {
@@ -253,6 +259,7 @@ function flightPlan(p, poly, toLL) {
   if (d.app === 'fly' && hover) advice.push({ level: 'info', text: 'The pause before each photo is a standard waypoint action; if your DJI Fly version ignores it, the drone still stops to shoot.' });
   if (orbit) {
     advice.push({ level: 'info', text: `Orbit of ${Math.round(orbitInfo.radius)} m radius, a photo every ${orbitInfo.step.toFixed(0)}° with the camera at ${pitch}° turned to the centre. Check nothing taller than the flight height is on the circle.` });
+    if (orbitInfo.step > 10.5) advice.push({ level: 'warn', text: `A photo every ${orbitInfo.step.toFixed(0)}° round: for a 3D model or splats take one every 5–10° (front overlap 85–90%), or the views are too far apart to match.` });
     if (orbitInfo.radius > 120) advice.push({ level: 'warn', text: 'Orbits suit a single building or structure: outline just that (the circle runs "Extend past area" metres outside it). For a large area, use a grid or an oblique double grid.' });
   }
   if (pattern === 'oblique') advice.push({ level: 'info', text: `Camera tilted to ${pitch}°: lines run ${Math.round(p.height * Math.tan((90 + pitch) * DEG))} m past the area so its edges are seen from all four sides. Good for 3D models; for a flat map, a grid at -90° is sharper.` });

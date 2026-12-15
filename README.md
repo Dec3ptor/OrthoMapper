@@ -626,7 +626,22 @@ template, make a layout from your `.qpt` (*Layout Manager → Create from templa
 **Plan a mission**
 
 Draw an area, pick the drone, and start from a preset (quick or detailed 2D map, trees and crops, 3D
-model of buildings, orbit of a structure, hilly site) or set it up yourself:
+model of buildings, orbit of a structure, hilly site, 3D model / splats of a building or of a wider
+area) or set it up yourself:
+
+- **3D model / splats presets** set up several flights at once (they replace the plan's flights), so
+  every part of the subject is seen from many heights and angles, each photo sharp and matching:
+  - *Of a building* (outline just the building): an orbit at 25 m with the camera at −30°, looking
+    across at the walls; an orbit at 45 m, a little wider, at −50°; then an oblique double grid at
+    60 m at −60° for the roofs and what is round it. Each orbit takes a photo every 6–8°, and each
+    height is no more than twice the one below so the views join up. For a taller building, raise
+    the orbits: the low one about level with its top, the next about 1.5–2× its height.
+  - *Of a wider area*: an oblique double grid at 60 m with the camera at −45° (each place seen from
+    four directions), then a straight-down grid at 80 m.
+  - Both stop at each photo with a 1 s pause, at 80–90% front and 70% side overlap. The planner warns
+    when orbits are more than twice as high as each other, or take a photo less often than every 10°,
+    and gives the camera settings that matter for splats: fixed exposure, white balance and focus,
+    even light, and all flights flown in one go.
 
 - **Flights**: a plan is one or more flights over the area, flown one after another in a single
   route, each with its own pattern, height, overlap, camera angle and speed: for example an orbit

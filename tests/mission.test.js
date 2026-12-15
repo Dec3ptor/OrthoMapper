@@ -224,3 +224,25 @@ test('a plan too big to make is refused before it is made, with how many photos 
   const k = Math.ceil(MAX_PLAN_PHOTOS / one.total.photos) + 1;
   assert.throws(() => planFlights(sq(0.012), Array.from({ length: k }, () => g), { drone: DRONES.mini5pro }), (e) => e.tooBig);
 });
+
+test('3D / splats flights: orbits a photo every 6–8°, heights that join up, and the camera advice', () => {
+  const house = [[51.5000, -0.1000], [51.5000, -0.09975], [51.50015, -0.09975], [51.50015, -0.1000]]; // ~17 × 17 m
+  const f = { trigger: 'waypoint', hover: 1, side: 0.7 };
+  const p = planFlights(house, [
+    { ...f, pattern: 'orbit', height: 25, pitch: -30, front: 0.9, margin: 15 },
+    { ...f, pattern: 'orbit', height: 45, pitch: -50, front: 0.88, margin: 25 },
+    { ...f, pattern: 'oblique', height: 60, pitch: -60, front: 0.8, margin: 10 },
+  ], { drone: DRONES.mini5pro, battery: 31 });
+  assert.deepEqual(p.flights.map((x) => x.pitch), [-30, -50, -60]);
+  for (const x of p.flights.slice(0, 2)) assert.ok(360 / x.photos <= 8, `a photo every ${360 / x.photos}°`);
+  assert.ok(p.flights[1].radius > p.flights[0].radius, 'the higher orbit is wider');
+  assert.equal(p.missions.length, 1, 'a house: one battery');
+  assert.ok(p.advice.some((a) => /fixed exposure/.test(a.text)), 'camera advice');
+  assert.ok(!p.advice.some((a) => /far apart|too far apart/.test(a.text)), 'nothing to warn of');
+  // orbits too far apart in height, or too few photos round: said
+  const q = planFlights(house, [{ ...f, pattern: 'orbit', height: 25, front: 0.7, margin: 15 }, { ...f, pattern: 'orbit', height: 70, front: 0.9, margin: 15 }], { drone: DRONES.mini5pro });
+  assert.ok(q.advice.some((a) => a.level === 'warn' && /25 m and 70 m are far apart/.test(a.text)));
+  assert.ok(q.advice.some((a) => a.level === 'warn' && /Flight 1.*every 18°/.test(a.text)));
+  // a straight-down grid alone: no 3D camera advice
+  assert.ok(!planFlights(house, [{ ...f, pattern: 'grid', height: 60, front: 0.8, pitch: -90, margin: 5 }], { drone: DRONES.mini5pro }).advice.some((a) => /fixed exposure/.test(a.text)));
+});
