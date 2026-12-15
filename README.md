@@ -865,6 +865,12 @@ Firefox give the best results: large photo sets need memory, and phones may run 
      route and the speed before flying.
   That DJI Fly's folder shows in the iPhone's Files app is from guides (not checked here on a phone);
   without it, an iPhone needs a Mac or PC (Finder / iTunes file sharing) to reach it.
+  With a **DJI RC 2** (DJI Fly runs on the controller), the file has to be copied onto the controller
+  over USB (MTP). Besides a computer, an iPhone on iOS 26 can do that itself over a USB-C cable with
+  an MTP app from the App Store (*MTP File Transfer*: browsing is free, copying a paid unlock):
+  open the RC 2's `Android/data/dji.go.v5/files/waypoint/<ID>/` and copy the sent file over the old
+  one. This is from the app's listing and the RC 2's known MTP layout; it has not been tried with an
+  RC 2 here. A web page cannot do it (iPhone browsers have no USB access).
 - **Limits and caveats**
   - DJI Fly is not a mapping app: missions are capped at around 200 waypoints, so the planner splits
     larger areas.
