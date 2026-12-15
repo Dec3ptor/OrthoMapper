@@ -54,7 +54,15 @@ export async function siteModel(project, { splat = null, onStatus = () => {}, pr
   const counts = { tree: 0, building: 0, object: 0 };
   for (const o of objects) counts[o.kind]++;
   /** The ground's height where the drone takes off (the map's heights); 0 (as the photos' flight) outside the map. */
-  const takeoffZ = (t) => { if (!t) return 0; const [x, y] = A.toXY(t[0], t[1]), a = O.at(x, y); return a ? a.ground : 0; };
+  // (or as measured with the drone: setCalibrated(fn(take-off) → height | null))
+  let calibrated = null;
+  const takeoffZ = (t) => {
+    if (!t) return 0;
+    const c = calibrated?.(t);
+    if (c != null) return c;
+    const [x, y] = A.toXY(t[0], t[1]), a = O.at(x, y);
+    return a ? a.ground : 0;
+  };
   return {
     name: site.name, objects, counts, coarse: false, kind: mesh?.nt ? 'model' : 'splats', used: G.used, floaters: G.floaters,
     source: `${from}${G.floaters > 50 ? ` (${G.floaters.toLocaleString('en')} stray points left out)` : ''}`,
@@ -65,6 +73,7 @@ export async function siteModel(project, { splat = null, onStatus = () => {}, pr
     objectAt: (lat, lon, rr = 2) => { const [x, y] = A.toXY(lat, lon), o = O.objectAt(x, y, rr); return o ? objects[o.id - 1] : null; },
     clearAt: (lat, lon, z, margin, groundMargin = margin) => { const [x, y] = A.toXY(lat, lon), c = O.clear(x, y, z, margin, groundMargin); return c ? { ...c, object: c.object ? objects[c.object.id - 1] : null } : null; },
     takeoffZ,
+    setCalibrated: (fn) => { calibrated = fn; },
     /** The spans of a path [[lat, lon, height above take-off]] too close to the site. */
     check(pathLL, margin, takeoff, groundMargin = margin) {
       const z0 = takeoffZ(takeoff);

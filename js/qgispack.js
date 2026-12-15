@@ -356,7 +356,7 @@ export async function buildQgisPackage(project, tools, { plan, base, onProgress 
   const vars = {
     project_title: f.title || base, site: f.site || '', client: f.client || '', drawing_no: f.drawing_no || '', revision: f.revision || '',
     drawn_by: f.drawn_by || '', checked_by: f.checked_by || '', date: f.date || new Date().toISOString().slice(0, 10),
-    heights: sd.abs ? `GCP heights (${f.datum || 'as surveyed'})` : 'Above the take-off point (no ground control)',
+    heights: sd.abs ? `GCP heights (${f.datum || 'as surveyed'})` : sd.seaRef ? `Above sea level, fitted to ${sd.seaRef.source}` : 'Above the take-off point (no ground control)',
     notes: [plan.notes, surveyNotes(project, sd)].filter(Boolean).join('\n'), grid_convergence: conv,
   };
   const projVars = Object.fromEntries(Object.entries(vars).filter(([k]) => k !== 'project_title'));

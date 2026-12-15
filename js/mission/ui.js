@@ -3,6 +3,7 @@
 import { DRONES, footprintAt, heightForGsd } from './drones.js';
 import { planFlights, PATTERNS, GROUND_CLEAR } from './planner.js';
 import { terrariumDem, geoTiffDem } from './terrain.js';
+import { lidarGround } from '../lidar.js';
 import { buildMissionKmz, readMissionKmz, areaKml, readAreaFile } from './wpml.js';
 import { download } from '../exports.js';
 
@@ -18,7 +19,7 @@ const PRESETS = {
   trees: { mPattern: 'grid', mFront: 85, mSide: 75, mPitch: -90, mAlt: 80, mTrigger: 'waypoint', mHover: 0 },
   oblique: { mPattern: 'oblique', mFront: 80, mSide: 70, mPitch: -60, mAlt: 60, mTrigger: 'waypoint', mHover: 1, mTerrain: 'off' },
   orbit: { mPattern: 'orbit', mFront: 85, mPitch: -90, mAlt: 40, mMargin: 15, mHover: 1, mTerrain: 'off' },
-  hills: { mPattern: 'grid', mFront: 80, mSide: 70, mPitch: -90, mAlt: 80, mTrigger: 'waypoint', mHover: 0, mTerrain: 'online' },
+  hills: { mPattern: 'grid', mFront: 80, mSide: 70, mPitch: -90, mAlt: 80, mTrigger: 'waypoint', mHover: 0, mTerrain: 'lidar' },
   // 3D models and splats: views from many heights and angles. A preset with flights sets them all.
   // A building: a low orbit looking across at it, a higher one looking down (each a photo every 6–8°,
   // the height no more than doubling), then a cross-hatch with the camera tilted for the roofs and
@@ -149,6 +150,8 @@ export function initPlanner(map, L, { toast, getProject = () => null, log = () =
     if (!s && src && SRC_NAME[src]) {
       s = spots.find((q) => q.src === src);
       if (!s) { s = { id: Date.now(), name: SRC_NAME[src], src }; spots.push(s); }
+      // (moved: a height measured for where it was no longer holds)
+      if (s.cal && Math.hypot((s.lat - ll[0]) * 111320, (s.lon - ll[1]) * 111320 * Math.cos((ll[0] * Math.PI) / 180)) > 1) delete s.cal;
       s.lat = ll[0]; s.lon = ll[1]; s.t = Date.now();
     }
     if (!s) return;
@@ -159,7 +162,7 @@ export function initPlanner(map, L, { toast, getProject = () => null, log = () =
   /** The ground's height at each spot, all from one source (the site model where it covers them all, else the elevation data). */
   function spotHeights() {
     // (the map's heights are from where the photo flight took off: that spot is 0 even off the map)
-    const inModel = (q) => siteM && siteM.at(q.lat, q.lon), zModel = (q) => inModel(q)?.ground ?? (q.src === 'photos' ? 0 : null);
+    const inModel = (q) => siteM && siteM.at(q.lat, q.lon), zModel = (q) => calZ(q) ?? inModel(q)?.ground ?? (q.src === 'photos' ? 0 : null);
     const model = { src: 'the site’s 3D model', z: zModel, slope: (q, r) => spread(q, r, (la, lo) => siteM.at(la, lo)?.ground) };
     if (siteM && spots.every((q) => zModel(q) != null)) return model;
     if (dem) return { src: `the elevation data (${dem.source})`, z: (q) => dem.at(q.lat, q.lon), slope: (q, r) => spread(q, r, (la, lo) => dem.at(la, lo)) };
@@ -189,6 +192,9 @@ export function initPlanner(map, L, { toast, getProject = () => null, log = () =
     const info = $('mTkInfo');
     if (!cur) { info.textContent = takeoff ? '' : 'No take-off point chosen: the simulator starts at the first waypoint.'; return; }
     let t = `<b>${esc(cur.name)}</b>: ${cur.lat.toFixed(6)}, ${cur.lon.toFixed(6)}${cur.acc ? ` (phone GPS, ±${Math.round(cur.acc)} m from ${cur.n || 1} reading${cur.n > 1 ? 's' : ''})` : ''}. `;
+    const cz = calZ(cur);
+    if (cz != null) t += `Its height was measured with the drone: <b>${signed(cz)}</b> in the map’s heights (level with the photo flight’s take-off is 0; from ${cur.cal.n} photo${cur.cal.n > 1 ? 's' : ''}${cur.cal.spread != null ? `, within ${cur.cal.spread.toFixed(2)} m of each other` : ''}). `;
+    else if (cur.cal) t += 'Its height was measured with the drone on another map. ';
     if (cur.src === 'photos') t += 'Where the first photo was taken; its height is the photo flight’s take-off height, which the map’s heights are measured from (the drone’s own log keeps where it actually took off). ';
     if (H) {
       const others = spots.filter((q) => q !== cur).map((q) => [q, H.z(q)]).filter(([, z]) => z != null && zc != null);
@@ -204,6 +210,9 @@ export function initPlanner(map, L, { toast, getProject = () => null, log = () =
     if (cur.acc > 10) t += 'The GPS fix was rough: try again in the open, away from buildings and trees. ';
     info.innerHTML = t;
   }
+  // a spot's take-off height measured with the drone (calibration photos), on this project's map
+  const frameKeyOf = (pr) => (pr?.ds?.frame ? `${pr.ds.frame.lat0.toFixed(7)},${pr.ds.frame.lon0.toFixed(7)}` : null);
+  function calZ(q) { const k = q?.cal && frameKeyOf(getProject()); return k && q.cal.frameKey === k ? q.cal.z : null; }
   function esc(s) { return String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]); }
   // the other saved spots on the map: small dots, tap one to take off there
   function drawSpots() {
@@ -223,6 +232,53 @@ export function initPlanner(map, L, { toast, getProject = () => null, log = () =
     const next = spots[spots.length - 1];
     if (next) setTakeoff([next.lat, next.lon], null, { id: next.id });
     else { spotId = null; takeoff = null; save(); showTakeoff(); replan(); renderSpots(); }
+  });
+  // ---- the take-off height measured with the drone: a calibration flight, then its photos (calib.js) ----
+  $('mTkCalFly').addEventListener('click', async () => {
+    const pr = getProject(), cur = spots.find((q) => q.id === spotId);
+    if (!cur) { toast('Choose the take-off point first (save it with GPS where you will stand).'); return; }
+    if (!pr?.recon || !pr.map || pr.scan) { toast('Open the project of the mapped site first (the Map tab): the photos are checked against its map.'); return; }
+    const { projectShots } = await import('./replayproject.js');
+    const { calibShots } = await import('./calib.js');
+    // over the map: the take-off spot itself when the photos' flight flew near it, else the nearest photo's spot
+    const ph = projectShots(pr), k = Math.cos((cur.lat * Math.PI) / 180);
+    const en = (la, lo) => [(lo - cur.lon) * 111320 * k, (la - cur.lat) * 111320], ll = (e, n) => [cur.lat + n / 111320, cur.lon + e / (111320 * k)];
+    let P = [0, 0], dmin = Infinity;
+    for (const q of ph) { const p = en(q.lat, q.lon), d = Math.hypot(p[0], p[1]); if (d < dmin) { dmin = d; P = p; } }
+    if (dmin < 25) P = [0, 0];
+    if (dmin > 500) { toast('This take-off point is far from the mapped site (over 500 m).'); return; }
+    const shots = calibShots([0, 0], P).map((q) => { const [lat, lon] = ll(q.e, q.n); return { lat, lon, height: q.height, heading: q.heading, pitch: q.pitch, dist: q.height }; });
+    const d = 12 / 111320, outline = [[-d, -d / k], [-d, d / k], [d, d / k], [d, -d / k]].map(([a, b]) => { const c = ll(P[0], P[1]); return [c[0] + a, c[1] + b]; });
+    addFlights([{ mPattern: 'shots', mTrigger: 'waypoint', mHover: 2, mAlt: 40, mPitch: -90, mSpeed: '', xShots: shots, xArea: outline, xName: `calibration from ${cur.name}` }]);
+    toast(`Calibration flight added: take off exactly at “${cur.name}”, fly it, then load its photos here.`);
+  });
+  $('mTkCalPhotos').addEventListener('change', async (e) => {
+    const files = [...e.target.files];
+    e.target.value = '';
+    if (!files.length) return;
+    const pr = getProject(), cur = spots.find((q) => q.id === spotId), info = $('mTkCalInfo');
+    if (!cur) { info.textContent = 'Choose the take-off point the photos were flown from first.'; return; }
+    if (!pr?.recon || !pr.map || pr.scan) { info.textContent = 'Open the project of the mapped site first (the Map tab): the photos are checked against its map.'; return; }
+    $('mTkCalBtn').classList.add('busy');
+    try {
+      const { takeoffFromPhotos } = await import('./calib.js');
+      const zGuess = siteM?.at(cur.lat, cur.lon)?.ground ?? 0;
+      const R = await takeoffFromPhotos(files, pr, { zGuess, onStatus: (t) => { info.textContent = t; } });
+      const lines = R.photos.map((p) => (p.fail ? `${esc(p.name)}: not used: ${esc(p.fail)}.`
+        : `${esc(p.name)}: take-off ${signed(p.z)} (from ${p.relAlt.toFixed(1)} m up; found ${Math.hypot(p.moved[0], p.moved[1]).toFixed(1)} m from its GPS position, ${p.n} points, ±${Math.max(0.01, p.sz).toFixed(2)} m)${R.best && !R.best.used.includes(p) ? ' — left out: too far from the others' : ''}.`));
+      const B = R.best;
+      if (!B) { info.innerHTML = `Could not measure it. ${lines.join('<br>')}`; return; }
+      const times = R.photos.filter((p) => p.time).map((p) => p.time);
+      const span = times.length > 1 ? (Math.max(...times) - Math.min(...times)) / 60000 : 0;
+      cur.cal = { z: B.z, spread: B.spread, n: B.n, frameKey: R.frameKey, t: Date.now() };
+      save(); renderSpots(); replan();
+      const head = `<b>${esc(cur.name)}: ${signed(B.z)}</b> in the map’s heights (0 = the photo flight’s take-off), from ${B.n} photo${B.n > 1 ? 's' : ''}${B.spread != null ? ` within ${B.spread.toFixed(2)} m of each other` : ''}. Saved with the spot: flights from it are worked out from this height.`;
+      const ag = R.agree, agTxt = ag ? ` This map’s own ${ag.n} photos stray ±${ag.sd.toFixed(2)} m from their barometer heights${ag.sd > 0.4 ? ' (its heights lean or bend a little): the measurement is only about that good here. Ground control points, or a map from a bigger grid flight, make both better' : ''}.` : '';
+      const warn = span > 30 ? ' <b>These photos span more than 30 minutes:</b> if they are from different flights (another take-off), load each flight’s photos on its own.' : '';
+      info.innerHTML = `${head}${agTxt}${warn}<br>${lines.join('<br>')}`;
+    } catch (err) {
+      info.textContent = `Could not measure it: ${err.message}`;
+    } finally { $('mTkCalBtn').classList.remove('busy'); }
   });
   // where the phone is: GPS readings for up to 20 s (done sooner once good), the best averaged
   let gpsWatch = null;
@@ -274,7 +330,7 @@ export function initPlanner(map, L, { toast, getProject = () => null, log = () =
   function retryTerrain() { if (!dem) demKey = ''; updateTerrain(); }
   const inside = (b, o) => b && o && b[0][0] >= o[0][0] && b[0][1] >= o[0][1] && b[1][0] <= o[1][0] && b[1][1] <= o[1][1];
   let demBoxLoaded = null;
-  const demWanted = () => ($('mTerrain').value === 'file' ? (demFile ? `file:${demFile.name}:${demFile.size}` : '') : 'online');
+  const demWanted = () => ($('mTerrain').value === 'file' ? (demFile ? `file:${demFile.name}:${demFile.size}` : '') : $('mTerrain').value);
   // heights are loaded when the source changes or the area grows past what was loaded
   const demStale = () => $('mTerrain').value !== 'off' && demBox() && !demBusy && !(demKey === demWanted() && inside(demBox(), demBoxLoaded));
   async function updateTerrain() {
@@ -292,7 +348,9 @@ export function initPlanner(map, L, { toast, getProject = () => null, log = () =
       // fetch a little more than needed so small edits do not reload
       const grow = (b, f) => { const dl = (b[1][0] - b[0][0]) * f, dn = (b[1][1] - b[0][1]) * f; return [[b[0][0] - dl, b[0][1] - dn], [b[1][0] + dl, b[1][1] + dn]]; };
       const want = grow(box, 0.25);
-      const d = mode === 'file' ? await geoTiffDem(demFile, want) : await terrariumDem(want);
+      const d = mode === 'file' ? await geoTiffDem(demFile, want)
+        : mode === 'lidar' ? await lidarGround(want, { onStatus: (t) => { if (mine === demBusy) info.textContent = t; } })
+        : await terrariumDem(want);
       if (mine !== demBusy) return;
       demBusy = null;
       dem = d; demKey = key; demBoxLoaded = want;
@@ -302,7 +360,7 @@ export function initPlanner(map, L, { toast, getProject = () => null, log = () =
       if (mine !== demBusy) return;
       demBusy = null;
       dem = null; demKey = key; demBoxLoaded = box; // do not retry on every edit; changing the source or moving H retries
-      info.textContent = mode === 'file' ? `Could not read the height map: ${err.message}` : `Could not load online heights (${err.message}). Check the connection, or load a height map file.`;
+      info.textContent = mode === 'file' ? `Could not read the height map: ${err.message}` : `Could not load online ${mode === 'lidar' ? 'lidar or elevation ' : ''}heights (${err.message}). Check the connection, or load a height map file.`;
     }
     replan();
   }
@@ -381,6 +439,8 @@ export function initPlanner(map, L, { toast, getProject = () => null, log = () =
         const M = await siteModel(pr, { splat: splatKey(), prefer: window.omSiteSource || 'model', onStatus: (t) => { info.textContent = t; } }); // (omSiteSource: for tests)
         if (!M) { info.textContent = 'This project has no map to read.'; return null; }
         M.project = pr; siteM = M;
+        // a take-off spot's height measured with the drone, where the drone takes off from one
+        M.setCalibrated?.((t) => { const q = spots.find((s) => Math.abs(s.lat - t[0]) < 1e-7 && Math.abs(s.lon - t[1]) < 1e-7); return q ? calZ(q) : null; });
         const c = M.counts, n = (k, one, many) => `${c[k]} ${c[k] === 1 ? one : many}`;
         info.innerHTML = `<b>${M.name}</b>: ${n('building', 'building', 'buildings')}, ${n('tree', 'tree', 'trees')} and ${n('object', 'other thing', 'other things')} over 2 m tall found in ${M.source} (every ${M.cell.toFixed(1)} m). ` +
           (M.kind === 'splats' ? 'The full 3D model, when made, gives crisper walls and roofs. ' : '') +
@@ -610,7 +670,7 @@ export function initPlanner(map, L, { toast, getProject = () => null, log = () =
       const { projectSite } = await import('./site.js');
       return projectSite(pr, { maxSide: Math.min(innerWidth, innerHeight) < 600 ? 2048 : 4096, near: bbox });
     };
-    const sim = await openSim({ missions, drones: DRONES, droneKey, home: home ? home.slice() : null, battery: +$('mBattery').value || drone().battery, toast, site, start });
+    const sim = await openSim({ missions, drones: DRONES, droneKey, home: home ? home.slice() : null, battery: +$('mBattery').value || drone().battery, toast, site, start, lidar: $('mTerrain').value === 'lidar' });
     if (sim) window.omSim = sim; // (for tests)
   }
   // every mission of the plan as the simulator reads it: the very KMZ each downloads as
@@ -708,7 +768,7 @@ export function initPlanner(map, L, { toast, getProject = () => null, log = () =
     };
     const hasSplats = !!Object.keys(pr.cache3d?.splats || {}).length;
     const sim = await openSim({
-      missions, drones: DRONES, droneKey, home: takeoff ? takeoff.slice() : null, battery: +$('mBattery').value || drone().battery, toast, site, start: 0,
+      missions, drones: DRONES, droneKey, home: takeoff ? takeoff.slice() : null, battery: +$('mBattery').value || drone().battery, toast, site, start: 0, lidar: $('mTerrain').value === 'lidar',
       mine: hasSplats ? 'splats' : pr.cache3d?.fullMesh || pr.cache3d?.mesh ? 'model' : 'map',
       onHome: (h) => { clearTimeout(timer); setTakeoff(h.slice(), 'map'); },
       planner: { model: M, margin, groundMargin, addFlights, addShot, undo, state: planState, describe: describeObj },

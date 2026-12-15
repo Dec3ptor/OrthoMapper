@@ -300,6 +300,11 @@
         <label class="field">Colour opacity <input type="range" id="anaOpacity" min="0.2" max="1" step="0.05" value="0.85"></label>
         <p id="anaNote" class="muted small"></p>
         <div class="row wrap"><span class="small muted">Download contours:</span><button id="btnContDxf" class="btn">DXF <small>CAD</small></button><button id="btnContGeo" class="btn">GeoJSON <small>GIS</small></button></div>
+        <h3>Check against lidar</h3>
+        <p class="muted small" id="lidNote">Compare this map’s heights with government lidar of the place, fetched online (Queensland, all of Australia at 5 m, the USA, the Netherlands, England): how far off and how tilted the map is, and the heights above sea level.</p>
+        <div class="row wrap"><button id="btnLidar" class="btn" type="button">Compare with online lidar</button></div>
+        <label class="check" id="lidUseRow" hidden><input type="checkbox" id="lidUse"> Show and export heights above sea level (lined up with the lidar)</label>
+        <p class="small" id="lidInfo"></p>
       </div>
 
       <details class="card" id="logCard">
@@ -395,6 +400,7 @@
         <label class="field">Height source
           <select id="mTerrain">
             <option value="off">Off: one height above take-off</option>
+            <option value="lidar">Online lidar where there is some (AU, US, NL, England), else online elevation</option>
             <option value="online">Online elevation (worldwide, bare earth)</option>
             <option value="file">My height map (GeoTIFF)</option>
           </select>
@@ -418,6 +424,13 @@
           <button id="mTkDel" class="btn" type="button">Remove</button>
         </div>
         <p class="small" id="mTkInfo"></p>
+        <h3>Measure its height with the drone</h3>
+        <p class="muted small">On a mapped site (open its project): add the calibration flight, fly it taking off exactly here, then load its photos. Each photo is found on the map, and the drone’s own height above take-off says how high this spot is in the map’s heights: as closely as the map’s own heights allow (it says how closely). One photo will do; three check each other.</p>
+        <div class="row wrap">
+          <button id="mTkCalFly" class="btn" type="button">Add a calibration flight</button>
+          <label class="btn" id="mTkCalBtn">Load its photos<input type="file" id="mTkCalPhotos" accept="image/jpeg,.jpg,.jpeg" multiple hidden></label>
+        </div>
+        <p class="small" id="mTkCalInfo"></p>
       </div>
       <div class="card" id="mSiteCard">
         <h2>Site model (3D)</h2>

@@ -7,6 +7,7 @@ import { simulate, replay, footprint, cameraAxes, rayGround, localFrame } from '
 import { siteFromFiles, fitOffset } from './site.js';
 import { splatsInFrame, splatLayer } from './simsplats.js';
 import { terrariumDem } from './terrain.js';
+import { lidarGround } from '../lidar.js';
 import { SURROUNDINGS, tileZoom, loadTiles } from '../scene3d.js';
 
 const D2R = Math.PI / 180, FOV = 50 * D2R;
@@ -334,7 +335,10 @@ export async function openSim(o) {
     const siteP = !mine && o.site ? Promise.resolve().then(() => o.site(bbox)).catch(() => null) : null;
     status('Getting the ground heights…');
     try {
-      const dem = await Promise.race([terrariumDem(bbox, undefined, { maxTiles: 16 }), new Promise((_, rej) => setTimeout(() => rej(new Error('timed out')), 25000))]);
+      // online lidar when the planner's height source is lidar (and there is some), else the tiles
+      const tiles = () => terrariumDem(bbox, undefined, { maxTiles: 16 });
+      if (o.lidar) status('Getting the ground heights (online lidar)…');
+      const dem = await Promise.race([o.lidar ? lidarGround(bbox, { maxPixels: 1.5e6, fallback: tiles }) : tiles(), new Promise((_, rej) => setTimeout(() => rej(new Error('timed out')), o.lidar ? 60000 : 25000))]);
       for (let j = 0; j < n; j++) for (let i = 0; i < n; i++) {
         const [la, lo] = frame.toLL(x0 + i * cell, y0 + j * cell);
         abs[j * n + i] = dem.at(la, lo) ?? NaN;

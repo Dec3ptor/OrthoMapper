@@ -140,8 +140,9 @@ export async function exportKMZ(project) {
 }
 
 /**
- * Elevation model in UTM metres as Float32 GeoTIFF: heights relative to the take-off point, or in the
- * height system of the ground control points when the map is placed on them.
+ * Elevation model in UTM metres as Float32 GeoTIFF: heights relative to the take-off point, in the
+ * height system of the ground control points when the map is placed on them, or above sea level
+ * when lined up with online lidar (Measure and analyse).
  */
 export async function exportDSM(project) {
   const r = project.recon, ds = project.ds;
@@ -150,6 +151,8 @@ export async function exportDSM(project) {
   const zone = utmZone(frame.lat0, frame.lon0), south = frame.lat0 < 0;
   const hf = heightFn(S);
   const abs = !!r.gcp?.transform;
+  // heights above sea level from a fit to online lidar, when switched on in Measure and analyse
+  const ref = !abs && project.heightRef?.on && project.heightRef.r === r ? project.heightRef : null;
   const ims = enabledImages(ds).filter((im) => im.aligned && im.footprint);
   const hull = convexHull(ims.flatMap((im) => im.footprint));
   // cut to the area to map, when one is drawn
@@ -175,7 +178,7 @@ export async function exportDSM(project) {
       if (!pointInPolygonXY(hull, e[0], e[1]) || !inArea(e[0], e[1])) continue;
       const z = hf(e[0], e[1]);
       // placed on ground control: heights in the GCPs' height system; else relative to take-off
-      t[y * 256 + x] = abs ? frame.toGeodetic(e[0], e[1], z)[2] : z;
+      t[y * 256 + x] = abs ? frame.toGeodetic(e[0], e[1], z)[2] : ref ? z + ref.a + ref.b * e[0] + ref.c * e[1] : z;
     }
     tiles.push(await deflateFloatTile(t, 256, 256));
   }
@@ -183,8 +186,8 @@ export async function exportDSM(project) {
     width: W, height: H, tile: 256, samples: 1, bits: 32, sampleFormat: 3, photometric: 1, predictor: 3,
     levels: [{ width: W, height: H, tiles }], geo: { epsg: utmEpsg(zone, south), x0: E0, y0: N1, res }, nodata: -9999, software: 'OrthoMapper',
   });
-  download(blob, `${baseName(project)}_dsm_utm${zone}${south ? 'S' : 'N'}_${abs ? 'gcp_heights' : 'rel_takeoff'}.tif`);
-  return { size: blob.size, res, zone, abs };
+  download(blob, `${baseName(project)}_dsm_utm${zone}${south ? 'S' : 'N'}_${abs ? 'gcp_heights' : ref ? `asl_${(ref.datum || 'lidar').toLowerCase()}_lidar_fit` : 'rel_takeoff'}.tif`);
+  return { size: blob.size, res, zone, abs, ref };
 }
 
 /** The dense surface as an elevation model: the measured heights, the drawing surface between them. */

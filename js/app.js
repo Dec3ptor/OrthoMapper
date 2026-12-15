@@ -38,7 +38,7 @@ L.control.scale({ imperial: false, maxWidth: 160 }).addTo(map);
 const logLines = [];
 const CRUMB = 'om.buildRunning', LOWMEM = 'om.lowMem', PROC = 'om.processing', PHOTOCAP = 'om.photoCap', SHORTEN = 'om.splatShorten'; // see crumbCheck
 // shown in each build's log and in the report after a crash, to tell which version of the app ran
-const APP_VERSION = '2026-12-15i';
+const APP_VERSION = '2026-12-15j';
 let project = newProject();
 let viewer3d = null; // the 3D view (set up further down)
 let preset = localStorage.getItem('om.preset') || 'high';
@@ -1453,7 +1453,7 @@ async function runExport(kind, say) {
   if (kind === 'geotiff') { const size = await X.exportGeoTIFF(project, (f) => { say(`Writing GeoTIFF… ${Math.round(f * 100)}%`); }); msg = `GeoTIFF ${fmt(size / 1048576, 1)} MB (EPSG:3857 with overviews).`; }
   if (kind === 'png') { const r = await X.exportPNG(project); msg = `PNG ${r.w}×${r.h} px (zoom ${r.z}) with world file.`; }
   if (kind === 'kmz') { const r = await X.exportKMZ(project); msg = `KMZ ${fmt(r.size / 1048576, 1)} MB (zoom ${r.z}).`; }
-  if (kind === 'dsm') { const r = await X.exportDSM(project); msg = `Elevation model ${fmt(r.res, 2)} m grid, UTM zone ${r.zone}; ${r.abs ? 'heights in the height system of your control points' : 'heights relative to take-off'}.`; }
+  if (kind === 'dsm') { const r = await X.exportDSM(project); msg = `Elevation model ${fmt(r.res, 2)} m grid, UTM zone ${r.zone}; ${r.abs ? 'heights in the height system of your control points' : r.ref ? `heights above sea level (${r.ref.datum}), lined up with ${r.ref.short}` : 'heights relative to take-off'}.`; }
   if (kind === 'las') {
     // full 3D's points when the 3D model is made that way
     const full = resolveMethod(project, $('meshMethod').value) === 'full';

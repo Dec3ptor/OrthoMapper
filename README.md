@@ -579,7 +579,20 @@ any of them, at a chosen interval or one picked to suit the site, with every fif
 saved as DXF (3D polylines, in the map's UTM zone or the GCPs' projection) or GeoJSON.
 
 Heights are relative to the take-off point, or in the GCPs' height system when the map uses GCPs.
-They come from the surface model. Built from the tie points (on the Brighton Beach test set at High,
+They come from the surface model.
+
+*Check against lidar* compares the map's heights with government airborne lidar of the place,
+fetched online where a public service lets a web page read it: Queensland (1 m, 0.5 m in places),
+the rest of Australia (Geoscience Australia's 5 m lidar mosaic, where it has some), the USA (USGS
+3DEP: 1 m where lidar was flown, 10 m elsewhere), the Netherlands (AHN, 0.5 m) and England
+(Environment Agency, 1 m; its server limits how often it is asked). The lidar is bare earth, so the map
+is compared on the open ground of each 8 m or so square (trees and roofs only make the map higher),
+and a plane is fitted through the differences, robustly: it says how high the take-off point is above
+sea level (in the lidar's datum: AHD, NAVD88, NAP or ODN), how much the map leans (the drone's GPS
+heights drift in a flight), and how closely the two agree after that. *Show and export heights above
+sea level* then adds that plane to the map's heights everywhere they are shown or saved (points,
+profiles, contours, the elevation model GeoTIFF, survey plans, QGIS). Without lidar for the place it
+says so; with ground control the map already has its heights. Built from the tie points (on the Brighton Beach test set at High,
 about 8,600 points on a 3.2 m grid), it shows mounds, banks, buildings and slopes, but not small
 things such as kerbs, pipes and posts; with a dense point cloud those show too, down to a few cells
 across. Standard smooths the tie-point surface more, and Draft treats the ground as flat, so without a
@@ -667,8 +680,11 @@ area) or set it up yourself:
 - **Height** (or a target ground resolution), overlap, line direction and speed.
 - **Taking photos**: stop at each photo (sharpest, and no rolling-shutter skew), with an optional pause
   before each one so the drone settles; or fly through and shoot every N metres or seconds.
-- **Follow the ground**: heights from online elevation (worldwide, bare earth) or your own GeoTIFF
-  height map. Each waypoint is set to the chosen height above the ground under it, measured from a
+- **Follow the ground**: heights from online lidar where a government publishes it (Queensland,
+  Australia, the USA, the Netherlands, England: the same services as *Check against lidar*, about 1 m
+  apart, with the elevation tiles for any part they do not cover, lined up with the lidar), online
+  elevation (worldwide, bare earth, 3–30 m) or your own GeoTIFF height map. The *Hills* preset uses
+  the lidar, and the 3D simulator uses it for its ground when it is chosen. Each waypoint is set to the chosen height above the ground under it, measured from a
   take-off point you place on the map. Flying lines get extra waypoints where the ground bends.
 
 The planner shows lines, photo count, flying time, heights, motion-blur and interval checks, and
@@ -743,6 +759,20 @@ several at once.
   how much higher or lower the ground is at each spot than at the one chosen — how much the flight
   would move if you took off there instead — and how much the ground varies within the GPS's error
   around the spot chosen.
+- **Measure a take-off spot's height with the drone.** The phone cannot measure height well enough
+  and a web page cannot read its barometer, but the drone's barometer can: every DJI photo records
+  its height above where the drone took off (RelativeAltitude). *Add a calibration flight* (with the
+  mapped site's project open) adds a short flight of three photos from the chosen spot over the map
+  (straight down from 40 m and 25 m, and from 30 m looking back at the same point). Fly it taking off
+  exactly at the spot, then *Load its photos*. For each photo the app draws the map (the ortho on the
+  height map) as the camera would have seen it from where the photo's GPS and gimbal angles say it was,
+  finds the photo's corners in that drawing, and solves where the camera really was, coarse to fine;
+  the spot's height in the map's heights is the camera's height minus its RelativeAltitude. It shows
+  each photo's answer and how far apart they are, and how far the map's own photos stray from their
+  barometer heights: the measurement is as good as the map's heights (on the 8-photo test map, a photo
+  also used for the map gave +0.30 m against the map's own +0.20 m; the map itself strays ±0.8 m).
+  Photos from any flight from that spot will do, one is enough. The height is saved with the spot
+  and used for its flights (the route check, the 3D site); moving the spot drops it.
 - **Plan in 3D** opens the simulator on the site (its splats, else its 3D model or map; its heights
   there the site model's, so what you tap, the rings and *above ground* agree) from the
   take-off point (at first where the photo flight started; *Set take-off point*, or *Move take-off*

@@ -64,18 +64,21 @@ export function initTools({ L, map, getProject, fmt, esc, toast, report, beforeO
     const p = getProject(), r = p?.recon;
     if (!r?.surface || !p.ds?.frame || !p.map) return null;
     const S = projectDSM(p) || r.dense?.surface || r.surface;
-    if (H && H.r === r && H.S === S) return H;
+    // heights above sea level from a fit to online lidar, when switched on (and no ground control)
+    const ref = !r.gcp?.transform && p.heightRef?.on && p.heightRef.r === r ? p.heightRef : null;
+    if (H && H.r === r && H.S === S && H.ref === ref) return H;
     const f = p.ds.frame, frame = new LocalFrame(f.lat0, f.lon0, f.h0);
     const hz = heightFn(S), abs = !!r.gcp?.transform;
     // with ground control, heights in the GCPs' system (the local frame's up, plus the earth's curve)
-    const disp = abs ? (E, N, z) => f.h0 + z + (E * E + N * N) / (2 * R_EARTH) : (E, N, z) => z;
+    const disp = abs ? (E, N, z) => f.h0 + z + (E * E + N * N) / (2 * R_EARTH)
+      : ref ? (E, N, z) => z + ref.a + ref.b * E + ref.c * N : (E, N, z) => z;
     const cov = r.coverage ? heightFn(r.coverage) : null;
     const zone = utmZone(f.lat0, f.lon0), south = f.lat0 < 0;
     let grid = { epsg: utmEpsg(zone, south), name: `WGS 84 / UTM ${zone}${south ? 'S' : 'N'}`, fwd: (lat, lon) => { const u = toUTM(lat, lon, zone, south); return [u.e, u.n]; }, inv: (x, y) => fromUTM(x, y, zone, south) };
     const gp = p.gcps?.length && p.gcpCrs ? projectionFor(p.gcpCrs.epsg) : null;
     if (gp && !gp.geographic) grid = { epsg: p.gcpCrs.epsg, name: gp.name, fwd: gp.fwd, inv: (x, y) => invert(gp.fwd, x, y, [f.lat0, f.lon0]) };
     H = {
-      r, p, frame, S, hz, abs, disp, grid,
+      r, p, frame, S, hz, abs, disp, grid, ref, sea: abs || !!ref,
       hf: (E, N) => disp(E, N, hz(E, N)),
       inside: (E, N) => !cov || cov(E, N) >= 0.5,
       kind: S.plane ? 'plane' : S.fromModel ? 'model' : S.mode === 'terrain' ? 'terrain' : S.mode === 'dense' ? 'dense' : 'surface',
@@ -86,7 +89,8 @@ export function initTools({ L, map, getProject, fmt, esc, toast, report, beforeO
   const toEN = (ll) => { const e = H.frame.toENU(ll[0], ll[1], H.frame.h0); return [e[0], e[1]]; };
   const toLL = (E, N) => { const g = H.frame.toGeodetic(E, N, 0); return [g[0], g[1]]; };
   const S_filled = (S) => (S.filled > 0.02 ? `, the map’s own heights where the model has no surface (${fmt(100 * S.filled, 0)}% of it)` : '');
-  const heightName = () => (H.abs ? 'height (GCP heights)' : 'height above take-off');
+  const heightName = () => (H.abs ? 'height (GCP heights)' : H.ref ? 'height above sea level (lidar fit)' : 'height above take-off');
+  const heightsIn = () => (H.abs ? 'GCP height system' : H.ref ? `metres above sea level (fitted to ${H.ref.short})` : 'metres above the take-off point');
   function heightNote() {
     const pts = H.r.points?.n;
     const what = H.kind === 'plane'
@@ -98,7 +102,7 @@ export function initTools({ L, map, getProject, fmt, esc, toast, report, beforeO
         : H.kind === 'dense'
           ? `Heights come from the dense point cloud (${fmt(H.r.dense?.n || 0)} points on a ${fmt(100 * H.cell, 1)} cm grid), filled in smoothly where the photos could not measure them (water, deep shadow, some tree crowns).`
           : `Heights come from ${pts ? fmt(pts) + ' ' : ''}tie points on a ${fmt(H.cell, H.cell < 1 ? 2 : 1)} m grid: shapes wider than about ${fmt(Math.max(1, 2 * H.cell), 0)} m show; smaller things (kerbs, pipes, posts) do not.`;
-    return `${what} ${H.abs ? 'Heights are in the GCPs’ height system.' : 'Heights are above the take-off point (no ground control).'}`;
+    return `${what} ${H.abs ? 'Heights are in the GCPs’ height system.' : H.ref ? `Heights are above sea level: the map’s heights lined up with ${H.ref.short} (typically within ${fmt(H.ref.spread, 2)} m).` : 'Heights are above the take-off point (no ground control).'}`;
   }
   /** Statistics of the height grid inside the map, slope and shading grids (once per build). */
   function gridStats() {
@@ -610,7 +614,7 @@ export function initTools({ L, map, getProject, fmt, esc, toast, report, beforeO
     }
     return rows;
   }
-  const geoCols = () => ['latitude', 'longitude', `easting_epsg${H.grid.epsg}`, `northing_epsg${H.grid.epsg}`, H.abs ? 'height_gcp_m' : 'height_above_takeoff_m'];
+  const geoCols = () => ['latitude', 'longitude', `easting_epsg${H.grid.epsg}`, `northing_epsg${H.grid.epsg}`, H.abs ? 'height_gcp_m' : H.ref ? 'height_asl_lidar_fit_m' : 'height_above_takeoff_m'];
   function profileCSV(m) { return M.toCSV(['distance_m', ...geoCols()], sampleRows(m.res.P)); }
   function sectionsCSV(m) {
     const rows = [];
@@ -649,7 +653,7 @@ export function initTools({ L, map, getProject, fmt, esc, toast, report, beforeO
         feats.push({ type: 'Feature', properties: { name: `${m.name}: ${s.label}`, kind: m.type === 'area' ? 'transect' : 'cross-section', of: m.name, ...(s.chainage != null ? { chainage_m: +s.chainage.toFixed(3) } : {}) }, geometry: { type: 'LineString', coordinates: [s.a, s.b].map((q) => h3(toLL(...q))) } });
       }
     }
-    return JSON.stringify({ type: 'FeatureCollection', name: 'measurements', heights: flat ? 'none (Draft build)' : H.abs ? 'GCP height system' : 'metres above the take-off point', features: feats }, null, 1);
+    return JSON.stringify({ type: 'FeatureCollection', name: 'measurements', heights: flat ? 'none (Draft build)' : heightsIn(), features: feats }, null, 1);
   }
   /** HTML for the report: a table of the measurements and each profile's chart. */
   function reportHTML() {
@@ -726,13 +730,13 @@ export function initTools({ L, map, getProject, fmt, esc, toast, report, beforeO
       return { name: x.name, check: !!x.check, xy: [gx, gy], h: +x.h, marks: x.marks?.size || 0, err: q?.d || null };
     });
     // photo positions as aligned
-    const photos = p.ds.images.filter((im) => im.enabled !== false && !im.outside && im.C).map((im) => ({ name: im.name, xy: toG(im.C[0], im.C[1]), z: H.abs ? H.disp(im.C[0], im.C[1], im.C[2]) : im.C[2], aligned: !!im.aligned, time: im.meta?.time ?? null, reproj: im.reproj ?? null, gpsShift: im.gpsShift ?? null }));
+    const photos = p.ds.images.filter((im) => im.enabled !== false && !im.outside && im.C).map((im) => ({ name: im.name, xy: toG(im.C[0], im.C[1]), z: H.sea ? H.disp(im.C[0], im.C[1], im.C[2]) : im.C[2], aligned: !!im.aligned, time: im.meta?.time ?? null, reproj: im.reproj ?? null, gpsShift: im.gpsShift ?? null }));
     // the map's edge: where the coverage mask crosses one half
     let outline = [];
     if (r.coverage) outline = M.contourLines(r.coverage, [0.5])[0].lines.filter((l) => l.closed && l.pts.length > 3).map((l) => l.pts.map(([E, N]) => toG(E, N)));
     const step = flat ? 0 : contourStepValue() || M.contourInterval(st.zmin, st.zmax);
     return {
-      grid: g, flat, kind: H.kind, abs: H.abs, heightName: heightName(), heightNote: heightNote(), stats: st, cell: H.cell,
+      grid: g, flat, kind: H.kind, abs: H.abs, seaRef: H.ref ? { source: H.ref.source, spread: H.ref.spread } : null, heightName: heightName(), heightNote: heightNote(), stats: st, cell: H.cell,
       toG, fromG, hf: (E, N) => H.hf(E, N), inside: H.inside, slopeF: H.slopeF, shadeF: H.shadeF,
       measures, gcps, photos, outline, colourBy, opacity, contourStep: step, contourAuto: !contourStepValue(),
       contours: (st2 = step) => (flat || !st2 ? [] : contourSets(st2).map((c) => ({ level: c.level, major: isMajor(c.level, st2), lines: c.lines.map((l) => ({ closed: l.closed, pts: l.pts.map(([E, N]) => toG(E, N)) })) }))),
@@ -989,7 +993,7 @@ export function initTools({ L, map, getProject, fmt, esc, toast, report, beforeO
         if (l.closed) c.push(c[0]);
         feats.push({ type: 'Feature', properties: { height_m: s.level, major: major(s.level) }, geometry: { type: 'LineString', coordinates: c } });
       }
-      download(new Blob([JSON.stringify({ type: 'FeatureCollection', name: 'contours', heights: H.abs ? 'GCP height system' : 'metres above the take-off point', features: feats })], { type: 'application/geo+json' }), `${name}.geojson`);
+      download(new Blob([JSON.stringify({ type: 'FeatureCollection', name: 'contours', heights: heightsIn(), features: feats })], { type: 'application/geo+json' }), `${name}.geojson`);
     }
     toast(`${fmt(n)} contour lines every ${fmt(step, step < 1 ? 2 : 1)} m${fmtOut === 'dxf' ? ` (${H.grid.name})` : ''}.`);
   }
@@ -999,6 +1003,54 @@ export function initTools({ L, map, getProject, fmt, esc, toast, report, beforeO
   $('anaOpacity')?.addEventListener('input', (e) => { opacity = +e.target.value; colourLayer?.setOpacity(opacity); });
   $('btnContDxf')?.addEventListener('click', () => { try { contourFiles('dxf'); } catch (e) { report(e); } });
   $('btnContGeo')?.addEventListener('click', () => { try { contourFiles('geojson'); } catch (e) { report(e); } });
+
+  // ---------------- heights against online lidar ----------------
+  let lidBusy = false;
+  async function compareLidar() {
+    const p = getProject();
+    H = null;
+    const h = ctx(), info = $('lidInfo');
+    if (!h || lidBusy) return;
+    if (h.kind === 'plane' || !h.S.w) { info.textContent = 'This Draft map has no heights to compare (it treats the ground as flat): build at Standard or above.'; return; }
+    const S = h.S, box = [S.x0, S.y0, S.x0 + (S.w - 1) * S.cell, S.y0 + (S.h - 1) * S.cell];
+    const ll = [[box[0], box[1]], [box[2], box[1]], [box[0], box[3]], [box[2], box[3]]].map(([E, N]) => toLL(E, N));
+    const bbox = [[Math.min(...ll.map((q) => q[0])), Math.min(...ll.map((q) => q[1]))], [Math.max(...ll.map((q) => q[0])), Math.max(...ll.map((q) => q[1]))]];
+    lidBusy = true;
+    $('btnLidar').disabled = true;
+    info.textContent = 'Looking for online lidar…';
+    try {
+      const [{ lidarGround }, { lidarFit, bearingWord }] = await Promise.all([import('./lidar.js'), import('./lidarfit.js')]);
+      const lid = await lidarGround(bbox, { fallback: null, onStatus: (t) => { info.textContent = t; } });
+      info.textContent = 'Lining the heights up…';
+      await new Promise((res) => setTimeout(res, 0));
+      const fit = lidarFit({ mapAt: h.hz, lidarAt: (E, N) => { const q = toLL(E, N); return lid.at(q[0], q[1]); }, box, inside: h.inside });
+      if (!fit) throw new Error(`too little of the map overlaps the ${lid.short}`);
+      p.heightRef = { r: h.r, a: fit.a, b: fit.b, c: fit.c, spread: fit.spread, p90: fit.p90, short: lid.short, source: lid.source, datum: lid.datum, fit, on: !h.abs && $('lidUse').checked };
+      const lines = [
+        `Compared with ${esc(lid.source)} at ${fmt(fit.n)} places (${fmt(fit.block, 0)} m squares, using the open ground in each).`,
+        h.abs ? `With ground control, the map’s heights are ${fmt(Math.abs(fit.a), 2)} m ${fit.a > 0 ? 'below' : 'above'} the lidar’s (${esc(lid.datum)}) on average.`
+          : `The take-off point (the map’s 0 m) is <b>${fmt(fit.a, 2)} m above sea level</b> (${esc(lid.datum)}), by the lidar.`,
+        fit.tiltFitted ? `Tilt: ${fmt(fit.tilt, 2)} m per 100 m${fit.tilt >= 0.05 ? `, the map lower towards the ${bearingWord(fit.towards)} than the lidar (usually the drone’s GPS heights drifting during the flight)` : ' (none to speak of)'}.`
+          : 'Tilt: not measured (the map is less than about 60 m across).',
+        `Then the map and the lidar differ by ±${fmt(fit.spread, 2)} m typically, and by up to ±${fmt(fit.p90, 2)} m at 9 places in 10.` +
+          (fit.p90 > 0.5 ? ' Larger differences are where the map’s heights are off (or the ground has changed since the lidar was flown).' : ''),
+      ];
+      info.innerHTML = lines.join('<br>');
+      $('lidUseRow').hidden = !!h.abs;
+    } catch (e) {
+      info.textContent = `Could not compare: ${e.message}.`;
+    } finally {
+      lidBusy = false;
+      $('btnLidar').disabled = false;
+    }
+  }
+  $('btnLidar')?.addEventListener('click', () => compareLidar().catch(report));
+  $('lidUse')?.addEventListener('change', (e) => {
+    const p = getProject();
+    if (!p?.heightRef) return;
+    p.heightRef.on = e.target.checked;
+    refresh();
+  });
 
   // ---------------- life cycle ----------------
   /** After a build (or when switching back to the map tab): heights from the new build. */
@@ -1019,6 +1071,13 @@ export function initTools({ L, map, getProject, fmt, esc, toast, report, beforeO
     if (p) p.measureReport = reportHTML;
     const card = $('cardTools');
     if (card) card.hidden = !ok;
+    // the lidar comparison belongs to the build it was made for
+    const ref = p?.heightRef && p.heightRef.r === p.recon ? p.heightRef : null;
+    if ($('lidUseRow')) {
+      $('lidUseRow').hidden = !ref || !!p.recon?.gcp?.transform;
+      $('lidUse').checked = !!ref?.on;
+      if (!ref) $('lidInfo').textContent = '';
+    }
   }
   function setEnabled(on) { enabled = on; if (!on) close(); refresh(); }
 
