@@ -443,3 +443,120 @@ export function rayGround(o, d, ground, maxDist = 400) {
   }
   return [o[0] + d[0] * maxDist, o[1] + d[1] * maxDist, o[2] + d[2] * maxDist, false];
 }
+
+// ---------------- a flight as it was flown, from its photos ----------------
+
+/**
+ * The flights in a set of photos, each as a mission the simulator replays (simulate does not fly it:
+ * see replay). shots: [{ t (ms, the photo's time, or null), lat, lon, z (m above the take-off point),
+ * yaw, pitch (the camera's, degrees), name }]. Photos more than gap ms apart start another flight (a
+ * new battery). Returns [{ name, M }], M: { flown: true, shots, waypoints, groups: [], config: {} }.
+ */
+export function flownMissions(shots, { gap = 180000, name = 'Flight' } = {}) {
+  const S = shots.filter((s) => Number.isFinite(s.lat) && Number.isFinite(s.lon) && Number.isFinite(s.z));
+  const timed = S.filter((s) => Number.isFinite(s.t)).length > S.length * 0.8;
+  if (timed) S.sort((a, b) => (a.t ?? 0) - (b.t ?? 0));
+  const runs = [];
+  for (const s of S) {
+    const last = runs[runs.length - 1], prev = last?.[last.length - 1];
+    if (!last || (timed && Number.isFinite(s.t) && Number.isFinite(prev.t) && s.t - prev.t > gap)) runs.push([s]);
+    else last.push(s);
+  }
+  return runs.filter((r) => r.length).map((r, k) => ({
+    name: runs.length > 1 ? `${name} ${k + 1}` : name,
+    M: {
+      flown: true, timed, shots: r, groups: [], config: {}, heightMode: 'relativeToStartPoint',
+      waypoints: r.map((s, i) => ({ index: i, lat: s.lat, lon: s.lon, height: s.z, headingMode: 'flown', pitch: s.pitch, group: `${Math.round(s.pitch / 15)}|${Math.round(s.z / 10)}` })),
+    },
+  }));
+}
+
+/**
+ * Replay a flown mission (flownMissions): straight from photo to photo in the time between them (a
+ * steady speed; photos without times: at 5 m/s with a 2 s stop), the camera turning between their
+ * angles. Before the first photo it takes off where it is told (opts.home, default under the first
+ * photo) and flies there; after the last it flies home and lands: those two are guessed, the photos
+ * do not say. opts as simulate's, and dz: added to every photo's height (where the ground it was
+ * measured from sits in this frame). Returns what simulate does.
+ */
+export function replay(M, opts = {}) {
+  const drone = opts.drone || { maxSpeed: 12, battery: 25 };
+  const sh = M.shots;
+  if (!sh?.length) throw new Error('The flight has no photos with positions.');
+  const home = opts.home || [sh[0].lat, sh[0].lon];
+  const frame = opts.frame || localFrame(home[0], home[1]);
+  const ground = opts.ground || (() => 0), dz = opts.dz || 0;
+  const [hx, hy] = frame.toXY(home[0], home[1]);
+  const g0 = ground(hx, hy) || 0;
+  const W = M.waypoints.map((w, i) => { const [x, y] = frame.toXY(w.lat, w.lon); return { ...w, i, x, y, z: sh[i].z + dz }; });
+  const segs = [], photos = [], phases = [];
+  let t = 0, s = 0, P = [hx, hy, 0], yaw = sh[0].yaw ?? 0, pitch = 0, phase = '', wpAt = -1;
+  const startPhase = (name) => { if (phases.length) phases[phases.length - 1].t1 = t; phases.push({ name, t0: t, t1: t }); phase = name; };
+  const push = (g) => { g.t0 = t; g.s0 = s; g.phase = phase; g.wp = wpAt; segs.push(g); t += g.dur; s += g.len; };
+  // a straight move to Q in dur seconds (or at speed v), turning to yaw1 and tilting to pitch1 on the way
+  const move = (Q, { dur = null, v = 8, yaw1 = yaw, pitch1 = pitch } = {}) => {
+    const len = Math.hypot(Q[0] - P[0], Q[1] - P[1], Q[2] - P[2]);
+    const d = Math.max(1e-3, dur ?? len / v), sp = len / d;
+    const prof = len > 1e-6 ? { L: len, v0: sp, v1: sp, vp: sp, a: 1, tA: 0, tC: d, tD: 0, dA: 0, dur: d } : null;
+    push({ a: P.slice(), b: Q.slice(), len: prof ? len : 0, prof, dur: d, yaw0: yaw, yaw1, yawT: d, dir: 0, p0: pitch, p1: pitch1, pT: d });
+    P = Q.slice(); yaw = ((yaw1 % 360) + 360) % 360; pitch = pitch1;
+  };
+  const climb = 4, sink = 3, transit = Math.min(10, drone.maxSpeed ?? 10);
+  startPhase('Take-off');
+  if (W[0].z > 0.5) move([hx, hy, W[0].z], { v: climb });
+  startPhase('To the first photo');
+  move([W[0].x, W[0].y, W[0].z], { v: transit, yaw1: sh[0].yaw ?? yaw, pitch1: sh[0].pitch ?? -90 });
+  startPhase('Mission');
+  const missionStart = t;
+  let longest = 0;
+  for (let i = 0; i < W.length; i++) {
+    wpAt = i;
+    if (i) {
+      const a = sh[i - 1], b = sh[i];
+      const len = Math.hypot(W[i].x - P[0], W[i].y - P[1], W[i].z - P[2]);
+      let dur = M.timed && Number.isFinite(a.t) && Number.isFinite(b.t) ? (b.t - a.t) / 1000 : len / 5 + 2;
+      if (!(dur > 0.05)) dur = Math.max(0.3, len / Math.max(1, drone.maxSpeed ?? 12));
+      longest = Math.max(longest, dur);
+      wpAt = i - 1;
+      move([W[i].x, W[i].y, W[i].z], { dur, yaw1: b.yaw ?? yaw, pitch1: b.pitch ?? pitch });
+      wpAt = i;
+    }
+    photos.push({ t, x: P[0], y: P[1], z: P[2], yaw, pitch, wp: i, kind: 'waypoint', name: sh[i].name });
+  }
+  const missionEnd = t;
+  startPhase('Return home');
+  wpAt = -1;
+  move([hx, hy, P[2]], { v: transit });
+  startPhase('Landing');
+  if (P[2] > 0.3) move([hx, hy, 0], { v: sink });
+  phases[phases.length - 1].t1 = t;
+
+  const path = [segs[0].a];
+  for (const g of segs) if (g.len > 0) path.push(g.b);
+  const aglAt = (x, y, z) => z - ((ground(x, y) ?? g0) - g0);
+  let minAgl = Infinity, minAglAt = null, maxAgl = 0, maxDist = 0, maxH = 0, maxV = 0;
+  for (const g of segs) {
+    if (g.len <= 0) continue;
+    if (g.phase === 'Mission') maxV = Math.max(maxV, g.prof.vp);
+    const n = Math.max(1, Math.ceil(g.len / 2));
+    for (let k = 0; k <= n; k++) {
+      const f = k / n, x = g.a[0] + (g.b[0] - g.a[0]) * f, y = g.a[1] + (g.b[1] - g.a[1]) * f, z = g.a[2] + (g.b[2] - g.a[2]) * f;
+      maxDist = Math.max(maxDist, Math.hypot(x - hx, y - hy)); maxH = Math.max(maxH, z);
+      if (g.phase !== 'Mission') continue;
+      const h = aglAt(x, y, z);
+      if (h < minAgl) { minAgl = h; minAglAt = [x, y, z]; }
+      maxAgl = Math.max(maxAgl, h);
+    }
+  }
+  const battery = opts.battery ?? drone.battery ?? 25;
+  const stats = {
+    duration: t, missionTime: missionEnd - missionStart, distance: s, photos: photos.length, waypoints: W.length,
+    minAgl: Number.isFinite(minAgl) ? minAgl : null, minAglAt, maxAgl, maxDist, maxHeight: maxH, maxSpeed: maxV,
+    battery, batteryUsed: t / (battery * 60), landsAt: 'home', endNote: null, video: [], flown: true,
+  };
+  const mm = (x) => { const r = Math.round(x); return `${Math.floor(r / 60)}:${String(r % 60).padStart(2, '0')}`; };
+  const warnings = [{ level: 'info', text: `The flight as flown, from its ${photos.length} photos${M.timed ? ` (${mm(missionEnd - missionStart)} from the first to the last)` : ' (they have no times: paced at 5 m/s)'}. The take-off, the way to the first photo, and the way home are guessed: the photos do not show them.` }];
+  if (longest > 60) warnings.push({ level: 'info', text: `One gap between photos is ${mm(longest)}: the drone is shown moving slowly through it (it may have hovered, or flown elsewhere).` });
+  if (stats.minAgl != null && stats.minAgl < 0) warnings.push({ level: 'warn', text: `Some photos are shown ${Math.round(-stats.minAgl)} m below the ground there: the photos' heights and the ground's do not quite agree.` });
+  return { frame, home: [hx, hy], segs, photos, path, waypoints: W, phases, stats, warnings, at: (tt) => poseAt(segs, tt) };
+}

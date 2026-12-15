@@ -687,14 +687,26 @@ several at once.
   planner's colours (each run of waypoints at one height and camera angle its own colour; climbs,
   take-off and the way home in grey), with a thin line down from each waypoint to the ground.
 - **Your own map as the ground.** Where this project's map covers the flight, the simulator uses
-  it (*Options*, *Your map*: *Off*, *Map* or *3D model*): the map's picture on its own surface,
-  with the satellite pictures and elevation tiles around it. *3D model* shows the full 3D model
-  instead, when one has been made. *Open a GeoTIFF…* takes a map from anywhere (an ortho, a DSM or
+  it (*Options*, *Your map*: *Off*, *Map*, *3D model* or *Splats*): the map's picture on its own
+  surface, with the satellite pictures and elevation tiles around it. *3D model* shows the full 3D
+  model instead, when one has been made, and *Splats* the Gaussian splats (those last shown in the
+  3D view, else the largest made), in the main view and in the drone's camera view. *Open a GeoTIFF…* takes a map from anywhere (an ortho, a DSM or
   DTM, or one of each, in WGS84, Web Mercator or UTM). The map's heights can be in any height
   system: they are lined up with the elevation tiles where both have ground (by the open ground,
   not the trees), and *Notes* says how well they agree. Over your map the height above ground
   counts trees and roofs, when its surface has them (a dense point cloud, or a DSM file); the tie
-  points' surface alone is too coarse for that. Splats are not shown in the simulator.
+  points' surface alone is too coarse for that.
+- **Replay the flight that took the photos.** *✈ Replay the flight* (under the map's results), or
+  *✈ Flight* in the 3D view, opens the simulator on the flight the photos were taken on, over what
+  was made from them: the map, the full 3D model, or the splats (from the 3D view, what it was
+  showing). Each photo is where the alignment put it (else where its GPS said), the camera turned
+  as it was, at the time it was taken; between photos the drone flies straight at the speed that
+  takes. Photos more than 3 minutes apart are separate flights (batteries), which the mission list
+  plays one after another. The photos' heights are lined up with the map the same way as its 3D
+  model, so the camera view looks at the model from where each photo was taken. The take-off, the
+  way to the first photo and the way home are guessed (the photos do not show them): the take-off
+  is under the first photo, and *Move take-off* puts it where it was. Not for phone scans, which
+  have no place on the map.
 - **The flight** is worked out from the mission's own settings: take-off to the safe height, the
   way to the first waypoint, each leg at its waypoint's speed with speeding up and slowing down
   (2 m/s²), stopping at each waypoint or flying through it as its turn mode says, turning in place

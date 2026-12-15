@@ -7,6 +7,7 @@
 // A site: { name, kind ('project' | 'file'), bbox [[s, w], [n, e]], image: { canvas, uv(lat, lon,
 // out) → [u, v] } | null, valid(lat, lon) → whether the map shows that spot, height(lat, lon) →
 // metres in the map's own height system, or null, model: { mesh, canvas, toLL(x, y) } | null,
+// splats: { S, n, toLL(x, y) } (this project's Gaussian splats, when made) | undefined,
 // heights ('surface' | 'file' | null), note (what its heights are), coarse (too coarse for trees and roofs) }.
 import { openGeoTiff } from '../geotiff.js';
 import { LocalFrame, lonLatToPx, pxToLonLat } from '../geo.js';
@@ -26,7 +27,7 @@ function maskOf(src, w, h) {
 }
 
 /** This project's map, its surface and (when made) its full 3D model; null without a map, or when it is not within near ([[s, w], [n, e]]). */
-export async function projectSite(project, { maxSide = 4096, near = null } = {}) {
+export async function projectSite(project, { maxSide = 4096, near = null, splat = null } = {}) {
   const r = project?.recon, m = project?.map;
   if (!r || !m?.bounds || !project.store) return null;
   // (not near the flight: nothing to draw)
@@ -56,6 +57,14 @@ export async function projectSite(project, { maxSide = 4096, near = null } = {})
   if (ft?.tex?.mesh && ft.tex.canvas?.width && c.fullMesh?.mesh === ft.mesh) {
     site.model = { mesh: ft.tex.mesh, canvas: ft.tex.canvas, toLL: (x, y) => { const g = F.toGeodetic(x, y, 0); return [g[0], g[1]]; } };
   }
+  // its Gaussian splats, when made: those asked for (splat: their key), else the most of those made
+  // from these photos (as they are now)
+  const src = project.scan || project.recon, cap = project.photoCap || 0;
+  let best = null;
+  const want = splat && c?.splats?.[splat];
+  if (want?.res?.n && want.r === src && (want.cap ?? cap) === cap) best = want.res;
+  if (!best) for (const d of Object.values(c?.splats || {})) if (d?.res?.n && d.r === src && (d.cap ?? cap) === cap && (!best || d.res.n > best.n)) best = d.res;
+  if (best && !project.scan) site.splats = { S: best.S, n: best.n, toLL: (x, y) => { const g = F.toGeodetic(x, y, 0); return [g[0], g[1]]; } };
   return site;
 }
 

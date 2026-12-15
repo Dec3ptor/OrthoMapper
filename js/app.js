@@ -38,7 +38,7 @@ L.control.scale({ imperial: false, maxWidth: 160 }).addTo(map);
 const logLines = [];
 const CRUMB = 'om.buildRunning', LOWMEM = 'om.lowMem', PROC = 'om.processing', PHOTOCAP = 'om.photoCap', SHORTEN = 'om.splatShorten'; // see crumbCheck
 // shown in each build's log and in the report after a crash, to tell which version of the app ran
-const APP_VERSION = '2026-12-15c';
+const APP_VERSION = '2026-12-15d';
 let project = newProject();
 let viewer3d = null; // the 3D view (set up further down)
 let preset = localStorage.getItem('om.preset') || 'high';
@@ -1517,6 +1517,19 @@ viewer3d = initViewer3d({
   onSave: (say) => saveProjectFile(say),
 });
 $('btn3d').addEventListener('click', () => { if (busy) return; if (!project.map) { toast('Build the map first.'); return; } viewer3d.open(); });
+// the flight that took the photos, replayed in the flight simulator over what was made from them
+async function replayFlight(mine = 'model') {
+  const { replayProject } = await import('./mission/replayproject.js');
+  const { splatKey } = await import('./model3d.js');
+  await replayProject(project, { toast, mine, splat: splatKey($('splatQuality').value, project.splatShorten ? 1 : 0) });
+}
+$('btnFlight').addEventListener('click', () => { if (!project.ds) { toast('Load photos first.'); return; } replayFlight('model'); });
+$('v3Flight').addEventListener('click', () => {
+  const s = viewer3d.state();
+  // (the 3D view let go first: the simulator draws its own, and a phone has room for one)
+  viewer3d.close();
+  replayFlight(s.show === 'splats' ? 'splats' : 'model');
+});
 
 // ---------------- project files ----------------
 // The whole project saved to a file (projectfile.js: the map, the results, the 3D models and

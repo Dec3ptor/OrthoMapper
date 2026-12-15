@@ -3,8 +3,9 @@
 // its camera sees, and where each photo lands. WebGL 2, so it runs in any current browser,
 // phones included. The flight itself comes from flightsim.js. Your own map can be the ground where it
 // covers: this project's map and surface (or its full 3D model), or GeoTIFF files (site.js).
-import { simulate, footprint, cameraAxes, rayGround, localFrame } from './flightsim.js';
+import { simulate, replay, footprint, cameraAxes, rayGround, localFrame } from './flightsim.js';
 import { siteFromFiles, fitOffset } from './site.js';
+import { splatsInFrame, splatLayer } from './simsplats.js';
 import { terrariumDem } from './terrain.js';
 import { SURROUNDINGS, tileZoom, loadTiles } from '../scene3d.js';
 
@@ -174,7 +175,7 @@ export async function openSim(o) {
   const st = {
     k: Math.max(0, Math.min(o.missions.length - 1, o.start || 0)), drone: o.droneKey, battery: o.battery, home: o.home, homeGiven: !!o.home, ground: localStorage.getItem('om.simGround') || 'satellite',
     t: 0, playing: false, speed: +(localStorage.getItem('om.simSpeed') || 10), follow: false, camMain: false, inset: true, prints: true, placing: false,
-    mine: 'map', // your own map: 'off', 'map' (its picture on its heights) or 'model' (its full 3D model)
+    want: o.mine || 'map', mine: 'map', // your own map: 'off', 'map' (its picture on its heights), 'model' (its full 3D model) or 'splats'
     chain: o.missions.length > 1, // several missions: one after another (each on a new battery)
     moved: null, // the take-off point moved here (kept for every mission near it)
   };
@@ -184,7 +185,7 @@ export async function openSim(o) {
   let allS = [], warnOpened = false; // every mission's flight (this one's is S)
   let S = null, terr = null, tex = null, texInfo = null, B = {}, view = null, closed = false, raf = 0, lastFrame = 0, hudAt = 0, loadId = 0;
   // your map (site.js), its heights on a grid in this frame, how they were lined up, its pictures
-  let mine = null, siteG = null, siteFit = null, siteMsg = '', siteTex = null, modelTex = null;
+  let mine = null, siteG = null, siteFit = null, siteMsg = '', siteTex = null, modelTex = null, splats = null, splatsFailed = '';
 
   // ---------------- buffers ----------------
   const corner = gl.createBuffer();
@@ -275,7 +276,11 @@ export async function openSim(o) {
     let g = null, alt = 0;
     if (terr && k === st.k) { g = ground; alt = terr.homeAbs; }
     else if (terr) { const [hx, hy] = frame.toXY(home[0], home[1]); alt = groundAbs(hx, hy); g = (x, y) => groundAbs(x, y) - alt; }
-    const F = simulate(M, { drone: droneP(), home, frame, ground: g, battery: st.battery, homeAlt: alt });
+    // a flight as flown (its photos): their heights are this project's, which its map's fit lines up
+    // with the ground here (else they are above the take-off point)
+    const F = M.flown
+      ? replay(M, { drone: droneP(), home, frame, ground: g, battery: st.battery, dz: M.ownFrame && siteFit && mine?.kind === 'project' ? siteFit.offset - alt : 0 })
+      : simulate(M, { drone: droneP(), home, frame, ground: g, battery: st.battery, homeAlt: alt });
     F.homeAbs = alt;
     return F;
   }
@@ -441,7 +446,8 @@ export async function openSim(o) {
     if (!any) { siteMsg = 'outside'; syncMine(); return; }
     siteG = { x0: ax, y0: ay, cell, nx, ny, abs };
     makeSiteMesh();
-    if (st.mine === 'model') makeModel();
+    if (st.want === 'model') makeModel();
+    if (st.want === 'splats') makeSplats();
     syncMine();
   }
   /** The mesh of your map: its grid, the triangles it has heights for, its picture (or the tiles'). */
@@ -485,6 +491,17 @@ export async function openSim(o) {
     B.model = meshOf(v, m.nt ? m.idx.subarray(0, m.nt * 3) : m.idx);
     if (!modelTex) modelTex = setTex(gl.createTexture(), md.canvas);
   }
+  /** This project's Gaussian splats, moved into this frame (their heights at draw time, as the model's). */
+  function makeSplats() {
+    if (splats || splatsFailed) return;
+    const sp = mine?.splats;
+    if (!sp || !siteFit) return;
+    try {
+      const d = splatsInFrame(sp.S, sp.n, (x, y) => { const [la, lo] = sp.toLL(x, y); return frame.toXY(la, lo); });
+      splats = splatLayer(gl, d);
+      splats.onSorted = kick;
+    } catch (e) { splatsFailed = e.message || String(e); splats = null; o.toast?.(`Could not show the splats here: ${splatsFailed}`); }
+  }
   /** The lowest of your map in each cell of the tiles' grid, less half a metre, at the cells' corners. */
   function lowUnderSite() {
     const { x0, y0, cell, n } = terr, G = siteG, m = new Float32Array((n - 1) * (n - 1)).fill(Infinity);
@@ -508,12 +525,17 @@ export async function openSim(o) {
     freeMesh(B.site); freeMesh(B.model); B.site = B.model = null;
     if (siteTex) gl.deleteTexture(siteTex);
     if (modelTex) gl.deleteTexture(modelTex);
+    splats?.dispose(); splats = null; splatsFailed = '';
     siteTex = modelTex = null; siteG = null; siteFit = null; mine = null;
   }
   function syncMine() {
     ui.mineSeg.hidden = !mine;
     ui.mineModel.hidden = !(mine?.model && siteFit);
+    ui.mineSplats.hidden = !(mine?.splats && siteFit) || !!splatsFailed;
+    // (what was asked for, once it is there; until then the map)
+    st.mine = st.want;
     if (st.mine === 'model' && ui.mineModel.hidden) st.mine = 'map';
+    if (st.mine === 'splats' && ui.mineSplats.hidden) st.mine = 'map';
     for (const b of ui.mineSeg.querySelectorAll('button')) b.classList.toggle('on', b.dataset.m === st.mine);
     ui.mineInfo.textContent = !mine ? 'Your own map (and its heights) in place of the satellite pictures where it covers.'
       : siteMsg === 'outside' ? `${mine.name}: not under this flight.` : mine.name;
@@ -524,7 +546,7 @@ export async function openSim(o) {
     const W = S.waypoints, photoAt = new Map();
     for (const ph of S.photos) if (ph.wp >= 0 && !photoAt.has(ph.wp)) photoAt.set(ph.wp, ph);
     // each run of waypoints at one height, camera pitch and way of facing: one colour (as the planner's flights)
-    const keys = [], keyOf = (i) => `${W[i].height}|${photoAt.get(i)?.pitch ?? ''}|${W[i].headingMode}`;
+    const keys = [], keyOf = (i) => W[i].group ?? `${W[i].height}|${photoAt.get(i)?.pitch ?? ''}|${W[i].headingMode}`;
     const col = W.map((_, i) => {
       if (!photoAt.has(i)) return null;
       const k = keyOf(i);
@@ -643,13 +665,15 @@ export async function openSim(o) {
     const { eye, f } = eyeOf(view);
     const near = Math.max(0.3, view.dist / 400), far = Math.max(6000, view.dist * 20);
     const up = Math.abs(f[2]) > 0.999 ? [Math.sin(view.yaw * D2R), Math.cos(view.yaw * D2R), 0] : [0, 0, 1];
-    return { vp: mul(perspective(FOV, aspect, near, far), lookAt(eye, [eye[0] + f[0], eye[1] + f[1], eye[2] + f[2]], up)), eye, fov: FOV };
+    const pr = perspective(FOV, aspect, near, far), vw = lookAt(eye, [eye[0] + f[0], eye[1] + f[1], eye[2] + f[2]], up);
+    return { vp: mul(pr, vw), view: vw, proj: pr, fwd: f, eye, fov: FOV };
   }
   function camOf(pose, aspect) {
     const d = o.drones[st.drone], { f, u } = cameraAxes(pose.yaw, pose.pitch), eye = [pose.x, pose.y, pose.z - 0.05];
     // the photo's own field of view: 4:3, the long side across
     const fov = aspect >= 4 / 3 ? d.vfov : 2 * Math.atan(Math.tan(d.hfov / 2) / aspect);
-    return { vp: mul(perspective(fov, aspect, 0.3, 6000), lookAt(eye, [eye[0] + f[0], eye[1] + f[1], eye[2] + f[2]], u)), eye, fov };
+    const pr = perspective(fov, aspect, 0.3, 6000), vw = lookAt(eye, [eye[0] + f[0], eye[1] + f[1], eye[2] + f[2]], u);
+    return { vp: mul(pr, vw), view: vw, proj: pr, fwd: f, eye, fov };
   }
 
   function scene(r, cam, pose, fromDrone, inset = false) {
@@ -675,7 +699,7 @@ export async function openSim(o) {
       gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, B.terrain.i);
       gl.drawElements(gl.TRIANGLES, B.terrain.count, gl.UNSIGNED_INT, 0);
       // your map, or its 3D model, on top (its heights are above sea level: moved to the take-off's)
-      const own = st.mine === 'model' && B.model ? B.model : siteOn() ? B.site : null;
+      const own = st.mine === 'model' && B.model ? B.model : st.mine === 'splats' && splats ? null : siteOn() ? B.site : null;
       if (own) {
         const t = own === B.model ? modelTex : mine.image ? siteTex : texInfo ? tex : null;
         gl.uniformMatrix4fv(u.uMVP, false, mul(cam.vp, lift(-terr.homeAbs)));
@@ -691,6 +715,8 @@ export async function openSim(o) {
       }
       gl.disableVertexAttribArray(a.aUV);
     }
+    // the splats (see-through: drawn over the ground, furthest first)
+    if (st.mine === 'splats' && splats && siteFit) splats.draw(inset ? 'inset' : 'main', cam, r.w, r.h, siteFit.offset - terr.homeAbs);
     // the photos taken so far, faint on the ground: more overlap, stronger, up to six (the stencil counts)
     gl.depthMask(false);
     gl.enable(gl.POLYGON_OFFSET_FILL); gl.polygonOffset(-2, -4);
@@ -807,7 +833,7 @@ export async function openSim(o) {
     let n = 0;
     for (const ph of S.photos) if (ph.t <= st.t + 1e-6) n++; else break;
     const left = Math.max(0, 1 - st.t / (s.battery * 60));
-    const wp = pose.wp >= 0 ? `Waypoint ${pose.wp + 1} of ${s.waypoints}` : '';
+    const wp = pose.wp >= 0 ? `${s.flown ? 'Photo' : 'Waypoint'} ${pose.wp + 1} of ${s.waypoints}` : '';
     ui.hud.innerHTML =
       `<div class="sim-phase"><b>${pose.phase}</b> ${wp}</div>` +
       `<div><span>Height</span><b>${fmt(pose.z)} m</b></div><div><span>Above ground</span><b class="${agl < 5 && pose.phase !== 'Take-off' && pose.phase !== 'Landing' ? 'bad' : ''}">${fmt(agl)} m</b></div>` +
@@ -831,7 +857,8 @@ export async function openSim(o) {
           : `Over your map the ground is ${esc(mine.note || 'its own heights')}${agree}: trees and roofs count in the height above ground.` });
       } else w.unshift({ level: 'info', text: 'Your map has no heights of its own: it is laid on the elevation tiles\' ground.' });
     }
-    if (!st.homeGiven) w.unshift({ level: 'info', text: 'Take-off assumed under the first waypoint. Heights are above where you take off: Options, then Move take-off, to put it where you will stand.' });
+    if (!st.homeGiven && S.stats.flown) w.unshift({ level: 'info', text: 'Take-off shown under the first photo: the photos do not say where it was. Options, then Move take-off, to put it where it was.' });
+    else if (!st.homeGiven) w.unshift({ level: 'info', text: 'Take-off assumed under the first waypoint. Heights are above where you take off: Options, then Move take-off, to put it where you will stand.' });
     else w.unshift({ level: 'info', text: 'Heights are above the take-off point (the yellow ring): take off from there, or the whole flight moves up or down with you.' });
     if (st.homeFar) w.unshift({ level: 'warn', text: `The take-off point marked in the planner is ${fmt(st.homeFar / 1000, st.homeFar < 1e5 ? 1 : 0)} km from this mission (left from another area?), so it is not used.` });
     ui.warnList.innerHTML = w.map((x) => `<li class="${x.level}">${x.text}</li>`).join('');
@@ -1042,8 +1069,9 @@ export async function openSim(o) {
   ui.mineSeg.addEventListener('click', (e) => {
     const m = e.target.closest('button')?.dataset.m;
     if (!m || m === st.mine || !mine) return;
-    st.mine = m;
+    st.mine = st.want = m;
     if (m === 'model' && !B.model) makeModel();
+    if (m === 'splats' && !splats) { status('Getting the splats ready…'); makeSplats(); status(''); }
     syncMine(); refly();
   });
   ui.mineFile.addEventListener('change', async () => {
@@ -1055,7 +1083,7 @@ export async function openSim(o) {
       const got = await siteFromFiles(files, { maxSide: phone ? 2048 : 4096 });
       if (closed) return;
       dropSite();
-      mine = got; st.mine = 'map';
+      mine = got; st.mine = st.want = 'map';
       buildSite();
       if (!siteG) o.toast?.('That map is not under this flight.');
       refly();
@@ -1083,6 +1111,7 @@ export async function openSim(o) {
   ui.chain.addEventListener('change', () => { st.chain = ui.chain.checked; });
   const close = () => {
     closed = true; cancelAnimationFrame(raf);
+    splats?.dispose(); splats = null;
     removeEventListener('keydown', onKey); removeEventListener('resize', kick);
     gl.getExtension('WEBGL_lose_context')?.loseContext();
     ui.root.remove();
@@ -1104,7 +1133,8 @@ export async function openSim(o) {
   try { await load(); } catch (e) { status(`Could not simulate it: ${e.message}`); }
   return { close, state: () => ({ t: st.t, duration: S?.stats.duration, stats: S?.stats, warnings: S?.warnings, playing: st.playing, imagery: !!texInfo, heights: terr?.heights,
     k: st.k, missions: o.missions.length, total: allS.reduce((a, F) => a + (F?.stats.duration || 0), 0), home: st.home,
-    mine: st.mine, site: mine ? { name: mine.name, fit: siteFit, cells: siteG ? siteG.nx * siteG.ny : 0, mesh: B.site?.count || 0, model: B.model?.count || 0 } : null, ground }) };
+    mine: st.mine, site: mine ? { name: mine.name, fit: siteFit, cells: siteG ? siteG.nx * siteG.ny : 0, mesh: B.site?.count || 0, model: B.model?.count || 0, splats: splats?.n || 0, hasSplats: mine.splats?.n || 0 } : null, ground }),
+    seek(t) { st.t = Math.max(0, Math.min(S?.stats.duration || 0, t)); kick(); } };
 }
 
 // ---------------- the page ----------------
@@ -1127,7 +1157,7 @@ function build() {
     <button class="v3-compass sim-compass" type="button" aria-label="Face north"><span>N</span></button>
     <div class="sim-opts" hidden>
       <div class="sim-optrow"><span>Ground</span><div class="seg sim-ground"><button type="button" data-g="satellite">Satellite</button><button type="button" data-g="map">Street map</button><button type="button" data-g="plain">Plain</button></div></div>
-      <div class="sim-optrow"><span>Your map</span><div class="seg sim-mine" hidden><button type="button" data-m="off">Off</button><button type="button" data-m="map">Map</button><button type="button" data-m="model" class="sim-minemodel">3D model</button></div></div>
+      <div class="sim-optrow"><span>Your map</span><div class="seg sim-mine" hidden><button type="button" data-m="off">Off</button><button type="button" data-m="map">Map</button><button type="button" data-m="model" class="sim-minemodel">3D model</button><button type="button" data-m="splats" class="sim-minesplats">Splats</button></div></div>
       <div class="sim-optrow sim-minerow"><label class="btn">Open a GeoTIFF…<input type="file" class="sim-minefile" accept=".tif,.tiff,image/tiff" multiple hidden></label><span class="muted small sim-mineinfo"></span></div>
       <label class="sim-optrow"><span>Drone</span><select class="sim-drone"></select></label>
       <label class="sim-optrow"><span>Battery (min)</span><input class="sim-batt" type="number" min="5" max="60" step="1"></label>
@@ -1154,7 +1184,7 @@ function build() {
     close: q('.sim-close'), hud: q('.sim-hud'), inset: q('.sim-inset'), insetLabel: q('.sim-insetlabel'), compass: q('.sim-compass span'), compassBtn: q('.sim-compass'),
     play: q('.sim-play'), time: q('.sim-time'), clock: q('.sim-clock'), speed: q('.sim-speed'), follow: q('.sim-follow'), cam: q('.sim-cam'),
     reset: q('.sim-reset'), whole: q('.sim-whole'), optsBtn: q('.sim-optsbtn'), opts: q('.sim-opts'), groundSeg: q('.sim-ground'), prints: q('.sim-prints'), insetBox: q('.sim-insetbox'),
-    mineSeg: q('.sim-mine'), mineModel: q('.sim-minemodel'), mineFile: q('.sim-minefile'), mineInfo: q('.sim-mineinfo'),
+    mineSeg: q('.sim-mine'), mineModel: q('.sim-minemodel'), mineSplats: q('.sim-minesplats'), mineFile: q('.sim-minefile'), mineInfo: q('.sim-mineinfo'),
     droneSel: q('.sim-drone'), batt: q('.sim-batt'), moveHome: q('.sim-movehome'),
     mbtn: q('.sim-mbtn'), mlist: q('.sim-mlist'), mtot: q('.sim-mtot'), chain: q('.sim-chain'), mrows: q('.sim-mrows'),
     warn: q('.sim-warn'), warnList: q('.sim-warnlist'), warnBtn: q('.sim-warnbtn'), warnClose: q('.sim-warnclose'), credit: q('.sim-credit'), clockAll: '',

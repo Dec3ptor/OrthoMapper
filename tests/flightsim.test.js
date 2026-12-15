@@ -99,3 +99,24 @@ test('your own map: its heights lined up with the elevation tiles by the open gr
   assert.equal(f.n, 1000);
   assert.deepEqual(fitOffset([]), { offset: 0, spread: null, n: 0 });
 });
+
+test('a flight as flown: from its photos, split at a battery change, at the times they were taken', async () => {
+  const { flownMissions, replay } = await import('../js/mission/flightsim.js');
+  const shots = [];
+  // 20 photos 3 s apart going north at 60 m, then (10 minutes later) 10 more
+  for (let i = 0; i < 30; i++) shots.push({ t: 1e6 + i * 3000 + (i >= 20 ? 600000 : 0), lat: 52.4 + i * 0.0001, lon: 0.1, z: 60, yaw: 0, pitch: i < 10 ? -90 : -45, name: `P${i}` });
+  const ms = flownMissions(shots.slice().reverse());
+  assert.deepEqual(ms.map((m) => [m.name, m.M.shots.length]), [['Flight 1', 20], ['Flight 2', 10]]);
+  assert.equal(ms[0].M.shots[0].name, 'P0', 'in the order taken');
+  const F = replay(ms[0].M, { drone: { maxSpeed: 15, battery: 31 } });
+  assert.equal(F.photos.length, 20);
+  assert.ok(Math.abs(F.stats.missionTime - 57) < 1e-6, 'first to last photo: as taken');
+  for (let i = 1; i < 20; i++) assert.ok(Math.abs(F.photos[i].t - F.photos[i - 1].t - 3) < 1e-6);
+  const p = F.at((F.photos[4].t + F.photos[5].t) / 2);
+  assert.ok(Math.abs(p.z - 60) < 1e-6 && Math.abs(p.v - 11.13 / 3) < 0.05, `between photos: ${p.v} m/s`);
+  assert.equal(F.photos[15].pitch, -45);
+  assert.deepEqual(F.phases.map((x) => x.name), ['Take-off', 'To the first photo', 'Mission', 'Return home', 'Landing']);
+  assert.ok(F.at(F.stats.duration).z < 0.01, 'lands');
+  // heights moved to the ground's (dz)
+  assert.ok(Math.abs(replay(ms[0].M, { dz: -5 }).photos[0].z - 55) < 1e-9);
+});
