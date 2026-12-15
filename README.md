@@ -708,9 +708,13 @@ several at once.
   is under the first photo, and *Move take-off* puts it where it was. Not for phone scans, which
   have no place on the map.
 - **Plan around what stands on a site you have mapped.** In *Plan a mission*, *Site model (3D)*:
-  *Use this project's site* reads the open project's map heights, and its Gaussian splats when
-  made (they add walls and tree crowns the map smooths over), finds the bare ground under them and
-  everything more than 2 m above it, and draws each thing on the map: *probably a tree* (green),
+  *Use this project's site* reads the open project's full 3D model, else its Gaussian splats —
+  never the map's height map, which can be far off (spikes where its matching failed, roofs
+  smeared into hills). Points are spread over the model's faces (or taken from the splats' centres,
+  the see-through and big soft ones left out); points floating with few others round them (sky,
+  reflections, strays) are dropped; in each cell the top is the 90th percentile of the heights there
+  and the bottom the 10th, so one stray point makes neither a wall nor a hole. It finds the bare
+  ground from those and everything more than 2 m above it, and draws each thing on the map: *probably a tree* (green),
   *probably a building* (orange) or something else (grey), with its height and size. The tree /
   building call is a guess from the colour, how rough the top is and how well it fills a rectangle.
   From then on every route is checked against it: any place the drone would come closer than the
@@ -718,7 +722,8 @@ several at once.
   map and listed, with how high would be clear. Wires, thin branches and poles are not in it, and
   the map's own accuracy (its GPS, a few metres without ground control) counts too: keep the
   margin and keep watching the drone.
-- **Plan in 3D** opens the simulator on the site (its splats, else its 3D model or map) from the
+- **Plan in 3D** opens the simulator on the site (its splats, else its 3D model or map; its heights
+  there the site model's, so what you tap, the rings and *above ground* agree) from the
   take-off point (at first where the photo flight started; *Set take-off point*, or *Move take-off*
   in 3D, to change it). The tops of the things found are ringed. Tap one, then:
   - *Orbit it*: a low orbit looking across at it and one above looking down (and one between when

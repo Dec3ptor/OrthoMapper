@@ -1115,7 +1115,7 @@ export async function openSim(o) {
     if (s) {
       const below = -zOf(s.obj.base);
       ui.pickName.textContent = `${PL.describe(s.obj)}${s.wall ? ` · the wall tapped is ${fmt(s.wall.length)} m long` : ''}` +
-        (below > 2 ? ` · its foot is ${fmt(below)} m below the take-off point, so flights round it go lower than where the drone takes off` : '');
+        (below > 2 ? ` · its foot is ${fmt(below)} m below the take-off` : '');
       ui.pwall.hidden = !s.wall;
     }
     if (!ui.pdist.value) ui.pdist.value = Math.max(8, Math.ceil(PL.margin() + 3));
@@ -1162,6 +1162,13 @@ export async function openSim(o) {
       for (const w of ob.wallsLL || []) { const d = segDist(px, py, w.a, w.b); if (d < wd) { wd = d; wall = w; } }
       st.sel = { obj: ob, wall: ob.kind === 'tree' ? null : wall };
       ui.plan.hidden = false; ui.opts.hidden = true; ui.planBtn.classList.add('on');
+      // (on a phone the panel covers the lower half: the thing moved to the upper part of the view)
+      if (phone && view) {
+        const [cx, cy] = xyOf(ob.centreLL);
+        st.follow = false; view.target = [cx, cy, zOf(ob.top)];
+        view.dist = Math.max(25, Math.min(view.dist, 4 * Math.max(...ob.size) + 20));
+        pan(0, -cv.clientHeight * 0.22);
+      }
     } else if (!ui.plan.hidden) o.toast?.('Nothing over 2 m tall there: tap a building or a tree.');
     makeSel(); syncPlan(); kick();
     return st.sel;

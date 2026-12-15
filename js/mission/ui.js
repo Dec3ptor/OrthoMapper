@@ -252,12 +252,12 @@ export function initPlanner(map, L, { toast, getProject = () => null, log = () =
     siteBusy = (async () => {
       try {
         const { siteModel } = await import('./sitemodel.js');
-        const M = await siteModel(pr, { splat: splatKey(), onStatus: (t) => { info.textContent = t; } });
+        const M = await siteModel(pr, { splat: splatKey(), prefer: window.omSiteSource || 'model', onStatus: (t) => { info.textContent = t; } }); // (omSiteSource: for tests)
         if (!M) { info.textContent = 'This project has no map to read.'; return null; }
         M.project = pr; siteM = M;
         const c = M.counts, n = (k, one, many) => `${c[k]} ${c[k] === 1 ? one : many}`;
         info.innerHTML = `<b>${M.name}</b>: ${n('building', 'building', 'buildings')}, ${n('tree', 'tree', 'trees')} and ${n('object', 'other thing', 'other things')} over 2 m tall found in ${M.source} (every ${M.cell.toFixed(1)} m). ` +
-          (M.coarse ? 'These heights are from the tie points only, so rough: make the dense surface or splats for a closer model. ' : '') +
+          (M.kind === 'splats' ? 'The full 3D model, when made, gives crisper walls and roofs. ' : '') +
           'Wires, thin branches and poles are not in it: keep a margin, and keep watching the drone.';
         $('mSiteOpts').hidden = false;
         // the take-off point: where the photos' flight started, until one is set
@@ -270,7 +270,7 @@ export function initPlanner(map, L, { toast, getProject = () => null, log = () =
         if (area.length < 3 && M.objects.length) map.fitBounds(L.latLngBounds(M.objects.flatMap((ob) => ob.outlineLL)).pad(0.3));
         replan();
         return M;
-      } catch (e) { info.textContent = `Could not read the site: ${e.message}`; log(`Site model: ${e.message}`, 'warn'); return null; }
+      } catch (e) { info.textContent = e.no3d ? e.message : `Could not read the site: ${e.message}`; if (!e.no3d) log(`Site model: ${e.message}`, 'warn'); else toast(e.message); return null; }
       finally { siteBusy = null; }
     })();
     return siteBusy;
@@ -573,7 +573,12 @@ export function initPlanner(map, L, { toast, getProject = () => null, log = () =
     const { openSim } = await import('./sim3d.js');
     const { projectSite } = await import('./site.js');
     document.body.classList.add('v3-open');
-    const site = async (bbox) => projectSite(pr, { maxSide: Math.min(innerWidth, innerHeight) < 600 ? 2048 : 4096, near: bbox, splat: splatKey() });
+    // (its heights the site model's, from the 3D model or splats: not the map's height map)
+    const site = async (bbox) => {
+      const got = await projectSite(pr, { maxSide: Math.min(innerWidth, innerHeight) < 600 ? 2048 : 4096, near: bbox, splat: splatKey() });
+      if (got) Object.assign(got, { height: M.surfaceAt, heights: 'surface', note: M.kind === 'model' ? 'its full 3D model' : 'its splats', coarse: false });
+      return got;
+    };
     const hasSplats = !!Object.keys(pr.cache3d?.splats || {}).length;
     const sim = await openSim({
       missions, drones: DRONES, droneKey, home: takeoff ? takeoff.slice() : null, battery: +$('mBattery').value || drone().battery, toast, site, start: 0,

@@ -80,6 +80,155 @@ export function surfaceGrid({ bbox, dsm = null, valid = null, splats = null, max
   return { x0: bx0, y0: by0, cell, w, h, z, rgb, n: cnt };
 }
 
+/**
+ * The surface from points on it (the splats' centres, or samples of the full 3D model's faces),
+ * never the map's height map (which can be far off: spikes where its matching failed, roofs
+ * smeared into hills). First the floaters go (points with few others round them in 3D: sky,
+ * reflections, strays in the air), then in each cell the top is the 90th percentile of the
+ * heights there and the bottom the 10th (one stray point does not make a wall, nor a hole). Cells
+ * are sized so each has several points; small gaps are filled from round them. Only where
+ * valid(x, y), when given. P: Float32Array x, y, z a point; C: Uint8Array r, g, b a point, or null;
+ * m: how many. Returns { x0, y0, cell, w, h, z (the top; NaN: unknown), low (the bottom), rgb (the
+ * top's colour), n (points a cell), used, floaters }.
+ */
+export function pointSurface({ bbox, P, C = null, m = P.length / 3, valid = null, maxCells = 1.5e6, minCell = 0.5, maxCell = 1.5, perCell = 8 }) {
+  const [bx0, by0, bx1, by1] = bbox;
+  const span = Math.max(1, (bx1 - bx0) * (by1 - by0));
+  const keep = new Uint32Array(m);
+  let nk = 0, zlo = Infinity, zhi = -Infinity;
+  for (let k = 0; k < m; k++) {
+    const x = P[3 * k], y = P[3 * k + 1], z = P[3 * k + 2];
+    if (!(x >= bx0 && x <= bx1 && y >= by0 && y <= by1 && z === z)) continue;
+    keep[nk++] = k; if (z < zlo) zlo = z; if (z > zhi) zhi = z;
+  }
+  // floaters: few others in the 3 × 3 × 3 voxels round them
+  let floaters = 0;
+  if (nk) {
+    const vol = span * Math.max(1, zhi - zlo), vx = Math.max(0.75, Math.cbrt(vol / 3e7));
+    const nx = Math.ceil((bx1 - bx0) / vx) + 1, ny = Math.ceil((by1 - by0) / vx) + 1, nz = Math.ceil((zhi - zlo) / vx) + 1;
+    const V = new Uint16Array(nx * ny * nz), vi = new Int32Array(nk);
+    for (let q = 0; q < nk; q++) {
+      const k = keep[q], v = (Math.floor((P[3 * k + 2] - zlo) / vx) * ny + Math.floor((P[3 * k + 1] - by0) / vx)) * nx + Math.floor((P[3 * k] - bx0) / vx);
+      vi[q] = v; if (V[v] < 65535) V[v]++;
+    }
+    let w2 = 0;
+    for (let q = 0; q < nk; q++) {
+      const v = vi[q], i = v % nx, j = ((v / nx) | 0) % ny, l = (v / (nx * ny)) | 0;
+      let c = 0;
+      for (let dl = -1; dl <= 1; dl++) { const ll = l + dl; if (ll < 0 || ll >= nz) continue;
+        for (let dj = -1; dj <= 1; dj++) { const jj = j + dj; if (jj < 0 || jj >= ny) continue;
+          for (let di = -1; di <= 1; di++) { const ii = i + di; if (ii < 0 || ii >= nx) continue; c += V[(ll * ny + jj) * nx + ii]; } } }
+      if (c >= 6) keep[w2++] = keep[q]; else floaters++;
+    }
+    nk = w2;
+  }
+  // cells: several points each where the site is
+  let nv = 0;
+  for (let j = 0; j < 40; j++) for (let i = 0; i < 40; i++) if (!valid || valid(bx0 + ((i + 0.5) * (bx1 - bx0)) / 40, by0 + ((j + 0.5) * (by1 - by0)) / 40)) nv++;
+  let cell = Math.max(minCell, Math.sqrt(span / maxCells));
+  if (nk) cell = Math.max(cell, Math.min(maxCell, Math.sqrt((perCell * span * Math.max(nv, 1) / 1600) / nk)));
+  const w = Math.max(2, Math.ceil((bx1 - bx0) / cell) + 1), h = Math.max(2, Math.ceil((by1 - by0) / cell) + 1), N = w * h;
+  const ok = new Uint8Array(N).fill(1);
+  if (valid) for (let j = 0; j < h; j++) for (let i = 0; i < w; i++) ok[j * w + i] = valid(bx0 + i * cell, by0 + j * cell) ? 1 : 0;
+  // each cell's heights, sorted: its 90th and 10th percentiles
+  const cnt = new Uint32Array(N), ci = new Int32Array(nk);
+  for (let q = 0; q < nk; q++) {
+    const k = keep[q], i = Math.round((P[3 * k] - bx0) / cell), j = Math.round((P[3 * k + 1] - by0) / cell);
+    const c = i < 0 || j < 0 || i >= w || j >= h ? -1 : j * w + i;
+    ci[q] = c >= 0 && ok[c] ? c : -1;
+    if (ci[q] >= 0) cnt[ci[q]]++;
+  }
+  const start = new Uint32Array(N + 1);
+  for (let c = 0; c < N; c++) start[c + 1] = start[c] + cnt[c];
+  const zs = new Float32Array(start[N]), at = start.slice(0, N);
+  for (let q = 0; q < nk; q++) if (ci[q] >= 0) zs[at[ci[q]]++] = P[3 * keep[q] + 2];
+  const z = new Float32Array(N).fill(NaN), low = new Float32Array(N).fill(NaN);
+  let used = 0;
+  for (let c = 0; c < N; c++) {
+    const a = start[c], b = start[c + 1];
+    if (b - a < 3) continue;
+    const L = zs.subarray(a, b).sort();
+    z[c] = L[Math.round(0.9 * (L.length - 1))]; low[c] = L[Math.round(0.1 * (L.length - 1))];
+    used += L.length;
+  }
+  // gaps of a few cells: from round them (only where the site is)
+  for (let it = 0; it < Math.max(2, Math.round(2 / cell)); it++) {
+    const Z = z.slice(), Lo = low.slice();
+    for (let j = 0; j < h; j++) for (let i = 0; i < w; i++) {
+      const k = j * w + i;
+      if (z[k] === z[k] || !ok[k]) continue;
+      let sz = 0, sl = 0, c = 0;
+      for (let dj = -1; dj <= 1; dj++) for (let di = -1; di <= 1; di++) {
+        const ii = i + di, jj = j + dj; if (ii < 0 || jj < 0 || ii >= w || jj >= h) continue;
+        const q = jj * w + ii; if (z[q] === z[q]) { sz += z[q]; sl += low[q]; c++; }
+      }
+      if (c >= 3) { Z[k] = sz / c; Lo[k] = sl / c; }
+    }
+    z.set(Z); low.set(Lo);
+  }
+  // the top's colour: the points within a metre of it
+  const rgb = new Uint8Array(3 * N), n = new Uint16Array(N);
+  if (C) {
+    const acc = new Float32Array(3 * N);
+    for (let q = 0; q < nk; q++) {
+      const c = ci[q], k = keep[q]; if (c < 0 || P[3 * k + 2] < z[c] - 1) continue;
+      acc[3 * c] += C[3 * k]; acc[3 * c + 1] += C[3 * k + 1]; acc[3 * c + 2] += C[3 * k + 2]; if (n[c] < 65535) n[c]++;
+    }
+    for (let c = 0; c < N; c++) if (n[c]) for (let q = 0; q < 3; q++) rgb[3 * c + q] = Math.round(acc[3 * c + q] / n[c]);
+  }
+  return { x0: bx0, y0: by0, cell, w, h, z, low, rgb, n, used, floaters };
+}
+
+/** The surface from Gaussian splats (S, n: splat.js): their centres, the see-through and the big soft ones left out. */
+export function splatSurface({ splats, maxSize = 2, ...o }) {
+  const { S, n } = splats, P = new Float32Array(3 * n), C = new Uint8Array(3 * n), big = Math.log(maxSize);
+  let m = 0;
+  for (let s = 0; s < n; s++) {
+    const q = s * SF;
+    if (sigmoid(S[q + 3]) < 0.5 || Math.max(S[q + 4], S[q + 5], S[q + 6]) > big) continue;
+    P[3 * m] = S[q]; P[3 * m + 1] = S[q + 1]; P[3 * m + 2] = S[q + 2];
+    for (let c = 0; c < 3; c++) C[3 * m + c] = Math.max(0, Math.min(255, Math.round(S[q + 12 + c] * 255)));
+    m++;
+  }
+  return pointSurface({ ...o, P, C, m });
+}
+
+/**
+ * The surface from a mesh (the full 3D model: pos x, y, z, idx, nt, origin [x, y] added to x, y):
+ * points spread over its faces, about every `step` metres (walls and roofs alike), at most
+ * maxPoints. color(t, u, v) → [r, g, b] (a face, where on it), when there is a texture.
+ */
+export function meshSurface({ mesh, step = 0.35, maxPoints = 6e6, color = null, ...o }) {
+  const { pos, idx } = mesh, nt = mesh.nt ?? idx.length / 3, [ox, oy] = mesh.origin || [0, 0];
+  let area = 0;
+  const A = new Float32Array(nt);
+  for (let t = 0; t < nt; t++) {
+    const a = 3 * idx[3 * t], b = 3 * idx[3 * t + 1], c = 3 * idx[3 * t + 2];
+    const ux = pos[b] - pos[a], uy = pos[b + 1] - pos[a + 1], uz = pos[b + 2] - pos[a + 2], vx = pos[c] - pos[a], vy = pos[c + 1] - pos[a + 1], vz = pos[c + 2] - pos[a + 2];
+    A[t] = 0.5 * Math.hypot(uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx); area += A[t];
+  }
+  const st = Math.max(step, Math.sqrt(area / maxPoints)), per = 1 / (st * st);
+  let total = 0;
+  for (let t = 0; t < nt; t++) total += Math.max(1, Math.round(A[t] * per));
+  const P = new Float32Array(3 * total), C = color ? new Uint8Array(3 * total) : null;
+  let m = 0, seed = 12345;
+  const rnd = () => ((seed = (seed * 16807) % 2147483647) / 2147483647);
+  for (let t = 0; t < nt; t++) {
+    const a = 3 * idx[3 * t], b = 3 * idx[3 * t + 1], c = 3 * idx[3 * t + 2], k = Math.max(1, Math.round(A[t] * per));
+    for (let s = 0; s < k; s++) {
+      let u = k === 1 ? 1 / 3 : rnd(), v = k === 1 ? 1 / 3 : rnd();
+      if (u + v > 1) { u = 1 - u; v = 1 - v; }
+      const wA = 1 - u - v;
+      P[3 * m] = ox + wA * pos[a] + u * pos[b] + v * pos[c];
+      P[3 * m + 1] = oy + wA * pos[a + 1] + u * pos[b + 1] + v * pos[c + 1];
+      P[3 * m + 2] = wA * pos[a + 2] + u * pos[b + 2] + v * pos[c + 2];
+      if (C) { const col = color(t, u, v); C[3 * m] = col[0]; C[3 * m + 1] = col[1]; C[3 * m + 2] = col[2]; }
+      m++;
+    }
+  }
+  return pointSurface({ ...o, P, C, m });
+}
+
 function dsmSampler(S) {
   if (S.plane) return (x, y) => S.plane.a * x + S.plane.b * y + S.plane.c;
   const { x0, y0, cell, w, h, z } = S;
@@ -291,7 +440,9 @@ export function findObjects(G, ground, { minHeight = 2, minArea = 4 } = {}) {
  * (indices of the path's points), worst: { x, y, z, d, need (height clear above it), object } }] }.
  */
 export function siteObstacles(G, opts = {}) {
-  const ground = groundOf(G, opts);
+  // (the ground from the bottom of the splats where there is one: grass under the crowns' edges, the open ground)
+  const ground = groundOf(G.low ? { ...G, z: G.low } : G, { window: 40, ...opts });
+  if (G.low) for (let k = 0; k < ground.length; k++) if (G.z[k] === G.z[k] && ground[k] > G.z[k]) ground[k] = G.z[k];
   const { hag, label, objects } = findObjects(G, ground, opts);
   const { x0, y0, cell, w, h, z } = G;
   const idx = (x, y) => { const i = Math.round((x - x0) / cell), j = Math.round((y - y0) / cell); return i < 0 || j < 0 || i >= w || j >= h ? -1 : j * w + i; };

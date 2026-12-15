@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { surfaceGrid, siteObstacles } from '../js/mission/obstacles.js';
+import { surfaceGrid, siteObstacles, splatSurface, meshSurface } from '../js/mission/obstacles.js';
+import { SF } from '../js/splat.js';
 import { planFlights } from '../js/mission/planner.js';
 import { DRONES } from '../js/mission/drones.js';
 import { buildMissionKmz } from '../js/mission/wpml.js';
@@ -98,4 +99,65 @@ test('planner: a wall close-up faces the wall in rows, shots keep their own head
   const thing = [[52.4001, 0.10014], [52.4001, 0.10016], [52.40011, 0.10016], [52.40011, 0.10014]];
   const o = planFlights(area, [{ ...base, pattern: 'orbit', height: 20, margin: 10, front: 0.88, area: thing }], { drone: DRONES.mini5pro });
   assert.ok(o.flights[0].radius < 14, `orbit radius ${o.flights[0].radius}`);
+});
+
+// the same site as points on its surfaces: the ground, the building's roof and walls, the tree's
+// crown (green), and stray points floating in the air
+function sitePoints() {
+  const P = [], C = [];
+  let seed = 3;
+  const rnd = () => ((seed = (seed * 16807) % 2147483647) / 2147483647);
+  const add = (x, y, z, c) => { P.push(x, y, z); C.push(...c); };
+  const g = (x, y) => 0.02 * x + 0.01 * y;
+  for (let x = 0; x <= 120; x += 0.35) for (let y = 0; y <= 100; y += 0.35) {
+    const inB = x >= 30 && x <= 50 && y >= 40 && y <= 52, r = Math.hypot(x - 85, y - 50);
+    if (inB) add(x, y, g(x, y) + 9, [150, 150, 155]);
+    else if (r < 4.5) add(x, y, g(x, y) + 13 * Math.sqrt(1 - (r / 4.5) ** 2) * (0.8 + 0.4 * rnd()), [60, 120, 50]);
+    else add(x, y, g(x, y) + 0.05 * (rnd() - 0.5), [140, 120, 90]);
+  }
+  for (let t = 0; t <= 9; t += 0.35) for (let u = 0; u <= 20; u += 0.35) { add(30 + u, 40, g(30 + u, 40) + t, [150, 150, 155]); add(30 + u, 52, g(30 + u, 52) + t, [150, 150, 155]); }
+  const stray = 400;
+  for (let k = 0; k < stray; k++) add(rnd() * 120, rnd() * 100, 25 + rnd() * 40, [200, 200, 255]);
+  return { P: new Float32Array(P), C: new Uint8Array(C), stray };
+}
+
+test('site from splats: floaters left out, the building and the tree found from the splats alone', () => {
+  const { P, C, stray } = sitePoints(), n = P.length / 3, S = new Float32Array(n * SF);
+  for (let k = 0; k < n; k++) {
+    const o = k * SF;
+    S[o] = P[3 * k]; S[o + 1] = P[3 * k + 1]; S[o + 2] = P[3 * k + 2]; S[o + 3] = 3; S[o + 4] = S[o + 5] = S[o + 6] = Math.log(0.15); S[o + 8] = 1;
+    for (let c = 0; c < 3; c++) S[o + 12 + c] = C[3 * k + c] / 255;
+  }
+  // and some big soft splats (background haze): not a surface
+  const G = splatSurface({ bbox: [0, 0, 120, 100], splats: { S, n }, maxCells: 2e5 });
+  assert.ok(G.floaters >= stray * 0.95 && G.floaters < stray * 1.5, `floaters ${G.floaters}`);
+  const O = siteObstacles(G);
+  const b = O.objectAt(40, 46), t = O.objectAt(85, 50);
+  assert.equal(b?.kind, 'building');
+  assert.equal(t?.kind, 'tree');
+  assert.ok(Math.abs(b.height - 9) < 0.8, `building ${b.height}`);
+  assert.ok(Math.abs(t.height - 13) < 3, `tree ${t.height}`);
+  assert.ok(Math.abs(Math.max(...b.size) - 20) < 2 && Math.abs(Math.min(...b.size) - 12) < 2, `size ${b.size}`);
+  assert.equal(O.objects.length, 2, 'nothing made of the floaters');
+  assert.ok(Math.abs(O.at(10, 10).ground - g0(10, 10)) < 0.3);
+});
+const g0 = (x, y) => 0.02 * x + 0.01 * y;
+
+test('site from the full 3D model: points spread over its faces', () => {
+  // a box building on a ground plane, as faces (origin moved, as the meshes are)
+  const pos = [], idx = [], ox = 1000, oy = 2000;
+  const quad = (a, b, c, d) => { const k = pos.length / 3; pos.push(...a, ...b, ...c, ...d); idx.push(k, k + 1, k + 2, k, k + 2, k + 3); };
+  const v = (x, y, z) => [x, y, z]; // (relative to the origin)
+  for (let x = 0; x < 120; x += 10) for (let y = 0; y < 100; y += 10) quad(v(x, y, 0), v(x + 10, y, 0), v(x + 10, y + 10, 0), v(x, y + 10, 0));
+  const B = [[30, 40], [50, 40], [50, 52], [30, 52]];
+  quad(v(30, 40, 9), v(50, 40, 9), v(50, 52, 9), v(30, 52, 9));
+  for (let k = 0; k < 4; k++) { const [a, b] = [B[k], B[(k + 1) % 4]]; quad(v(...a, 0), v(...b, 0), v(...b, 9), v(...a, 9)); }
+  const mesh = { pos: new Float32Array(pos), idx: new Uint32Array(idx), nt: idx.length / 3, origin: [ox, oy] };
+  const G = meshSurface({ bbox: [ox, oy, ox + 120, oy + 100], mesh, maxCells: 2e5 });
+  const O = siteObstacles(G);
+  const b = O.objectAt(ox + 40, oy + 46);
+  assert.ok(b && Math.abs(b.height - 9) < 0.3, `height ${b?.height}`);
+  assert.equal(b.kind, 'building');
+  assert.ok(Math.abs(b.area - 240) < 40, `area ${b.area}`);
+  assert.equal(O.objects.length, 1);
 });
