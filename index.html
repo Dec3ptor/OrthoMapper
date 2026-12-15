@@ -402,12 +402,22 @@
         <div id="mTerrainOpts" hidden>
           <div class="row wrap">
             <label class="btn" id="mDemBtn">Load GeoTIFF<input type="file" id="mDem" accept=".tif,.tiff" hidden></label>
-            <button id="mTakeoffBtn" class="btn">Set take-off point</button>
           </div>
           <p class="muted small" id="mTerrainInfo"></p>
         </div>
         <label class="field">Max waypoints per mission<input type="number" id="mMaxWp" min="20" max="65535" step="1"></label>
         <label class="field">Usable flight time per battery (min)<input type="number" id="mBattery" min="5" max="60" step="1"></label>
+      </div>
+      <div class="card" id="mTkCard">
+        <h2>Take-off point</h2>
+        <p class="muted small">Every waypoint's height is measured from where the drone takes off: take off a metre higher or lower than planned and the whole flight is a metre higher or lower. Save the spots you might take off from (stand there: <i>Save where I am</i>), then choose the one for this mission and take off there.</p>
+        <label class="field">Take off from <select id="mTkList"></select></label>
+        <div class="row wrap">
+          <button id="mTkGps" class="btn" type="button">Save where I am (GPS)</button>
+          <button id="mTkMap" class="btn" type="button">Set on the map</button>
+          <button id="mTkDel" class="btn" type="button">Remove</button>
+        </div>
+        <p class="small" id="mTkInfo"></p>
       </div>
       <div class="card" id="mSiteCard">
         <h2>Site model (3D)</h2>
@@ -415,7 +425,6 @@
         <div class="row wrap">
           <button id="mSiteUse" class="btn" type="button">Use this project's site</button>
           <button id="mPlan3d" class="btn primary" type="button">Plan in 3D</button>
-          <button id="mSiteTakeoff" class="btn" type="button">Set take-off point</button>
         </div>
         <div class="grid2" id="mSiteOpts" hidden>
           <label class="check"><input type="checkbox" id="mClearOn" checked> Check routes against it</label>

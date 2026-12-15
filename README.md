@@ -729,6 +729,20 @@ several at once.
   (where nothing stands; the margin if that is smaller) is marked red on the map and listed, with how high would be clear. Wires, thin branches and poles are not in it, and
   the map's own accuracy (its GPS, a few metres without ground control) counts too: keep the
   margin and keep watching the drone.
+- **Take-off point.** Every waypoint's height is measured from where the drone takes off (DJI's
+  missions are *relative to the start point*): take off a metre higher or lower than planned and the
+  whole flight is a metre higher or lower; where it stands sideways does not move the waypoints. So
+  plans fitted to the ground (*Follow the ground*, the site plans below, the route check) are made
+  for one take-off spot, and the plan says which. *Take-off point* keeps a list of spots: *Save where
+  I am (GPS)* reads the phone's position for up to 20 seconds (done sooner once it is within 4 m) and
+  saves the average of the best readings under a name; *Set on the map* (or dragging the H) sets one
+  by hand; *Photo flight start* is where the mapping flight's first photo was taken (its height is
+  that flight's take-off height, which the map's heights are measured from). Choose one in the list
+  or tap its white H on the map. The phone's GPS height is not used (it is often 10–20 m out): each
+  spot's height is the site's 3D model's ground there (else the elevation data), and the list shows
+  how much higher or lower the ground is at each spot than at the one chosen — how much the flight
+  would move if you took off there instead — and how much the ground varies within the GPS's error
+  around the spot chosen.
 - **Plan in 3D** opens the simulator on the site (its splats, else its 3D model or map; its heights
   there the site model's, so what you tap, the rings and *above ground* agree) from the
   take-off point (at first where the photo flight started; *Set take-off point*, or *Move take-off*

@@ -80,7 +80,7 @@ test('planner: a wall close-up faces the wall in rows, shots keep their own head
   const shots = [{ lat: 52.3999, lon: 0.1001, height: 15, heading: 10, pitch: -20, dist: 20 }, { lat: 52.3998, lon: 0.1002, height: 25, heading: -30, pitch: -45, dist: 25 }];
   let calls = 0;
   const p = planFlights(area, [{ ...base, pattern: 'facade', height: 12, margin: 8, pitch: 0, wall }, { ...base, pattern: 'shots', height: 20, shots }], {
-    drone: DRONES.mini5pro, clearanceMargin: 5,
+    drone: DRONES.mini5pro, clearanceMargin: 5, takeoffSpot: { name: 'Gate', lat: 52.3995, lon: 0.1001 },
     clearance: (path) => { calls++; return [{ from: 1, to: 2, d: 1.2, need: 22, at: [path[1][0], path[1][1]], h: path[1][2], worst: {}, object: { kind: 'tree', height: 14 } }]; },
   });
   const w = p.missions.flatMap((m) => m.waypointsLL.filter((q) => !q.transit));
@@ -127,6 +127,9 @@ test('planner: a wall close-up faces the wall in rows, shots keep their own head
   const k = await buildMissionKmz(p.missions[0], p, DRONES.mini5pro);
   assert.ok((k.waylines.match(/gimbalRotate</g) || []).length >= 2, 'gimbal turns');
   assert.equal((k.waylines.match(/takePhoto</g) || []).length, p.missions[0].photos);
+  // the take-off spot it was planned for: said (after the places too close)
+  const ti = p.advice.findIndex((a) => /^Take off from Gate \(52\.399/.test(a.text));
+  assert.ok(ti > 0 && p.advice[ti - 1].level === 'bad', `take-off said at ${ti}`);
   // with nothing in the way: said clear
   const c = planFlights(area, [{ ...base, pattern: 'shots', height: 20, shots }], { drone: DRONES.mini5pro, clearance: () => [], clearanceMargin: 5 });
   assert.ok(c.advice.some((a) => a.level === 'good' && /Clear of everything/.test(a.text)));

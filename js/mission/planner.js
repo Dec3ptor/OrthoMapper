@@ -142,6 +142,9 @@ export function planFlights(area, flights, shared = {}) {
       advice.unshift({ level: 'bad', text: `Too close to what stands on the site (${shared.clearanceMargin ?? 5} m margin${groundNote(shared)}) in ${conflicts.length} place${conflicts.length > 1 ? 's' : ''} (red on the map): ${list}${conflicts.length > 4 ? '…' : ''}. Fly higher or further off, or move the take-off point if the heights are wrong.` });
     } else advice.push({ level: 'good', text: `Clear of everything the site model shows by at least ${shared.clearanceMargin ?? 5} m${groundNote(shared)} (from the first waypoint to the last). Thin things (wires, thin branches) may not be in it.` });
   }
+  // planned for one take-off spot (heights fitted to the ground, or checked against a site): say where
+  const T = shared.takeoffSpot;
+  if (T && (shared.clearance || F.some((f) => f.terrain || f.pattern === 'facade' || f.pattern === 'shots'))) advice.splice(advice.findIndex((a) => a.level !== 'bad') + 1 ? advice.findIndex((a) => a.level !== 'bad') : advice.length, 0, { level: 'warn', text: `Take off from ${T.name} (${T.lat.toFixed(6)}, ${T.lon.toFixed(6)}): every waypoint's height is measured from there, so taking off a metre higher or lower moves the whole flight a metre up or down.` });
   const total = missions.reduce((a, m) => ({ time: a.time + m.time, distance: a.distance + m.distance, photos: a.photos + m.photos, waypoints: a.waypoints + m.waypoints }), { time: 0, distance: 0, photos: 0, waypoints: 0 });
   if (missions.length > 1) advice.push({ level: 'info', text: `Split into ${missions.length} missions (waypoint limit ${maxWp} / about ${Math.round(maxTime / 60)} min of flying each).` });
   if (many && F.some((f, k) => k && Math.abs(f.p.height - F[k - 1].p.height) >= 2)) advice.push({ level: 'info', text: 'Between flights at different heights the drone climbs before it moves on, or moves before it comes down, so it does not cut through what it was flying round.' });

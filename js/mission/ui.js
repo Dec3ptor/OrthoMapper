@@ -71,6 +71,10 @@ export function initPlanner(map, L, { toast, getProject = () => null, log = () =
   if (Array.isArray(saved.area)) area = saved.area;
   let takeoff = Array.isArray(saved.takeoff) ? saved.takeoff : null;
   let takeoffMarker = null, placingTakeoff = false;
+  // the take-off spots saved (phone GPS, on the map, where the photo flight started), and the one chosen
+  let spots = Array.isArray(saved.spots) ? saved.spots.filter((q) => isFinite(q?.lat) && isFinite(q?.lon)) : [];
+  let spotId = saved.spot ?? null;
+  const spotLayer = L.layerGroup().addTo(map);
   const drone = () => DRONES[sel.value];
   function droneChanged(resetDefaults) {
     const d = drone();
@@ -111,27 +115,147 @@ export function initPlanner(map, L, { toast, getProject = () => null, log = () =
   let dem = null, demKey = '', demFile = null, demBusy = null;
   function showTakeoff() {
     if (takeoffMarker) { group.removeLayer(takeoffMarker); takeoffMarker = null; }
-    if (($('mTerrain').value === 'off' && !siteM) || !takeoff) return;
+    if (($('mTerrain').value === 'off' && !siteM && !spots.length) || !takeoff) { drawSpots(); return; }
     takeoffMarker = L.marker(takeoff, { draggable: true, title: 'Take-off point', icon: L.divIcon({ className: '', html: '<div style="background:#111;color:#fff;border:2px solid #fff;border-radius:50%;width:24px;height:24px;line-height:20px;text-align:center;font-weight:700;font-size:13px">H</div>', iconSize: [24, 24], iconAnchor: [12, 12] }) }).addTo(group);
-    takeoffMarker.on('dragend', (e) => { const p = e.target.getLatLng(); takeoff = [p.lat, p.lng]; save(); retryTerrain(); replan(); });
+    takeoffMarker.on('dragend', (e) => { const p = e.target.getLatLng(); setTakeoff([p.lat, p.lng], 'map'); });
+    drawSpots();
   }
   function terrainChanged() {
     const mode = $('mTerrain').value;
     $('mTerrainOpts').hidden = mode === 'off';
     $('mDemBtn').hidden = mode !== 'file';
     $('mAltLabel').textContent = mode === 'off' ? 'Height above take-off (m)' : 'Height above ground (m)';
-    if (mode !== 'off' && !takeoff && area.length) takeoff = area[0].slice();
+    if (mode !== 'off' && !takeoff && area.length) setTakeoff(area[0].slice(), 'map', { quiet: true });
     showTakeoff();
     retryTerrain();
   }
   $('mTerrain').addEventListener('change', () => { $('mPreset').value = 'custom'; terrainChanged(); replan(); });
   function placeTakeoff(on) {
     placingTakeoff = on;
-    for (const b of ['mTakeoffBtn', 'mSiteTakeoff']) $(b).textContent = on ? 'Click the map…' : 'Set take-off point';
+    $('mTkMap').textContent = on ? 'Tap the map…' : 'Set on the map';
     map.getContainer().style.cursor = on ? 'crosshair' : '';
   }
-  $('mTakeoffBtn').addEventListener('click', () => placeTakeoff(!placingTakeoff));
-  $('mSiteTakeoff').addEventListener('click', () => placeTakeoff(!placingTakeoff));
+  $('mTkMap').addEventListener('click', () => placeTakeoff(!placingTakeoff));
+
+  // ---- take-off spots ----
+  const SRC_NAME = { map: 'On the map', photos: 'Photo flight start' };
+  /**
+   * Take off from ll: from the map (one spot, moved each time), where the photos started (one spot),
+   * a saved spot (spot: its id) or a new GPS spot ({ gps: { name, acc, n } }). quiet: no replan.
+   */
+  function setTakeoff(ll, src, { id = null, gps = null, quiet = false } = {}) {
+    let s = id != null ? spots.find((q) => q.id === id) : null;
+    if (!s && gps) { s = { id: Date.now(), name: gps.name, lat: ll[0], lon: ll[1], acc: gps.acc, n: gps.n, src: 'gps', t: Date.now() }; spots.push(s); }
+    if (!s && src && SRC_NAME[src]) {
+      s = spots.find((q) => q.src === src);
+      if (!s) { s = { id: Date.now(), name: SRC_NAME[src], src }; spots.push(s); }
+      s.lat = ll[0]; s.lon = ll[1]; s.t = Date.now();
+    }
+    if (!s) return;
+    spotId = s.id; takeoff = [s.lat, s.lon];
+    if (quiet) { renderSpots(); return; }
+    save(); showTakeoff(); retryTerrain(); replan(); renderSpots();
+  }
+  /** The ground's height at each spot, all from one source (the site model where it covers them all, else the elevation data). */
+  function spotHeights() {
+    // (the map's heights are from where the photo flight took off: that spot is 0 even off the map)
+    const inModel = (q) => siteM && siteM.at(q.lat, q.lon), zModel = (q) => inModel(q)?.ground ?? (q.src === 'photos' ? 0 : null);
+    const model = { src: 'the site’s 3D model', z: zModel, slope: (q, r) => spread(q, r, (la, lo) => siteM.at(la, lo)?.ground) };
+    if (siteM && spots.every((q) => zModel(q) != null)) return model;
+    if (dem) return { src: `the elevation data (${dem.source})`, z: (q) => dem.at(q.lat, q.lon), slope: (q, r) => spread(q, r, (la, lo) => dem.at(la, lo)) };
+    if (siteM) return model;
+    return null;
+  }
+  // (how much the ground varies within r metres: what the GPS's error does to the height)
+  function spread(q, r, at) {
+    const zs = [];
+    for (let k = 0; k <= 8; k++) {
+      const a = (k / 8) * 2 * Math.PI, rr = k === 8 ? 0 : r;
+      const z = at(q.lat + (rr * Math.cos(a)) / 111320, q.lon + (rr * Math.sin(a)) / (111320 * Math.cos(q.lat * Math.PI / 180)));
+      if (z != null && isFinite(z)) zs.push(z);
+    }
+    return zs.length > 1 ? Math.max(...zs) - Math.min(...zs) : null;
+  }
+  const signed = (d) => `${d >= 0 ? '+' : '−'}${Math.abs(d).toFixed(1)} m`;
+  function renderSpots() {
+    const sel = $('mTkList'), cur = spots.find((q) => q.id === spotId) || null, H = spotHeights();
+    const zc = cur && H ? H.z(cur) : null;
+    sel.innerHTML = (cur ? '' : '<option value="">(none chosen)</option>') + spots.map((q) => {
+      const z = H && cur && q !== cur ? H.z(q) : null, d = z != null && zc != null ? ` · ground ${signed(z - zc)}` : '';
+      return `<option value="${q.id}">${esc(q.name)}${q.acc ? ` (±${Math.round(q.acc)} m)` : ''}${d}</option>`;
+    }).join('');
+    sel.value = cur ? String(cur.id) : '';
+    $('mTkDel').disabled = !cur;
+    const info = $('mTkInfo');
+    if (!cur) { info.textContent = takeoff ? '' : 'No take-off point chosen: the simulator starts at the first waypoint.'; return; }
+    let t = `<b>${esc(cur.name)}</b>: ${cur.lat.toFixed(6)}, ${cur.lon.toFixed(6)}${cur.acc ? ` (phone GPS, ±${Math.round(cur.acc)} m from ${cur.n || 1} reading${cur.n > 1 ? 's' : ''})` : ''}. `;
+    if (cur.src === 'photos') t += 'Where the first photo was taken; its height is the photo flight’s take-off height, which the map’s heights are measured from (the drone’s own log keeps where it actually took off). ';
+    if (H) {
+      const others = spots.filter((q) => q !== cur).map((q) => [q, H.z(q)]).filter(([, z]) => z != null && zc != null);
+      if (zc == null) t += siteM ? 'It is outside the mapped site: its ground height is not known, so it is taken as level with where the photo flight started. ' : '';
+      else {
+        const unknown = spots.filter((q) => q !== cur && H.z(q) == null);
+        if (unknown.length) t += `${unknown.map((q) => esc(q.name)).join(', ')}: outside the mapped site, so ${unknown.length > 1 ? 'their' : 'its'} height is not known. `;
+        if (others.length) t += `The ground at the others, from ${H.src}: ${others.map(([q, z]) => `${esc(q.name)} ${signed(z - zc)}`).join(', ')}. Taking off at one of those instead, the whole flight would be that much higher (+) or lower (−). `;
+        const v = cur.acc ? H.slope(cur, cur.acc) : null;
+        if (v != null && v > 0.5) t += `Within the GPS's ±${Math.round(cur.acc)} m the ground varies by ${v.toFixed(1)} m: take off on the flattest spot there. `;
+      }
+    } else if (spots.length > 1) t += 'Turn on <i>Follow the ground</i> or use a mapped site to compare the spots’ heights. ';
+    if (cur.acc > 10) t += 'The GPS fix was rough: try again in the open, away from buildings and trees. ';
+    info.innerHTML = t;
+  }
+  function esc(s) { return String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]); }
+  // the other saved spots on the map: small dots, tap one to take off there
+  function drawSpots() {
+    spotLayer.clearLayers();
+    if (!takeoffMarker) return;
+    for (const q of spots) {
+      if (q.id === spotId) continue;
+      L.marker([q.lat, q.lon], { title: `Take off from ${q.name}`, icon: L.divIcon({ className: '', html: '<div style="background:#fff;color:#111;border:2px solid #111;border-radius:50%;width:18px;height:18px;line-height:14px;text-align:center;font-weight:700;font-size:10px">H</div>', iconSize: [18, 18], iconAnchor: [9, 9] }) })
+        .on('click', () => setTakeoff([q.lat, q.lon], null, { id: q.id })).addTo(spotLayer);
+    }
+  }
+  $('mTkList').addEventListener('change', (e) => { const q = spots.find((s) => String(s.id) === e.target.value); if (q) setTakeoff([q.lat, q.lon], null, { id: q.id }); });
+  $('mTkDel').addEventListener('click', () => {
+    const i = spots.findIndex((q) => q.id === spotId);
+    if (i < 0) return;
+    spots.splice(i, 1);
+    const next = spots[spots.length - 1];
+    if (next) setTakeoff([next.lat, next.lon], null, { id: next.id });
+    else { spotId = null; takeoff = null; save(); showTakeoff(); replan(); renderSpots(); }
+  });
+  // where the phone is: GPS readings for up to 20 s (done sooner once good), the best averaged
+  let gpsWatch = null;
+  $('mTkGps').addEventListener('click', () => {
+    const btn = $('mTkGps');
+    if (gpsWatch) { gpsWatch.finish(); return; }
+    if (!navigator.geolocation) { toast('This browser cannot read the phone’s position.'); return; }
+    const fixes = [], t0 = Date.now();
+    let id = null, timer = null;
+    const stop = () => { navigator.geolocation.clearWatch(id); clearTimeout(timer); gpsWatch = null; btn.textContent = 'Save where I am (GPS)'; };
+    const finish = () => {
+      stop();
+      if (!fixes.length) { toast('No GPS position yet: try again in the open, with location allowed for this site.'); return; }
+      const best = Math.min(...fixes.map((f) => f.acc)), use = fixes.filter((f) => f.acc <= 1.5 * best + 1);
+      let w = 0, la = 0, lo = 0;
+      for (const f of use) { const k = 1 / (f.acc * f.acc); w += k; la += f.lat * k; lo += f.lon * k; }
+      const d = new Date(), name0 = `Here ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+      const name = (window.prompt('Name this take-off spot', name0) || name0).trim().slice(0, 40) || name0;
+      setTakeoff([la / w, lo / w], null, { gps: { name, acc: best, n: use.length } });
+      if (takeoffMarker) map.panTo(takeoff);
+      toast(`Saved “${name}” (±${Math.round(best)} m) and chosen for take-off.`);
+    };
+    gpsWatch = { finish };
+    btn.textContent = 'Reading GPS… (tap to save now)';
+    id = navigator.geolocation.watchPosition((p) => {
+      const c = p.coords;
+      fixes.push({ lat: c.latitude, lon: c.longitude, acc: Math.max(1, c.accuracy || 50) });
+      const best = Math.min(...fixes.map((f) => f.acc));
+      btn.textContent = `±${Math.round(best)} m, ${fixes.length} reading${fixes.length > 1 ? 's' : ''}… (tap to save now)`;
+      if (Date.now() - t0 > 8000 && fixes.length >= 5 && best <= 4) finish();
+    }, (err) => { stop(); toast(err.code === 1 ? 'Location is not allowed for this site: allow it in the browser’s settings.' : `No GPS position: ${err.message}`); }, { enableHighAccuracy: true, maximumAge: 0, timeout: 30000 });
+    timer = setTimeout(finish, 20000);
+  });
   $('mDem').addEventListener('change', (e) => {
     const f = e.target.files[0];
     e.target.value = '';
@@ -172,6 +296,7 @@ export function initPlanner(map, L, { toast, getProject = () => null, log = () =
       if (mine !== demBusy) return;
       demBusy = null;
       dem = d; demKey = key; demBoxLoaded = want;
+      renderSpots();
       info.textContent = `Heights from ${d.source}${d.resolution ? `, about ${Math.round(d.resolution)} m per sample` : ''}. Drag the H marker to where you will take off.`;
     } catch (err) {
       if (mine !== demBusy) return;
@@ -198,9 +323,8 @@ export function initPlanner(map, L, { toast, getProject = () => null, log = () =
   }
   function onMapClick(e) {
     if (placingTakeoff) {
-      takeoff = [e.latlng.lat, e.latlng.lng];
       placeTakeoff(false);
-      save(); showTakeoff(); retryTerrain(); replan();
+      setTakeoff([e.latlng.lat, e.latlng.lng], 'map');
       return;
     }
     if (!drawing) return;
@@ -266,9 +390,9 @@ export function initPlanner(map, L, { toast, getProject = () => null, log = () =
         if (!takeoff) {
           const { projectShots } = await import('./replayproject.js');
           const sh = projectShots(pr).sort((a, b) => (a.t ?? 0) - (b.t ?? 0));
-          if (sh.length) { takeoff = [sh[0].lat, sh[0].lon]; save(); }
+          if (sh.length) { setTakeoff([sh[0].lat, sh[0].lon], 'photos', { quiet: true }); save(); }
         }
-        drawSite(); showTakeoff();
+        drawSite(); showTakeoff(); renderSpots();
         if (area.length < 3 && M.objects.length) map.fitBounds(L.latLngBounds(M.objects.flatMap((ob) => ob.outlineLL)).pad(0.3));
         replan();
         return M;
@@ -300,6 +424,7 @@ export function initPlanner(map, L, { toast, getProject = () => null, log = () =
       drone: drone(), maxWaypoints: num('mMaxWp'), battery: num('mBattery'), end: $('mEnd').value,
       terrain: $('mTerrain').value !== 'off' && dem && takeoff ? { at: dem.at, takeoff, source: dem.source, bare: !!dem.bare } : null,
       clearance: siteM && $('mClearOn').checked ? (path) => siteM.check(path, margin(), takeoff, groundMargin()) : null, clearanceMargin: margin(), clearanceGround: groundMargin(),
+      takeoffSpot: takeoff ? { name: spots.find((q) => q.id === spotId)?.name || 'the take-off point', lat: takeoff[0], lon: takeoff[1] } : null,
     };
   }
 
@@ -375,10 +500,10 @@ export function initPlanner(map, L, { toast, getProject = () => null, log = () =
     triggerUi();
     // a take-off point left from another area (more than 5 km from this one): not this area's
     if (takeoff && area.length >= 3 && area.every((q) => Math.hypot((takeoff[0] - q[0]) * 111320, (takeoff[1] - q[1]) * 111320 * Math.cos(q[0] * Math.PI / 180)) > 5000)) {
-      takeoff = null; showTakeoff(); save();
+      takeoff = null; spotId = null; showTakeoff(); save(); renderSpots();
       if ($('mTerrain').value !== 'off') toast('The take-off point was far from this area: it is now at the area\'s first corner. Drag it to where you will stand.');
     }
-    if ($('mTerrain').value !== 'off' && !takeoff && area.length >= 3) { takeoff = area[0].slice(); showTakeoff(); }
+    if ($('mTerrain').value !== 'off' && !takeoff && area.length >= 3) { setTakeoff(area[0].slice(), 'map', { quiet: true }); showTakeoff(); }
     if (demStale()) { updateTerrain(); }
     planLayer.clearLayers();
     // a plan too big to make (or settings that cannot make one): not made, and said here and in the log
@@ -585,7 +710,7 @@ export function initPlanner(map, L, { toast, getProject = () => null, log = () =
     const sim = await openSim({
       missions, drones: DRONES, droneKey, home: takeoff ? takeoff.slice() : null, battery: +$('mBattery').value || drone().battery, toast, site, start: 0,
       mine: hasSplats ? 'splats' : pr.cache3d?.fullMesh || pr.cache3d?.mesh ? 'model' : 'map',
-      onHome: (h) => { takeoff = h.slice(); save(); showTakeoff(); clearTimeout(timer); doPlan(); },
+      onHome: (h) => { clearTimeout(timer); setTakeoff(h.slice(), 'map'); },
       planner: { model: M, margin, groundMargin, addFlights, addShot, undo, state: planState, describe: describeObj },
     });
     if (sim) window.omSim = sim; // (for tests)
@@ -617,15 +742,18 @@ export function initPlanner(map, L, { toast, getProject = () => null, log = () =
   });
 
   function save() {
-    const o = { drone: sel.value, area, takeoff, flights, cur, clearOn: $('mClearOn').checked, clearM: $('mClearM').value };
+    const o = { drone: sel.value, area, takeoff, spots, spot: spotId, flights, cur, clearOn: $('mClearOn').checked, clearM: $('mClearM').value };
     for (const f of fields) o[f] = $(f).value;
     localStorage.setItem(KEY, JSON.stringify(o));
   }
 
   droneChanged(!saved.drone);
+  // (a take-off point saved before there were spots: kept as the map's)
+  if (takeoff && !spots.some((q) => q.id === spotId)) setTakeoff(takeoff, 'map', { quiet: true });
   redrawArea();
   terrainChanged();
   doPlan();
+  renderSpots();
 
   return {
     plan3d, useSite, addFlights, addShot, undo, // (for tests)
