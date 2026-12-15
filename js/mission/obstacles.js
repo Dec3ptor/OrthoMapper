@@ -435,8 +435,9 @@ export function findObjects(G, ground, { minHeight = 2, minArea = 4 } = {}) {
 
 /**
  * Everything above, from the surface: { grid, ground, hag, label, objects, at(x, y) → { z, ground,
- * hag, object } | null, objectAt(x, y, r), clear(x, y, z, margin) → null or the nearest too-close
- * spot { x, y, z, d (m away), object }, checkPath(points [[x, y, z]], margin, step) → [{ from, to
+ * hag, object } | null, objectAt(x, y, r), clear(x, y, z, margin, groundMargin) → null or the nearest
+ * too-close spot { x, y, z, d (m away), object } (groundMargin: the margin from open ground, where
+ * nothing stands; default the margin), checkPath(points [[x, y, z]], margin, step, groundMargin) → [{ from, to
  * (indices of the path's points), worst: { x, y, z, d, need (height clear above it), object } }] }.
  */
 export function siteObstacles(G, opts = {}) {
@@ -462,22 +463,23 @@ export function siteObstacles(G, opts = {}) {
     return best;
   }
   // the surface within margin of (x, y, z): any of it higher than z - (what is left of the margin)
-  function clear(x, y, zz, margin) {
-    const R = Math.ceil(margin / cell), i0 = Math.round((x - x0) / cell), j0 = Math.round((y - y0) / cell);
+  function clear(x, y, zz, margin, groundMargin = margin) {
+    const R = Math.ceil(Math.max(margin, groundMargin) / cell), i0 = Math.round((x - x0) / cell), j0 = Math.round((y - y0) / cell);
     let worst = null, wd = Infinity;
     for (let dj = -R; dj <= R; dj++) {
       const j = j0 + dj; if (j < 0 || j >= h) continue;
       for (let di = -R; di <= R; di++) {
         const i = i0 + di; if (i < 0 || i >= w) continue;
-        const dh = Math.hypot(di, dj) * cell; if (dh > margin) continue;
-        const q = j * w + i, s = z[q]; if (!(s === s)) continue;
+        const q = j * w + i, mm = label[q] ? margin : groundMargin;
+        const dh = Math.hypot(di, dj) * cell; if (dh > mm) continue;
+        const s = z[q]; if (!(s === s)) continue;
         const dz = zz - s, d = dz > 0 ? Math.hypot(dh, dz) : dh;
-        if ((dz < 0 || d < margin) && d < wd) { wd = dz < 0 ? 0 : d; worst = { x: x0 + i * cell, y: y0 + j * cell, z: s, d: wd, object: byId(label[q]) }; }
+        if ((dz < 0 || d < mm) && d < wd) { wd = dz < 0 ? 0 : d; worst = { x: x0 + i * cell, y: y0 + j * cell, z: s, d: wd, object: byId(label[q]) }; }
       }
     }
     return worst;
   }
-  function checkPath(points, margin, step = Math.max(cell, 0.5)) {
+  function checkPath(points, margin, step = Math.max(cell, 0.5), groundMargin = margin) {
     const spans = [];
     let cur = null;
     for (let p = 0; p + 1 < points.length; p++) {
@@ -485,9 +487,9 @@ export function siteObstacles(G, opts = {}) {
       for (let k = 0; k <= n; k++) {
         if (k === n && p + 2 < points.length) continue;
         const f = k / n, x = a[0] + (b[0] - a[0]) * f, y = a[1] + (b[1] - a[1]) * f, zz = a[2] + (b[2] - a[2]) * f;
-        const c = clear(x, y, zz, margin);
+        const c = clear(x, y, zz, margin, groundMargin);
         if (c) {
-          const worst = { x, y, z: zz, d: c.d, near: [c.x, c.y, c.z], need: c.z + margin, object: c.object };
+          const worst = { x, y, z: zz, d: c.d, near: [c.x, c.y, c.z], need: c.z + (c.object ? margin : groundMargin), object: c.object };
           if (cur && cur.to >= p) { cur.to = p + 1; if (c.d < cur.worst.d) cur.worst = worst; } else { cur = { from: p, to: p + 1, worst }; spans.push(cur); }
         }
       }

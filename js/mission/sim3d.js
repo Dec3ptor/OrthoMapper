@@ -1195,11 +1195,32 @@ export async function openSim(o) {
   }
   function planWall() {
     const { obj: ob, wall } = st.sel, D = Math.max(planDist(), PL.margin() + 1), base = zOf(ob.base), top = zOf(ob.top);
-    // (the lowest row clear of the ground where the drone flies, D out from the wall)
-    const a = xyOf(wall.aLL), b = xyOf(wall.bLL), out = [wall.out[0] * D, wall.out[1] * D];
-    const low = groundMax(Array.from({ length: 9 }, (_, k) => [a[0] + ((b[0] - a[0]) * k) / 8 + out[0], a[1] + ((b[1] - a[1]) * k) / 8 + out[1]])) + PL.margin() + 0.5;
-    return [{ mPattern: 'facade', mAlt: r1(Math.max(top, base + 3, low)), mPitch: 0, mFront: 75, mSide: 65, mMargin: Math.round(D), mTrigger: 'waypoint', mHover: 1, mSpeed: '',
-      xWall: { a: wall.aLL, b: wall.bLL, out: wall.out, z0: r1(Math.max(base + 2, low)) }, xArea: ob.outlineLL, xName: KIND_NAME[ob.kind] === 'it' ? 'the thing' : KIND_NAME[ob.kind] }];
+    // The lowest row as low as is clear of what is under the drone, D out from the wall (open
+    // ground by the ground margin), following the ground along the wall; and the wall's own foot
+    // (the ground just outside it), for the camera to tilt down to where the row cannot see it level.
+    // Both every metre along the wall and a little past its ends (lows: the highest within 1.5 m).
+    const a = xyOf(wall.aLL), b = xyOf(wall.bLL), gm = PL.groundMargin?.() ?? PL.margin();
+    const len = Math.hypot(b[0] - a[0], b[1] - a[1]) || 1, u = [(b[0] - a[0]) / len, (b[1] - a[1]) / len], o = wall.out;
+    const past = Math.max(8, 0.5 * D), raw = [], lows = [], feet = [];
+    const sample = (t, d) => { const x = a[0] + u[0] * t + o[0] * d, y = a[1] + u[1] * t + o[1] * d; return [x, y, PL.model.at(...frame.toLL(x, y))]; };
+    for (let t = -past; t <= len + past + 1e-6; t += 0.5) {
+      const [x, y, q] = sample(t, D);
+      raw.push([t, q ? zOf(q.object ? q.ground : q.z) + gm : ground(x, y) + gm]);
+    }
+    for (let k = 0; k < raw.length; k += 2) {
+      let m = -Infinity;
+      for (const [t, z] of raw) if (Math.abs(t - raw[k][0]) <= 1.5) m = Math.max(m, z);
+      lows.push([r1(raw[k][0]), r1(Math.max(m, -1e4))]);
+    }
+    for (let t = 0; t <= len + 1e-6; t += Math.max(1, len / 40)) {
+      const q = sample(t, 1)[2];
+      if (q) feet.push([r1(t), r1(zOf(q.ground))]);
+    }
+    if (!feet.length) feet.push([0, r1(base)]);
+    for (const L of lows) L[1] = Math.ceil(Math.max(L[1], Math.min(...feet.map((f) => f[1])) + 1.5) * 10 + 1) / 10;
+    const z0 = Math.max(...lows.map((L) => L[1]));
+    return [{ mPattern: 'facade', mAlt: r1(Math.max(top, z0)), mPitch: 0, mFront: 75, mSide: 65, mMargin: Math.round(D), mTrigger: 'waypoint', mHover: 1, mSpeed: '',
+      xWall: { a: wall.aLL, b: wall.bLL, out: wall.out, z0, lows, feet, foot: Math.min(...feet.map((f) => f[1])) }, xArea: ob.outlineLL, xName: KIND_NAME[ob.kind] === 'it' ? 'the thing' : KIND_NAME[ob.kind] }];
   }
   function planTop() {
     const ob = st.sel.obj, D = planDist();
@@ -1241,7 +1262,7 @@ export async function openSim(o) {
   }
   function shotHud() {
     const s = st.shot, [la, lo] = frame.toLL(s.x, s.y), agl = s.z - ground(s.x, s.y), aim = shotAim();
-    const c = PL.model.clearAt(la, lo, zBack(s.z), PL.margin());
+    const c = PL.model.clearAt(la, lo, zBack(s.z), PL.margin(), PL.groundMargin?.() ?? PL.margin());
     ui.hud.innerHTML = `<div class="sim-phase"><b>Setting up a shot</b> ${planInfo?.flights?.length ? '' : ''}</div>` +
       `<div><span>Height</span><b>${fmt(s.z)} m</b></div><div><span>Above ground</span><b class="${agl < 3 ? 'bad' : ''}">${fmt(agl)} m</b></div>` +
       `<div><span>Facing</span><b>${fmt(s.yaw)}°</b></div><div><span>Camera</span><b>${fmt(s.pitch)}°</b></div>` +

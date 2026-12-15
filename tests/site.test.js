@@ -60,6 +60,16 @@ test('route check: too close over the roof is found, high enough is clear', () =
   // beside the wall, 8 m off: clear of a 5 m margin, not of a 10 m one
   assert.equal(O.checkPath([[30, 32, 8], [50, 32, 8]], 5).length, 0);
   assert.equal(O.checkPath([[30, 32, 8], [50, 32, 8]], 10).length, 1);
+  // low along the wall's foot, 8 m off: too near the ground for a 5 m margin everywhere, fine with
+  // 2 m over open ground (the building still 5 m); too low even then at 1.2 m up
+  const gz = (x, y) => 0.02 * x + 0.01 * y;
+  assert.equal(O.checkPath([[30, 32, gz(30, 32) + 2.5], [50, 32, gz(50, 32) + 2.5]], 5).length, 1);
+  assert.equal(O.checkPath([[30, 32, gz(30, 32) + 2.5], [50, 32, gz(50, 32) + 2.5]], 5, undefined, 2).length, 0);
+  const tooLow = O.checkPath([[30, 32, gz(30, 32) + 1.2], [50, 32, gz(50, 32) + 1.2]], 5, undefined, 2);
+  assert.equal(tooLow.length, 1);
+  assert.equal(tooLow[0].worst.object, null);
+  // closer to the wall than the full margin: still found, open ground or not
+  assert.equal(O.checkPath([[30, 37, 4], [50, 37, 4]], 5, undefined, 2).length, 1);
 });
 
 test('planner: a wall close-up faces the wall in rows, shots keep their own heading and tilt, the route is checked', async () => {
@@ -84,6 +94,31 @@ test('planner: a wall close-up faces the wall in rows, shots keep their own head
     assert.equal(q.pitch, 0);
   }
   assert.deepEqual(shot.map((q) => [q.height, q.heading, q.pitch]), [[15, 10, -20], [25, -30, -45]]);
+  // the wall's foot 3 m below the lowest row: one more pass at the lowest row, the camera tilted
+  // down far enough that the foot is in the photo (and not when the level row already sees it)
+  const ft = planFlights(area, [{ ...base, pattern: 'facade', height: 12, margin: 8, pitch: 0, wall: { ...wall, z0: 4, foot: -3 } }], { drone: DRONES.mini5pro });
+  const fw = ft.missions.flatMap((m) => m.waypointsLL.filter((q) => !q.transit));
+  const tiltedPts = fw.filter((q) => q.pitch < 0);
+  assert.ok(tiltedPts.length >= 2 && tiltedPts.every((q) => q.height === 4), `tilted ${tiltedPts.map((q) => [q.height, q.pitch])}`);
+  const t = -tiltedPts[0].pitch, halfV = DRONES.mini5pro.vfov / 2 * 180 / Math.PI, toFoot = Math.atan2(4 - -3, 8) * 180 / Math.PI;
+  assert.ok(t - halfV < toFoot && toFoot < t + halfV, `foot in frame: tilt ${t}, half ${halfV}, foot ${toFoot}`);
+  assert.ok(ft.advice.some((a) => /camera tilted down to the wall's foot \(up to \d+°/.test(a.text)));
+  // on a slope: the ground beside the wall falling 6 m along it (lows and feet along the wall):
+  // the lowest row follows it (2 m over the ground), the top row stays level, no tilt needed
+  const L = 0.0003 * 111320 * Math.cos(52.4 * Math.PI / 180);
+  const lows = Array.from({ length: 21 }, (_, k) => [(-0.25 + 1.5 * k / 20) * L, 0]).map(([t]) => [t, 2 - 6 * Math.max(0, Math.min(1, t / L))]);
+  const feet = Array.from({ length: 11 }, (_, k) => [(k / 10) * L, -6 * (k / 10)]);
+  const sl = planFlights(area, [{ ...base, pattern: 'facade', height: 12, margin: 8, pitch: 0, wall: { ...wall, z0: 2, lows, feet, foot: -6 } }], { drone: DRONES.mini5pro });
+  const sw = sl.missions.flatMap((m) => m.waypointsLL.filter((q) => !q.transit && q.flight === 0));
+  const atT = (q) => (q.lon - 0.1) / 0.0003;
+  const lowest = sw.filter((q) => q.height < 2.05 - 6 * Math.max(0, Math.min(1, atT(q))) + 0.1);
+  assert.ok(lowest.length >= 10, `a row along the ground: ${lowest.length}`);
+  assert.ok(lowest.some((q) => q.height < -3.5) && lowest.some((q) => q.height > 1.5), 'it falls with the ground');
+  assert.ok(sw.filter((q) => q.height === 12).length >= 10, 'the top row level');
+  assert.ok(sw.every((q) => q.pitch === 0), 'level camera: the foot seen');
+  assert.ok(sl.advice.some((a) => /following the ground/.test(a.text)));
+  const nf = planFlights(area, [{ ...base, pattern: 'facade', height: 12, margin: 8, pitch: 0, wall: { ...wall, z0: 2, foot: 0.5 } }], { drone: DRONES.mini5pro });
+  assert.ok(nf.missions.flatMap((m) => m.waypointsLL).every((q) => q.transit || q.pitch === 0), 'no tilted pass needed');
   // the route checked: the place too close reported, and said
   assert.ok(calls >= 1 && p.conflicts.length >= 1);
   assert.equal(p.conflicts[0].object.kind, 'tree');

@@ -1,7 +1,7 @@
 // Mission planner tab: draw an area, add flights (orbits, grids…) flown in turn, set each one's
 // parameters, preview the route, export KMZ/KML.
 import { DRONES, footprintAt, heightForGsd } from './drones.js';
-import { planFlights, PATTERNS } from './planner.js';
+import { planFlights, PATTERNS, GROUND_CLEAR } from './planner.js';
 import { terrariumDem, geoTiffDem } from './terrain.js';
 import { buildMissionKmz, readMissionKmz, areaKml, readAreaFile } from './wpml.js';
 import { download } from '../exports.js';
@@ -232,6 +232,8 @@ export function initPlanner(map, L, { toast, getProject = () => null, log = () =
   if (saved.clearOn === false) $('mClearOn').checked = false;
   if (+saved.clearM > 0) $('mClearM').value = saved.clearM;
   const margin = () => Math.max(1, +$('mClearM').value || 5);
+  // (over open ground, where nothing stands, a closer pass is fine: how a wall's foot is reached)
+  const groundMargin = () => Math.min(margin(), GROUND_CLEAR);
   const KIND = { tree: ['#2e7d32', 'Probably a tree'], building: ['#ef6c00', 'Probably a building'], object: ['#757575', 'Something'] };
   const describeObj = (o) => `${KIND[o.kind][1]} · ${Math.round(o.height)} m tall · about ${Math.round(o.size[0])} × ${Math.round(o.size[1])} m`;
   function drawSite() {
@@ -297,7 +299,7 @@ export function initPlanner(map, L, { toast, getProject = () => null, log = () =
     return {
       drone: drone(), maxWaypoints: num('mMaxWp'), battery: num('mBattery'), end: $('mEnd').value,
       terrain: $('mTerrain').value !== 'off' && dem && takeoff ? { at: dem.at, takeoff, source: dem.source, bare: !!dem.bare } : null,
-      clearance: siteM && $('mClearOn').checked ? (path) => siteM.check(path, margin(), takeoff) : null, clearanceMargin: margin(),
+      clearance: siteM && $('mClearOn').checked ? (path) => siteM.check(path, margin(), takeoff, groundMargin()) : null, clearanceMargin: margin(), clearanceGround: groundMargin(),
     };
   }
 
@@ -584,7 +586,7 @@ export function initPlanner(map, L, { toast, getProject = () => null, log = () =
       missions, drones: DRONES, droneKey, home: takeoff ? takeoff.slice() : null, battery: +$('mBattery').value || drone().battery, toast, site, start: 0,
       mine: hasSplats ? 'splats' : pr.cache3d?.fullMesh || pr.cache3d?.mesh ? 'model' : 'map',
       onHome: (h) => { takeoff = h.slice(); save(); showTakeoff(); clearTimeout(timer); doPlan(); },
-      planner: { model: M, margin, addFlights, addShot, undo, state: planState, describe: describeObj },
+      planner: { model: M, margin, groundMargin, addFlights, addShot, undo, state: planState, describe: describeObj },
     });
     if (sim) window.omSim = sim; // (for tests)
   }

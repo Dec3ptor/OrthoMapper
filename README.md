@@ -725,8 +725,8 @@ several at once.
   *probably a building* (orange) or something else (grey), with its height and size. The tree /
   building call is a guess from the colour, how rough the top is and how well it fills a rectangle.
   From then on every route is checked against it: any place the drone would come closer than the
-  safety margin (5 m unless set) to the surface — a roof, a crown, the ground — is marked red on the
-  map and listed, with how high would be clear. Wires, thin branches and poles are not in it, and
+  safety margin (5 m unless set) to the surface — a roof, a crown — or within 2 m of open ground
+  (where nothing stands; the margin if that is smaller) is marked red on the map and listed, with how high would be clear. Wires, thin branches and poles are not in it, and
   the map's own accuracy (its GPS, a few metres without ground control) counts too: keep the
   margin and keep watching the drone.
 - **Plan in 3D** opens the simulator on the site (its splats, else its 3D model or map; its heights
@@ -737,7 +737,12 @@ several at once.
     the top one is over twice the height of the low one), a photo every 7°, the camera aimed at its
     middle, the low one clear of the ground round it.
   - *Close-up of this wall* (not for trees): rows along the wall tapped, at the distance set, from
-    just clear of the ground to its top, the camera level and facing it.
+    2 m over the ground under the drone to the wall's top, the camera level and facing it. The
+    lowest row follows the ground along the wall (on a slope its waypoints step down with it) and
+    the rows above spread up to a level top row, so the foot of the wall is in the photos all along.
+    Where something on the ground (a bush, a car) keeps the lowest row higher and the level camera
+    would miss the foot, one more pass is flown along the lowest row with the camera tilted down to
+    the foot there.
   - *Grid over it*: a straight-down grid over its outline, the distance set above its top.
   - *Set up a shot of it* (or *from here*): the main view becomes the drone's camera; drag to turn
     and tilt it, ▲ ▼ ◀ ▶ *Closer* *Further* to move it, with its height, the distance to what it sees

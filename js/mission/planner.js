@@ -139,8 +139,8 @@ export function planFlights(area, flights, shared = {}) {
     if (conflicts.length) {
       const what = (c) => (c.object ? `${c.object.kind === 'object' ? 'something' : `a ${c.object.kind}`} (${Math.round(c.object.height)} m tall)` : 'the ground');
       const list = conflicts.slice(0, 4).map((c) => `mission ${c.mission + 1}, flight ${c.flight + 1}: ${Math.max(0, c.d).toFixed(1)} m from ${what(c)}${c.need != null ? `, clear above ${Math.ceil(c.need)} m` : ''}`).join('; ');
-      advice.unshift({ level: 'bad', text: `Too close to what stands on the site (${shared.clearanceMargin ?? 5} m margin) in ${conflicts.length} place${conflicts.length > 1 ? 's' : ''} (red on the map): ${list}${conflicts.length > 4 ? '…' : ''}. Fly higher or further off, or move the take-off point if the heights are wrong.` });
-    } else advice.push({ level: 'good', text: `Clear of everything the site model shows by at least ${shared.clearanceMargin ?? 5} m (from the first waypoint to the last). Thin things (wires, thin branches) may not be in it.` });
+      advice.unshift({ level: 'bad', text: `Too close to what stands on the site (${shared.clearanceMargin ?? 5} m margin${groundNote(shared)}) in ${conflicts.length} place${conflicts.length > 1 ? 's' : ''} (red on the map): ${list}${conflicts.length > 4 ? '…' : ''}. Fly higher or further off, or move the take-off point if the heights are wrong.` });
+    } else advice.push({ level: 'good', text: `Clear of everything the site model shows by at least ${shared.clearanceMargin ?? 5} m${groundNote(shared)} (from the first waypoint to the last). Thin things (wires, thin branches) may not be in it.` });
   }
   const total = missions.reduce((a, m) => ({ time: a.time + m.time, distance: a.distance + m.distance, photos: a.photos + m.photos, waypoints: a.waypoints + m.waypoints }), { time: 0, distance: 0, photos: 0, waypoints: 0 });
   if (missions.length > 1) advice.push({ level: 'info', text: `Split into ${missions.length} missions (waypoint limit ${maxWp} / about ${Math.round(maxTime / 60)} min of flying each).` });
@@ -173,6 +173,10 @@ export function planFlights(area, flights, shared = {}) {
 /** A flight's short name: 'Orbit at 40 m'. */
 function flightName(f) { return `${PATTERNS[f.pattern]} at ${Math.round(f.p.height)} m`; }
 
+/** How close a pass may come to open ground (where nothing stands), at most: low enough for a wall's foot. */
+export const GROUND_CLEAR = 2;
+const groundNote = (sh) => (sh.clearanceGround != null && sh.clearanceGround < (sh.clearanceMargin ?? 5) ? `, ${sh.clearanceGround} m over open ground` : '');
+
 // One flight: its lines and points (east, north in the plan's frame; heights, headings), speed,
 // photo spacing, advice; lineTime(L) its time on a line. Not split into missions.
 function flightPlan(p, poly, toLL, toEN) {
@@ -202,22 +206,46 @@ function flightPlan(p, poly, toLL, toEN) {
     fp = { ...footprintAt(d, dist), slant: dist };
     const across = fp.across * (1 - p.front), up = fp.along * (1 - p.side);
     if (!(across > 0.2 && up > 0.2)) throw new Error('The overlap is too high for this distance: the photos would be less than 20 cm apart.');
-    const z0 = W.z0 != null ? Math.min(p.height, W.z0) : Math.max(2, Math.min(p.height, 3)), z1 = Math.max(z0, p.height);
-    const rows = Math.max(1, Math.ceil((z1 - z0) / up) + 1), ext = fp.across * 0.3;
-    if (rows * Math.ceil((len + 2 * ext) / across) > MAX_PLAN_PHOTOS) throw tooBig(rows * (len + 2 * ext) / across);
+    // the lowest row: W.lows [[metres along from a, height]] (following the ground), else W.z0 level
+    const zFlat = W.z0 != null ? W.z0 : Math.max(2, Math.min(p.height, 3));
+    const prof = (P, t, dflt) => {
+      if (!P?.length) return dflt;
+      if (t <= P[0][0]) return P[0][1];
+      for (let k = 1; k < P.length; k++) if (t <= P[k][0]) { const f = (t - P[k - 1][0]) / ((P[k][0] - P[k - 1][0]) || 1); return P[k - 1][1] + (P[k][1] - P[k - 1][1]) * f; }
+      return P[P.length - 1][1];
+    };
+    const lowAt = (t) => Math.min(p.height, prof(W.lows, t, zFlat)), footAt = (t) => prof(W.feet, Math.max(0, Math.min(len, t)), W.foot ?? null);
+    const z1 = Math.max(p.height, W.lows?.length ? Math.max(...W.lows.map((q) => q[1])) : zFlat);
+    const ext = fp.across * 0.3, n = Math.max(2, Math.ceil((len + 2 * ext) / across) + 1);
+    const ts = Array.from({ length: n }, (_, k) => -ext + ((len + 2 * ext) * k) / (n - 1));
+    const zLo = ts.map(lowAt), z0 = Math.min(...zLo), z0max = Math.max(...zLo);
+    const rows = Math.max(1, Math.ceil((z1 - z0) / up) + 1);
+    // the wall's foot: where the lowest row, level, does not see it, one more pass along it with the
+    // camera tilted down to it (the foot a quarter of the way up the lower half of the photo)
+    const half = d.vfov / 2, sees = half + Math.max(0, -pitch) * DEG;
+    const tilts = ts.map((t, k) => { const f = footAt(t); if (f == null) return null; const below = Math.atan2(zLo[k] - f, dist); return below > sees - 0.1 * half ? Math.min(80, Math.max(Math.round(-pitch), Math.round((below - 0.75 * half) / DEG))) : null; });
+    const tilted = tilts.some((x) => x != null) ? tilts.map((x) => -(x ?? Math.round(-pitch))) : null;
+    const pass = rows + (tilted ? 1 : 0);
+    if (pass * n > MAX_PLAN_PHOTOS) throw tooBig(pass * n);
     let hd = Math.atan2(-ox, -oy) / DEG; if (hd <= -180) hd += 360;
     lines = [];
-    for (let r = 0; r < rows; r++) {
-      const z = rows > 1 ? z1 - ((z1 - z0) * r) / (rows - 1) : z1, flip = r % 2 === 1;
-      const s0 = flip ? len + ext : -ext, s1 = flip ? -ext : len + ext;
-      const a = [A[0] + ux * s0 + ox * dist, A[1] + uy * s0 + oy * dist], b = [A[0] + ux * s1 + ox * dist, A[1] + uy * s1 + oy * dist];
-      const n = Math.max(2, Math.ceil((len + 2 * ext) / across) + 1);
-      const pts = Array.from({ length: n }, (_, k) => { const q = lerp(a, b, k / (n - 1)); return { e: q[0], n: q[1], height: Math.round(z * 10) / 10, heading: Math.round(hd * 10) / 10 || 0, photo: true }; });
+    for (let r = 0; r < pass; r++) {
+      const flip = r % 2 === 1, tilt = r >= rows;
+      const ks = Array.from({ length: n }, (_, k) => (flip ? n - 1 - k : k));
+      const pts = ks.map((k) => {
+        const t = ts[k], q = [A[0] + ux * t + ox * dist, A[1] + uy * t + oy * dist];
+        const z = tilt ? zLo[k] : rows > 1 ? z1 - ((z1 - zLo[k]) * r) / (rows - 1) : z1;
+        return { e: q[0], n: q[1], height: Math.round(z * 10) / 10, heading: Math.round(hd * 10) / 10 || 0, pitch: tilt ? tilted[k] : Math.round(pitch), photo: true };
+      });
+      const a = [pts[0].e, pts[0].n], b = [pts[n - 1].e, pts[n - 1].n];
       lines.push({ a, b, length: len + 2 * ext, photos: n, points: pts });
     }
+    const maxTilt = tilted ? Math.max(...tilted.map((x) => -x)) : 0, feetLo = W.feet?.length ? Math.min(...W.feet.map((q) => q[1])) : W.foot;
     photoSpacing = across;
     orbitInfo = null;
-    advice.push({ level: 'info', text: `Wall close-up: ${rows} row${rows > 1 ? 's' : ''} from ${fmtM(z0)} to ${fmtM(z1)} m, ${fmtM(dist)} m from the wall, a photo every ${across.toFixed(1)} m (${(fp.gsd * 100).toFixed(2)} cm a pixel on it). The drone faces the wall: check nothing (a tree, a wire) is between it and the wall.` });
+    const lowTxt = z0max - z0 > 0.5 ? `${fmtM(z0)}–${fmtM(z0max)} m (following the ground)` : `${fmtM(z0)} m`;
+    advice.push({ level: 'info', text: `Wall close-up: ${rows} row${rows > 1 ? 's' : ''} from ${lowTxt} up to ${fmtM(z1)} m${tilted ? `, and one more along the lowest with the camera tilted down to the wall's foot (up to ${maxTilt}°${feetLo != null ? `; the foot at ${fmtM(feetLo)} m` : ''})` : ''}, ${fmtM(dist)} m from the wall, a photo every ${across.toFixed(1)} m (${(fp.gsd * 100).toFixed(2)} cm a pixel on it). The drone faces the wall: check nothing (a tree, a wire) is between it and the wall.` });
+    if (maxTilt > 50) advice.push({ level: 'warn', text: `In places the wall's foot is far below the lowest row: the tilted pass sees it steeply (${maxTilt}°). Fly further off, or lower the lowest row if the ground there is clear.` });
   } else if (pattern === 'shots') {
     // single photos, each where and as it was set up
     const S = p.shots || [];

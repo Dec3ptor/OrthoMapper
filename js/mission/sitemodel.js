@@ -63,13 +63,13 @@ export async function siteModel(project, { splat = null, onStatus = () => {}, pr
     /** The surface's height there (its top: roofs, crowns), in the map's frame, or null. */
     surfaceAt: (lat, lon) => { const [x, y] = A.toXY(lat, lon), a = O.at(x, y); return a ? a.z : null; },
     objectAt: (lat, lon, rr = 2) => { const [x, y] = A.toXY(lat, lon), o = O.objectAt(x, y, rr); return o ? objects[o.id - 1] : null; },
-    clearAt: (lat, lon, z, margin) => { const [x, y] = A.toXY(lat, lon), c = O.clear(x, y, z, margin); return c ? { ...c, object: c.object ? objects[c.object.id - 1] : null } : null; },
+    clearAt: (lat, lon, z, margin, groundMargin = margin) => { const [x, y] = A.toXY(lat, lon), c = O.clear(x, y, z, margin, groundMargin); return c ? { ...c, object: c.object ? objects[c.object.id - 1] : null } : null; },
     takeoffZ,
     /** The spans of a path [[lat, lon, height above take-off]] too close to the site. */
-    check(pathLL, margin, takeoff) {
+    check(pathLL, margin, takeoff, groundMargin = margin) {
       const z0 = takeoffZ(takeoff);
       const pts = pathLL.map(([la, lo, h]) => { const [x, y] = A.toXY(la, lo); return [x, y, h + z0]; });
-      return O.checkPath(pts, margin).map((c) => ({ ...c, object: c.worst.object ? objects[c.worst.object.id - 1] : null, d: c.worst.d, need: c.worst.need - z0, at: A.toLL(c.worst.x, c.worst.y), h: c.worst.z - z0 }));
+      return O.checkPath(pts, margin, undefined, groundMargin).map((c) => ({ ...c, object: c.worst.object ? objects[c.worst.object.id - 1] : null, d: c.worst.d, need: c.worst.need - z0, at: A.toLL(c.worst.x, c.worst.y), h: c.worst.z - z0 }));
     },
   };
 }
