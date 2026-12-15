@@ -707,6 +707,34 @@ several at once.
   way to the first photo and the way home are guessed (the photos do not show them): the take-off
   is under the first photo, and *Move take-off* puts it where it was. Not for phone scans, which
   have no place on the map.
+- **Plan around what stands on a site you have mapped.** In *Plan a mission*, *Site model (3D)*:
+  *Use this project's site* reads the open project's map heights, and its Gaussian splats when
+  made (they add walls and tree crowns the map smooths over), finds the bare ground under them and
+  everything more than 2 m above it, and draws each thing on the map: *probably a tree* (green),
+  *probably a building* (orange) or something else (grey), with its height and size. The tree /
+  building call is a guess from the colour, how rough the top is and how well it fills a rectangle.
+  From then on every route is checked against it: any place the drone would come closer than the
+  safety margin (5 m unless set) to the surface — a roof, a crown, the ground — is marked red on the
+  map and listed, with how high would be clear. Wires, thin branches and poles are not in it, and
+  the map's own accuracy (its GPS, a few metres without ground control) counts too: keep the
+  margin and keep watching the drone.
+- **Plan in 3D** opens the simulator on the site (its splats, else its 3D model or map) from the
+  take-off point (at first where the photo flight started; *Set take-off point*, or *Move take-off*
+  in 3D, to change it). The tops of the things found are ringed. Tap one, then:
+  - *Orbit it*: a low orbit looking across at it and one above looking down (and one between when
+    the top one is over twice the height of the low one), a photo every 7°, the camera aimed at its
+    middle, the low one clear of the ground round it.
+  - *Close-up of this wall* (not for trees): rows along the wall tapped, at the distance set, from
+    just clear of the ground to its top, the camera level and facing it.
+  - *Grid over it*: a straight-down grid over its outline, the distance set above its top.
+  - *Set up a shot of it* (or *from here*): the main view becomes the drone's camera; drag to turn
+    and tilt it, ▲ ▼ ◀ ▶ *Closer* *Further* to move it, with its height, the distance to what it sees
+    and its clearance shown, then *Add this shot*. Shots are flown in the order added, the drone
+    stopping, turning and tilting for each.
+  Each becomes a flight in the planner's list (flown in turn, *Undo* to take the last back), the
+  simulator flies the new plan straight away, and the places too close show red there too. Heights
+  are above the take-off point; on a slope a thing's foot can be below it, and the planner says when
+  waypoints go below the take-off point (some apps refuse that: take off lower down).
 - **The flight** is worked out from the mission's own settings: take-off to the safe height, the
   way to the first waypoint, each leg at its waypoint's speed with speeding up and slowing down
   (2 m/s²), stopping at each waypoint or flying through it as its turn mode says, turning in place

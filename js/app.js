@@ -13,7 +13,7 @@ import { initAreaDraw } from './areadraw.js';
 import { geojsonArea } from './aoi.js';
 import { readAreaFile } from './mission/wpml.js';
 import { initViewer3d } from './viewer3d.js';
-import { dropModel, resolveMethod, fullCloud, stayAwake, splatKeyName, splatModel, splatMade } from './model3d.js';
+import { dropModel, resolveMethod, fullCloud, stayAwake, splatKeyName, splatModel, splatMade, splatKey as splatKeyOf } from './model3d.js';
 import { scanOf, readStrayScan } from './scanio.js';
 import { writeSplatPLY } from './splat.js';
 import { saveProject, loadProject } from './projectfile.js';
@@ -38,7 +38,7 @@ L.control.scale({ imperial: false, maxWidth: 160 }).addTo(map);
 const logLines = [];
 const CRUMB = 'om.buildRunning', LOWMEM = 'om.lowMem', PROC = 'om.processing', PHOTOCAP = 'om.photoCap', SHORTEN = 'om.splatShorten'; // see crumbCheck
 // shown in each build's log and in the report after a crash, to tell which version of the app ran
-const APP_VERSION = '2026-12-15d';
+const APP_VERSION = '2026-12-15e';
 let project = newProject();
 let viewer3d = null; // the 3D view (set up further down)
 let preset = localStorage.getItem('om.preset') || 'high';
@@ -1745,7 +1745,7 @@ function setTab(tab) {
   if (tab === 'plan') {
     areaDraw?.close();
     map.removeLayer(procLayers);
-    if (!planner) planner = initPlanner(map, L, { toast, getProject: () => project, log: addLog });
+    if (!planner) planner = initPlanner(map, L, { toast, getProject: () => project, log: addLog, splatKey: () => { const c = project?.cache3d?.splats; if (!c) return null; const k = splatKeyOf($('splatQuality').value, project.splatShorten ? 1 : 0); return c[k] ? k : null; } });
     planner.show();
   } else {
     planner?.hide();

@@ -22,7 +22,7 @@ const metres = (a, b) => Math.hypot((a[0] - b[0]) * 111320, (a[1] - b[1]) * 1113
 // a take-off point further than this from every waypoint is not this mission's (one left from another area)
 const FAR_HOME = 5000;
 const esc = (t) => String(t).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
-const fmt = (n, d = 0) => (n == null || !Number.isFinite(n) ? '–' : n.toLocaleString(undefined, { maximumFractionDigits: d, minimumFractionDigits: d }));
+const fmt = (n, d = 0) => (n == null || !Number.isFinite(n) ? '–' : (Math.round(n * 10 ** d) / 10 ** d || 0).toLocaleString(undefined, { maximumFractionDigits: d, minimumFractionDigits: d }));
 
 // ---------------- matrices (column-major, as WebGL wants) ----------------
 function perspective(fovy, aspect, near, far) {
@@ -157,7 +157,10 @@ function droneMesh() {
  * Open the simulator. o: { missions: [{ name, M (readWpml result), home? (its own take-off) }], start
  * (the mission shown first), drones (DRONES), droneKey,
  * home ([lat, lon] or null: under the first waypoint), battery (minutes), toast, onHome(latlon),
- * site(bbox) → a promise of this project's map there (site.js projectSite), or null }.
+ * site(bbox) → a promise of this project's map there (site.js projectSite), or null, mine (what
+ * of it to show first), planner (planning on the site: { model (sitemodel.js), margin(),
+ * addFlights(list), addShot(shot, opts), undo(), state(), describe(object) }, each change a promise
+ * of the plan's state { missions, summary, conflicts, error, canUndo }) }.
  */
 export async function openSim(o) {
   const ui = build();
@@ -250,6 +253,12 @@ export async function openSim(o) {
     return demAbs(x, y);
   };
   const ground = (x, y) => groundAbs(x, y) - (terr?.homeAbs ?? 0);
+  // the take-off point's ground: when planning on a site, the site model's ground there (as the
+  // planner's heights; off the map, the photos' own take-off height), else what is shown there
+  const homeAbsAt = (x, y) => {
+    if (o.planner && siteFit && mine?.kind === 'project') return o.planner.model.takeoffZ(frame.toLL(x, y)) + siteFit.offset;
+    return groundAbs(x, y);
+  };
 
   // ---------------- loading: the flight, the ground, the pictures ----------------
   const status = (s) => { ui.status.textContent = s; };
@@ -275,7 +284,7 @@ export async function openSim(o) {
     frame ||= localFrame(home[0], home[1]);
     let g = null, alt = 0;
     if (terr && k === st.k) { g = ground; alt = terr.homeAbs; }
-    else if (terr) { const [hx, hy] = frame.toXY(home[0], home[1]); alt = groundAbs(hx, hy); g = (x, y) => groundAbs(x, y) - alt; }
+    else if (terr) { const [hx, hy] = frame.toXY(home[0], home[1]); alt = homeAbsAt(hx, hy); g = (x, y) => groundAbs(x, y) - alt; }
     // a flight as flown (its photos): their heights are this project's, which its map's fit lines up
     // with the ground here (else they are above the take-off point)
     const F = M.flown
@@ -343,7 +352,7 @@ export async function openSim(o) {
     if (id !== loadId || closed) return;
     terr = { x0, y0, cell, n, abs, size, bbox, heights, homeAbs: 0 };
     buildSite();
-    terr.homeAbs = groundAbs(S.home[0], S.home[1]);
+    terr.homeAbs = homeAbsAt(S.home[0], S.home[1]);
     S = fly();
     makeTerrain();
     makeRoute();
@@ -613,15 +622,20 @@ export async function openSim(o) {
     if (!B.liveFill) B.liveFill = { b: gl.createBuffer(), n: 0 };
     ui.time.max = S.stats.duration.toFixed(1);
     st.t = Math.min(st.t, S.stats.duration);
+    makePlanLayers();
   }
   function seg2(arr, a, b, c) { arr.push(a[0], a[1], a[2], b[0], b[1], b[2], ...c, -1); }
 
   // ---------------- the view ----------------
   function resetView() {
     const xs = S.waypoints.map((w) => w.x), ys = S.waypoints.map((w) => w.y);
+    // (planning on a site: the things on it too)
+    if (o.planner) for (const ob of o.planner.model.objects) { const [x, y] = frame.toXY(...ob.centreLL); xs.push(x); ys.push(y); }
     const x0 = Math.min(...xs, S.home[0]), x1 = Math.max(...xs, S.home[0]), y0 = Math.min(...ys, S.home[1]), y1 = Math.max(...ys, S.home[1]);
     const span = Math.max(x1 - x0, y1 - y0, 60), cx = (x0 + x1) / 2, cy = (y0 + y1) / 2;
-    view = { target: [cx, cy, ground(cx, cy) + S.stats.maxHeight * 0.3], yaw: 25, pitch: 38, dist: span * 1.5 + S.stats.maxHeight };
+    // (a tall narrow screen sees less across: further back)
+    const asp = cv.clientWidth / Math.max(1, cv.clientHeight) || 1;
+    view = { target: [cx, cy, ground(cx, cy) + S.stats.maxHeight * 0.3], yaw: 25, pitch: 38, dist: (span * 1.5 + S.stats.maxHeight) * Math.max(1, 0.8 / asp) };
   }
   const eyeOf = (v) => {
     const cp = Math.cos(v.pitch * D2R), f = [Math.sin(v.yaw * D2R) * cp, Math.cos(v.yaw * D2R) * cp, -Math.sin(v.pitch * D2R)];
@@ -635,13 +649,14 @@ export async function openSim(o) {
     gl.clearColor(0.16, 0.2, 0.22, 1);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
     if (!S || !terr || !view) return;
-    const pose = S.at(st.t);
+    // (setting up a shot: the drone where the shot is, the main view its camera)
+    const pose = st.shot ? { ...S.at(st.t), ...st.shot, phase: 'Shot', wp: -1, v: 0 } : S.at(st.t);
     if (st.follow) view.target = [pose.x, pose.y, pose.z];
     // the main view: the orbit view, or the drone's camera (4:3, letterboxed)
     const dpr = ui.canvas.width / ui.canvas.clientWidth || 1;
     const top = (ui.top.offsetHeight + 4) * dpr, bottom = (ui.bar.offsetHeight + 4) * dpr;
     ui.root.style.setProperty('--simbar', `${ui.bar.offsetHeight}px`);
-    if (st.camMain) {
+    if (st.camMain || st.shot) {
       let w = W, h = (W * 3) / 4;
       if (h > H - top - bottom) { h = H - top - bottom; w = (h * 4) / 3; }
       scene({ x: (W - w) / 2, y: bottom + (H - top - bottom - h) / 2, w, h }, camOf(pose, w / h), pose, true);
@@ -655,8 +670,9 @@ export async function openSim(o) {
       const y = narrow ? bottom + Math.round(16 * dpr) : H - top - ih;
       const r = { x: W - iw - m, y, w: iw, h: ih };
       Object.assign(ui.inset.style, { width: `${iw / dpr}px`, height: `${ih / dpr}px`, top: `${(H - y - ih) / dpr}px`, right: `${m / dpr}px` });
-      scene(r, st.camMain ? orbitCam(iw / ih) : camOf(pose, iw / ih), pose, !st.camMain, true);
-      ui.insetLabel.textContent = st.camMain ? 'Overview' : `Camera · ${fmt(pose.pitch)}° · facing ${fmt(pose.yaw)}°`;
+      const big = st.camMain || st.shot;
+      scene(r, big ? orbitCam(iw / ih) : camOf(pose, iw / ih), pose, !big, true);
+      ui.insetLabel.textContent = big ? 'Overview' : `Camera · ${fmt(pose.pitch)}° · facing ${fmt(pose.yaw)}°`;
     }
     ui.compass.style.transform = `rotate(${-view.yaw}deg)`;
     if (now - hudAt > 90 || !st.playing) { hudAt = now; hud(pose); }
@@ -737,6 +753,11 @@ export async function openSim(o) {
     const half = [r.w / 2, r.h / 2];
     if (B.others?.n && !fromDrone) lines(B.others, cam.vp, half, 1.2 * dpr, 1e12, 1);
     lines(B.route, cam.vp, half, (inset ? 2 : 3) * dpr, pose.s, 0.5);
+    if (PL && !fromDrone) {
+      lines(B.objs, cam.vp, half, 1.3 * dpr, 1e12, 1);
+      lines(B.sel, cam.vp, half, 2.5 * dpr, 1e12, 1);
+      lines(B.conf, cam.vp, half, 2.5 * dpr, 1e12, 1);
+    }
     if (!fromDrone) {
       lines(B.drops, cam.vp, half, 1.2 * dpr, 1e12, 1);
       setLine(B.live, live.lines);
@@ -829,6 +850,7 @@ export async function openSim(o) {
     ui.clockAll = clock(s.duration);
   }
   function hud(pose) {
+    if (st.shot) { shotHud(); return; }
     const s = S.stats, agl = pose.z - ground(pose.x, pose.y), from = Math.hypot(pose.x - S.home[0], pose.y - S.home[1]);
     let n = 0;
     for (const ph of S.photos) if (ph.t <= st.t + 1e-6) n++; else break;
@@ -866,7 +888,7 @@ export async function openSim(o) {
     ui.warnBtn.textContent = bad ? `⚠ ${bad + warn} to check` : warn ? `⚠ ${warn} to check` : 'ⓘ Notes';
     ui.warnBtn.className = `sim-chip sim-warnbtn ${bad ? 'bad' : warn ? 'warn' : ''}`;
     // (open by itself once, or when the take-off point moved: not on every mission)
-    if (bad && !warnOpened) { ui.warn.hidden = false; warnOpened = true; }
+    if (bad && !warnOpened && !o.planner) { ui.warn.hidden = false; warnOpened = true; } // (planning: the badge says it, the panel stays out of the way)
   }
 
   // ---------------- playing ----------------
@@ -907,6 +929,19 @@ export async function openSim(o) {
   });
   cv.addEventListener('pointermove', (e) => {
     const p = ptrs.get(e.pointerId);
+    if (p && st.shot) {
+      // setting up a shot: one finger turns and tilts the camera (the picture follows the finger), two move it nearer or further
+      const dx = e.clientX - p.x, dy = e.clientY - p.y;
+      if (ptrs.size === 1) { st.shot.yaw = (st.shot.yaw - dx * 0.15 + 360) % 360; st.shot.pitch = Math.max(-90, Math.min(30, st.shot.pitch + dy * 0.15)); }
+      else if (ptrs.size === 2) {
+        const [a, b] = [...ptrs.values()], d0 = Math.hypot(a.x - b.x, a.y - b.y);
+        p.x = e.clientX; p.y = e.clientY;
+        shotMove(0, (Math.hypot(a.x - b.x, a.y - b.y) - d0) * 0.05, 0);
+      }
+      p.x = e.clientX; p.y = e.clientY;
+      kick();
+      return;
+    }
     if (!p || !view || st.camMain) { if (p) { p.x = e.clientX; p.y = e.clientY; } return; }
     const dx = e.clientX - p.x, dy = e.clientY - p.y;
     if (ptrs.size === 1) {
@@ -937,13 +972,14 @@ export async function openSim(o) {
       const now = performance.now();
       if (st.placing) placeHome(e);
       else if (now - lastTap < 320) centreOn(e);
+      else if (PL && !st.camMain && !st.shot) pickObject(e);
       lastTap = now;
     }
     if (!ptrs.size) downAt = null;
   };
   cv.addEventListener('pointerup', up);
   cv.addEventListener('pointercancel', (e) => { ptrs.delete(e.pointerId); downAt = null; });
-  cv.addEventListener('wheel', (e) => { e.preventDefault(); if (!view) return; view.dist = Math.max(5, Math.min(20000, view.dist * Math.exp(e.deltaY * 0.0012))); kick(); }, { passive: false });
+  cv.addEventListener('wheel', (e) => { e.preventDefault(); if (st.shot) { shotMove(0, -e.deltaY * 0.01, 0); kick(); return; } if (!view) return; view.dist = Math.max(5, Math.min(20000, view.dist * Math.exp(e.deltaY * 0.0012))); kick(); }, { passive: false });
   function pan(dx, dy) {
     if (st.follow) { st.follow = false; syncButtons(); }
     const k = (view.dist * 2 * Math.tan(FOV / 2)) / cv.clientHeight, y = view.yaw * D2R;
@@ -952,11 +988,11 @@ export async function openSim(o) {
     view.target[1] += (-dx * r[1] + dy * f[1] / Math.max(0.3, Math.sin(view.pitch * D2R))) * k;
   }
   // the ground under a point on the screen (orbit view)
-  function pick(e) {
+  function pick(e, surface = ground) {
     const rect = cv.getBoundingClientRect(), nx = ((e.clientX - rect.left) / rect.width) * 2 - 1, ny = 1 - ((e.clientY - rect.top) / rect.height) * 2;
     const { eye, f } = eyeOf(view), y = view.yaw * D2R, rgt = [Math.cos(y), -Math.sin(y), 0], u = cross(rgt, f), t = Math.tan(FOV / 2), asp = rect.width / rect.height;
     const d = norm([f[0] + nx * t * asp * rgt[0] + ny * t * u[0], f[1] + nx * t * asp * rgt[1] + ny * t * u[1], f[2] + nx * t * asp * rgt[2] + ny * t * u[2]]);
-    const h = rayGround(eye, d, ground, view.dist * 20 + 5000);
+    const h = rayGround(eye, d, surface, view.dist * 20 + 5000);
     return h[3] ? h : null;
   }
   function centreOn(e) {
@@ -975,6 +1011,7 @@ export async function openSim(o) {
     st.home = frame.toLL(h[0], h[1]); st.homeGiven = true; st.moved = st.home;
     o.onHome?.(st.home);
     refly();
+    if (PL) apply(PL.state(), false);
     o.toast?.('Take-off moved: heights are now above that spot.');
   }
   function refly() {
@@ -984,7 +1021,7 @@ export async function openSim(o) {
     const W = mission().M.waypoints;
     if (W.filter((w) => inBox(frame.toXY(w.lat, w.lon))).length < W.length / 2) { view = null; load(); return; }
     const [x, y] = frame.toXY(...homeLL());
-    terr.homeAbs = groundAbs(x, y);
+    terr.homeAbs = homeAbsAt(x, y);
     S = fly();
     makeTerrain(); makeRoute(); makeOthers(); describe(); showWarnings(); kick();
   }
@@ -1027,6 +1064,210 @@ export async function openSim(o) {
     if (!play && !st.follow && S && terr) resetView();
     ui.mbtn.classList.remove('flash'); void ui.mbtn.offsetWidth; ui.mbtn.classList.add('flash');
     kick();
+  }
+
+
+  // ---------------- planning on the site ----------------
+  // (o.planner: the mission planner's own flights. Heights here are above the take-off point, as the
+  // planner's; the site model's are the map's, above the photos' take-off: moved by its ground there.)
+  const PL = o.planner || null;
+  let planInfo = null;
+  const zOf = (pz) => pz - PL.model.takeoffZ(homeLL());
+  const zBack = (z) => z + PL.model.takeoffZ(homeLL());
+  const KIND_COL = { tree: [0.45, 0.95, 0.5], building: [1, 0.65, 0.3], object: [0.88, 0.88, 0.88] };
+  const KIND_NAME = { tree: 'the tree', building: 'the building', object: 'it' };
+  const ring = (L, pts, z, c, a) => { for (let i = 0; i < pts.length; i++) { const p = pts[i], q = pts[(i + 1) % pts.length]; L.push(p[0], p[1], z, q[0], q[1], z, ...c, a, -1); } };
+  const xyOf = (ll) => frame.toXY(ll[0], ll[1]);
+  /** The things on the site (faint rings at their tops), the one chosen, the places too close. */
+  function makePlanLayers() {
+    if (!PL || !terr) return;
+    const L = [];
+    for (const ob of PL.model.objects) if (ob.outlineLL.length >= 3) ring(L, ob.outlineLL.map(xyOf), zOf(ob.top) + 0.3, KIND_COL[ob.kind], 0.6);
+    freeSet(B.objs); B.objs = lineSet(new Float32Array(L));
+    makeSel(); makeConf();
+  }
+  function makeSel() {
+    const L = [], s = st.sel;
+    if (s) {
+      const pts = s.obj.outlineLL.map(xyOf), zt = zOf(s.obj.top) + 0.3, zb = zOf(s.obj.base), c = [1, 0.92, 0.2];
+      ring(L, pts, zt, c, 1); ring(L, pts, zb + 0.2, c, 0.6);
+      for (let i = 0; i < pts.length; i += Math.max(1, Math.floor(pts.length / 8))) L.push(pts[i][0], pts[i][1], zb, pts[i][0], pts[i][1], zt, ...c, 0.45, -1);
+      if (s.wall) {
+        const a = xyOf(s.wall.aLL), b = xyOf(s.wall.bLL), w = [1, 0.3, 0.25];
+        for (const [p, q] of [[[a, zb], [b, zb]], [[a, zt], [b, zt]], [[a, zb], [a, zt]], [[b, zb], [b, zt]], [[a, zb], [b, zt]]]) L.push(p[0][0], p[0][1], p[1], q[0][0], q[0][1], q[1], ...w, 1, -1);
+      }
+    }
+    freeSet(B.sel); B.sel = lineSet(new Float32Array(L));
+  }
+  function makeConf() {
+    const L = [], c = [1, 0.15, 0.1];
+    for (const k of planInfo?.conflicts || []) {
+      const [x, y] = xyOf(k.at), z = k.h, g = ground(x, y);
+      L.push(x, y, g, x, y, z, ...c, 0.7, -1, x - 2, y, z, x + 2, y, z, ...c, 1, -1, x, y - 2, z, x, y + 2, z, ...c, 1, -1);
+    }
+    freeSet(B.conf); B.conf = lineSet(new Float32Array(L));
+  }
+  const planDist = () => Math.max(2, +ui.pdist.value || Math.max(8, PL.margin() + 3));
+  function syncPlan() {
+    if (!PL) return;
+    const s = st.sel;
+    ui.picked.hidden = !s; ui.pickHint.hidden = !!s;
+    if (s) {
+      const below = -zOf(s.obj.base);
+      ui.pickName.textContent = `${PL.describe(s.obj)}${s.wall ? ` · the wall tapped is ${fmt(s.wall.length)} m long` : ''}` +
+        (below > 2 ? ` · its foot is ${fmt(below)} m below the take-off point, so flights round it go lower than where the drone takes off` : '');
+      ui.pwall.hidden = !s.wall;
+    }
+    if (!ui.pdist.value) ui.pdist.value = Math.max(8, Math.ceil(PL.margin() + 3));
+    ui.psum.textContent = planInfo ? planInfo.summary : '';
+    ui.pundo.disabled = !planInfo?.canUndo;
+    const c = planInfo?.conflicts || [];
+    ui.pconf.innerHTML = planInfo?.error ? `<li class="bad">${esc(planInfo.error)}</li>`
+      : c.length ? `<li class="bad">Too close in ${c.length} place${c.length > 1 ? 's' : ''} (red): ${c.slice(0, 3).map((k) => `${fmt(Math.max(0, k.d), 1)} m from ${k.object ? KIND_NAME[k.object.kind].replace('it', 'something') : 'the ground'} at ${fmt(k.h)} m`).join('; ')}${c.length > 3 ? '…' : ''}. Fly further off or higher.</li>`
+      : planInfo?.missions?.length ? `<li class="good">Clear of the site model by ${fmt(PL.margin())} m. Thin wires and branches may not be in it.</li>` : '';
+  }
+  /** The plan's state after a change: its missions shown here (the last, with the new flight), its numbers. */
+  async function apply(p, set = true) {
+    ui.psum.textContent = 'Planning…';
+    try {
+      planInfo = await p;
+      if (closed) return;
+      if (set && planInfo.missions.length) {
+        o.missions = planInfo.missions;
+        st.k = o.missions.length - 1; st.chain = o.missions.length > 1; st.t = 0; st.playing = false;
+        st.home = homeOf(st.k); st.homeGiven = !!st.home; checkHome();
+        refly();
+      }
+      if (planInfo.error) o.toast?.(`No plan made: ${planInfo.error}`);
+    } catch (e) { o.toast?.(`Could not plan it: ${e.message}`); }
+    makeConf(); syncPlan(); kick();
+  }
+  function segDist(px, py, a, b) {
+    const dx = b[0] - a[0], dy = b[1] - a[1], l2 = dx * dx + dy * dy || 1, t = Math.max(0, Math.min(1, ((px - a[0]) * dx + (py - a[1]) * dy) / l2));
+    return Math.hypot(px - a[0] - t * dx, py - a[1] - t * dy);
+  }
+  /** A tap: the thing there (and its wall nearest the tap) chosen. */
+  function pickObject(e) {
+    // (on the site model's surface: tree crowns too, which the map's heights may not have)
+    const h = pick(e, (x, y) => { const a = PL.model.at(...frame.toLL(x, y)); return a ? Math.max(ground(x, y), zOf(a.z)) : ground(x, y); });
+    if (!h) return;
+    selectAt(...frame.toLL(h[0], h[1]));
+  }
+  function selectAt(la, lo) {
+    const ob = PL.model.objectAt(la, lo, 3);
+    st.sel = null;
+    if (ob) {
+      const [px, py] = PL.model.toXY(la, lo);
+      let wall = null, wd = Infinity;
+      for (const w of ob.wallsLL || []) { const d = segDist(px, py, w.a, w.b); if (d < wd) { wd = d; wall = w; } }
+      st.sel = { obj: ob, wall: ob.kind === 'tree' ? null : wall };
+      ui.plan.hidden = false; ui.opts.hidden = true; ui.planBtn.classList.add('on');
+    } else if (!ui.plan.hidden) o.toast?.('Nothing over 2 m tall there: tap a building or a tree.');
+    makeSel(); syncPlan(); kick();
+    return st.sel;
+  }
+  const r1 = (v) => Math.round(v * 10) / 10 || 0;
+  /** The highest ground (this frame's heights) at points [[x, y]] of this frame, the site model's (else what is shown). */
+  const groundMax = (pts) => {
+    let m = -Infinity;
+    for (const [x, y] of pts) { const a = PL.model.at(...frame.toLL(x, y)); m = Math.max(m, a ? zOf(a.ground) : ground(x, y)); }
+    return m;
+  };
+  /** Orbits round the thing chosen: one low looking across at it, one above looking down (and one between when the top is over twice the low one's height). */
+  function planOrbits() {
+    const ob = st.sel.obj, D = planDist(), m = PL.margin(), base = zOf(ob.base), top = zOf(ob.top), h = Math.max(1, top - base);
+    const half = Math.min(ob.size[0], ob.size[1]) / 2, mid = base + 0.45 * h;
+    const aim = (z) => Math.max(-80, Math.min(0, -Math.round(Math.atan2(z - mid, D + half * 0.5) / D2R)));
+    // (the low one clear of the ground on its circle, a slope included)
+    const c = xyOf(ob.centreLL), R = Math.max(...ob.outlineLL.map((q) => { const p = xyOf(q); return Math.hypot(p[0] - c[0], p[1] - c[1]); })) + D;
+    const onRing = groundMax(Array.from({ length: 24 }, (_, k) => [c[0] + R * Math.sin((k * Math.PI) / 12), c[1] + R * Math.cos((k * Math.PI) / 12)]));
+    const z1 = Math.max(base + 0.5 * h, onRing + m + 1.5), z3 = Math.max(top + Math.max(m + 1, 0.5 * D), z1 + 3);
+    const zs = z3 - base > 2 * (z1 - base) ? [z1, base + Math.sqrt((z1 - base) * (z3 - base)), z3] : [z1, z3];
+    const name = KIND_NAME[ob.kind] === 'it' ? 'the thing' : KIND_NAME[ob.kind];
+    return zs.map((z) => ({ mPattern: 'orbit', mAlt: r1(z), mPitch: aim(z), mFront: 88, mMargin: Math.round(D), mTrigger: 'waypoint', mHover: 1, mSpeed: '', xArea: ob.outlineLL, xName: name }));
+  }
+  function planWall() {
+    const { obj: ob, wall } = st.sel, D = Math.max(planDist(), PL.margin() + 1), base = zOf(ob.base), top = zOf(ob.top);
+    // (the lowest row clear of the ground where the drone flies, D out from the wall)
+    const a = xyOf(wall.aLL), b = xyOf(wall.bLL), out = [wall.out[0] * D, wall.out[1] * D];
+    const low = groundMax(Array.from({ length: 9 }, (_, k) => [a[0] + ((b[0] - a[0]) * k) / 8 + out[0], a[1] + ((b[1] - a[1]) * k) / 8 + out[1]])) + PL.margin() + 0.5;
+    return [{ mPattern: 'facade', mAlt: r1(Math.max(top, base + 3, low)), mPitch: 0, mFront: 75, mSide: 65, mMargin: Math.round(D), mTrigger: 'waypoint', mHover: 1, mSpeed: '',
+      xWall: { a: wall.aLL, b: wall.bLL, out: wall.out, z0: r1(Math.max(base + 2, low)) }, xArea: ob.outlineLL, xName: KIND_NAME[ob.kind] === 'it' ? 'the thing' : KIND_NAME[ob.kind] }];
+  }
+  function planTop() {
+    const ob = st.sel.obj, D = planDist();
+    return [{ mPattern: 'grid', mAlt: r1(zOf(ob.top) + Math.max(D, PL.margin() + 3)), mPitch: -90, mFront: 80, mSide: 70, mMargin: 3, mTrigger: 'waypoint', mHover: 0, mSpeed: '', mAngle: '',
+      xArea: ob.rectLL || ob.outlineLL, xName: `over ${KIND_NAME[ob.kind] === 'it' ? 'the thing' : KIND_NAME[ob.kind]}` }];
+  }
+  // ---- a shot: the drone placed and its camera turned by hand, as the photo will be ----
+  function startShot() {
+    const ob = st.sel?.obj, D = planDist();
+    st.follow = false; st.camMain = false; st.playing = false;
+    if (ob) {
+      // from where you are looking, D out from the thing, a little above its top, facing its middle
+      const c = xyOf(ob.centreLL), { eye } = eyeOf(view);
+      let dx = eye[0] - c[0], dy = eye[1] - c[1];
+      const l = Math.hypot(dx, dy) || 1, r = Math.max(ob.size[0], ob.size[1]) / 2 + D;
+      dx /= l; dy /= l;
+      const x = c[0] + dx * r, y = c[1] + dy * r, z = zOf(ob.top) + 2, mid = (zOf(ob.top) + zOf(ob.base)) / 2;
+      st.shot = { x, y, z, yaw: (Math.atan2(c[0] - x, c[1] - y) / D2R + 360) % 360, pitch: -Math.atan2(z - mid, r) / D2R };
+    } else {
+      const { f } = eyeOf(view), k = Math.min(view.dist, 40), t = view.target;
+      const x = t[0] - f[0] * k, y = t[1] - f[1] * k;
+      st.shot = { x, y, z: Math.max(ground(x, y) + 5, t[2] - f[2] * k), yaw: view.yaw, pitch: -view.pitch };
+    }
+    ui.shotbar.hidden = false; ui.plan.hidden = true; ui.root.classList.add('sim-shooting');
+    syncButtons(); kick();
+  }
+  function endShot() { st.shot = null; ui.shotbar.hidden = true; ui.plan.hidden = false; ui.root.classList.remove('sim-shooting'); kick(); }
+  /** Move the shot: sideways (right), forwards (along the view, level), up (metres). */
+  function shotMove(right, fwd, upM) {
+    const s = st.shot, y = s.yaw * D2R;
+    s.x += Math.cos(y) * right + Math.sin(y) * fwd; s.y += -Math.sin(y) * right + Math.cos(y) * fwd;
+    s.z = Math.max(ground(s.x, s.y) + 1, s.z + upM);
+    kick();
+  }
+  // what the camera looks at, and how far
+  function shotAim() {
+    const s = st.shot, { f } = cameraAxes(s.yaw, s.pitch), h = rayGround([s.x, s.y, s.z], f, ground, 2000);
+    return h[3] ? Math.hypot(h[0] - s.x, h[1] - s.y, h[2] - s.z) : null;
+  }
+  function shotHud() {
+    const s = st.shot, [la, lo] = frame.toLL(s.x, s.y), agl = s.z - ground(s.x, s.y), aim = shotAim();
+    const c = PL.model.clearAt(la, lo, zBack(s.z), PL.margin());
+    ui.hud.innerHTML = `<div class="sim-phase"><b>Setting up a shot</b> ${planInfo?.flights?.length ? '' : ''}</div>` +
+      `<div><span>Height</span><b>${fmt(s.z)} m</b></div><div><span>Above ground</span><b class="${agl < 3 ? 'bad' : ''}">${fmt(agl)} m</b></div>` +
+      `<div><span>Facing</span><b>${fmt(s.yaw)}°</b></div><div><span>Camera</span><b>${fmt(s.pitch)}°</b></div>` +
+      `<div><span>To what it sees</span><b>${aim != null ? `${fmt(aim, 1)} m` : '–'}</b></div>` +
+      `<div><span>Clearance</span><b class="${c ? 'bad' : ''}">${c ? `${fmt(c.d, 1)} m${c.object ? ` from ${KIND_NAME[c.object.kind].replace('it', 'something')}` : ''}` : `over ${fmt(PL.margin())} m`}</b></div>`;
+  }
+  function addShot() {
+    const s = st.shot, [lat, lon] = frame.toLL(s.x, s.y), aim = shotAim(), ob = st.sel?.obj;
+    let hd = ((s.yaw + 540) % 360) - 180;
+    const shot = { lat, lon, height: r1(s.z), heading: r1(hd) || 0, pitch: Math.round(s.pitch), dist: aim ? r1(aim) : null };
+    apply(PL.addShot(shot, { name: ob ? KIND_NAME[ob.kind].replace(/^it$/, 'the thing') : null, outline: ob?.outlineLL || null }));
+    o.toast?.('Shot added to the plan: set up another, or Done.');
+  }
+  if (PL) {
+    ui.planBtn.hidden = false;
+    ui.planBtn.addEventListener('click', () => { if (st.shot) endShot(); ui.plan.hidden = !ui.plan.hidden; ui.planBtn.classList.toggle('on', !ui.plan.hidden); if (!ui.plan.hidden) { ui.opts.hidden = true; ui.mlist.hidden = true; } });
+    ui.pclose.addEventListener('click', () => { ui.plan.hidden = true; ui.planBtn.classList.remove('on'); });
+    ui.porbit.addEventListener('click', () => { if (st.sel) apply(PL.addFlights(planOrbits())); });
+    ui.pwall.addEventListener('click', () => { if (st.sel?.wall) apply(PL.addFlights(planWall())); });
+    ui.ptop.addEventListener('click', () => { if (st.sel) apply(PL.addFlights(planTop())); });
+    ui.pshot.addEventListener('click', startShot);
+    ui.pshotHere.addEventListener('click', () => { st.sel = null; makeSel(); startShot(); });
+    ui.pundo.addEventListener('click', () => apply(PL.undo()));
+    ui.shotbar.addEventListener('click', (e) => {
+      const a = e.target.closest('button')?.dataset.a;
+      if (!a || !st.shot) return;
+      if (a === 'add') addShot();
+      else if (a === 'done') endShot();
+      else shotMove(...{ up: [0, 0, 1], down: [0, 0, -1], left: [-2, 0, 0], right: [2, 0, 0], near: [0, 2, 0], far: [0, -2, 0] }[a]);
+    });
+    // (on a phone the panel would cover half the site: it opens when something is tapped)
+    if (!phone) { ui.plan.hidden = false; ui.planBtn.classList.add('on'); } else o.toast?.('Tap a building or a tree to plan around it (Plan for more).');
+    syncPlan();
   }
 
   // ---------------- buttons ----------------
@@ -1118,7 +1359,7 @@ export async function openSim(o) {
     if (!document.querySelector('.view3d:not([hidden])')) document.body.classList.remove('v3-open');
   };
   const onKey = (e) => {
-    if (e.key === 'Escape') { if (!ui.opts.hidden) ui.opts.hidden = true; else if (!ui.mlist.hidden) ui.mlist.hidden = true; else close(); }
+    if (e.key === 'Escape') { if (st.shot) endShot(); else if (!ui.opts.hidden) ui.opts.hidden = true; else if (!ui.mlist.hidden) ui.mlist.hidden = true; else close(); }
     else if ((e.key === ']' || e.key === '[') && o.missions.length > 1) goMission(st.k + (e.key === ']' ? 1 : -1), st.playing);
     else if (e.key === ' ' && e.target === document.body) { e.preventDefault(); ui.play.click(); }
   };
@@ -1131,10 +1372,21 @@ export async function openSim(o) {
   resize();
   kick();
   try { await load(); } catch (e) { status(`Could not simulate it: ${e.message}`); }
+  if (PL && !closed) apply(PL.state(), false);
   return { close, state: () => ({ t: st.t, duration: S?.stats.duration, stats: S?.stats, warnings: S?.warnings, playing: st.playing, imagery: !!texInfo, heights: terr?.heights,
     k: st.k, missions: o.missions.length, total: allS.reduce((a, F) => a + (F?.stats.duration || 0), 0), home: st.home,
     mine: st.mine, site: mine ? { name: mine.name, fit: siteFit, cells: siteG ? siteG.nx * siteG.ny : 0, mesh: B.site?.count || 0, model: B.model?.count || 0, splats: splats?.n || 0, hasSplats: mine.splats?.n || 0 } : null, ground }),
-    seek(t) { st.t = Math.max(0, Math.min(S?.stats.duration || 0, t)); kick(); } };
+    seek(t) { st.t = Math.max(0, Math.min(S?.stats.duration || 0, t)); kick(); },
+    // (for tests: planning)
+    plan: () => (PL ? { sel: st.sel ? { id: st.sel.obj.id, kind: st.sel.obj.kind, wall: !!st.sel.wall } : null, shot: st.shot ? { ...st.shot } : null, info: planInfo ? { summary: planInfo.summary, conflicts: planInfo.conflicts.length, missions: planInfo.missions.length, error: planInfo.error } : null, objects: PL.model.objects.length, missions: o.missions.length, lines: { objs: B.objs?.n || 0, sel: B.sel?.n || 0, conf: B.conf?.n || 0 } } : null),
+    selectAt: (la, lo) => (PL ? selectAt(la, lo) : null),
+    objects: () => (PL ? PL.model.objects.map((ob) => ({ id: ob.id, kind: ob.kind, height: ob.height, area: ob.area, green: ob.green, rough: ob.rough, fill: ob.fill, base: zOf(ob.base), centreLL: ob.centreLL, zTop: zOf(ob.top), surface: ground(...xyOf(ob.centreLL)) })) : []),
+    /** Where a place shows on the screen (the orbit view), in page pixels. */
+    screenOf(la, lo, h) {
+      const [x, y] = frame.toXY(la, lo), r = cv.getBoundingClientRect(), c = orbitCam(r.width / r.height).vp, v = [x, y, h, 1];
+      const q = [0, 1, 2, 3].map((i) => c[i] * v[0] + c[4 + i] * v[1] + c[8 + i] * v[2] + c[12 + i] * v[3]);
+      return [r.left + ((q[0] / q[3] + 1) / 2) * r.width, r.top + ((1 - q[1] / q[3]) / 2) * r.height];
+    } };
 }
 
 // ---------------- the page ----------------
@@ -1174,7 +1426,25 @@ function build() {
       <button class="btn sim-follow" type="button" aria-pressed="false">Follow</button>
       <button class="btn sim-cam" type="button" aria-pressed="false">Camera</button>
       <button class="btn sim-reset" type="button" aria-label="Whole route">⟲</button>
+      <button class="btn sim-planbtn" type="button" hidden>Plan</button>
       <button class="btn sim-optsbtn" type="button" aria-label="Options">⚙</button>
+    </div>
+    <div class="sim-plan" hidden>
+      <div class="sim-optrow"><b>Plan on the site</b><span><button type="button" class="btn sim-pundo" disabled>Undo</button> <button type="button" class="btn sim-pclose" aria-label="Hide">✕</button></span></div>
+      <div class="muted small sim-psum"></div>
+      <div class="small sim-pickhint">Tap a building or a tree (their tops are ringed) to plan around it, or set up a shot from anywhere.</div>
+      <div class="sim-picked" hidden>
+        <div class="sim-pickname"></div>
+        <label class="sim-optrow"><span>Distance from it (m)</span><input type="number" class="sim-pdist" min="2" max="80" step="1"></label>
+        <div class="sim-pbtns"><button type="button" class="btn sim-porbit">Orbit it</button><button type="button" class="btn sim-pwall">Close-up of this wall</button><button type="button" class="btn sim-ptop">Grid over it</button><button type="button" class="btn sim-pshot">Set up a shot of it</button></div>
+      </div>
+      <div class="sim-optrow"><button type="button" class="btn sim-pshothere">Set up a shot from here</button></div>
+      <ul class="advice sim-pconf"></ul>
+    </div>
+    <div class="sim-shotbar" hidden>
+      <span class="small sim-shothint">Drag to turn and tilt the camera.</span>
+      <div class="sim-pbtns"><button type="button" class="btn" data-a="up" aria-label="Up 1 m">▲</button><button type="button" class="btn" data-a="down" aria-label="Down 1 m">▼</button><button type="button" class="btn" data-a="left" aria-label="Left 2 m">◀</button><button type="button" class="btn" data-a="right" aria-label="Right 2 m">▶</button><button type="button" class="btn" data-a="near">Closer</button><button type="button" class="btn" data-a="far">Further</button></div>
+      <div class="sim-pbtns"><button type="button" class="btn primary" data-a="add">Add this shot</button><button type="button" class="btn" data-a="done">Done</button></div>
     </div>
     <div class="sim-credit"></div>`;
   document.body.appendChild(root);
@@ -1187,6 +1457,8 @@ function build() {
     mineSeg: q('.sim-mine'), mineModel: q('.sim-minemodel'), mineSplats: q('.sim-minesplats'), mineFile: q('.sim-minefile'), mineInfo: q('.sim-mineinfo'),
     droneSel: q('.sim-drone'), batt: q('.sim-batt'), moveHome: q('.sim-movehome'),
     mbtn: q('.sim-mbtn'), mlist: q('.sim-mlist'), mtot: q('.sim-mtot'), chain: q('.sim-chain'), mrows: q('.sim-mrows'),
+    planBtn: q('.sim-planbtn'), plan: q('.sim-plan'), psum: q('.sim-psum'), pundo: q('.sim-pundo'), pclose: q('.sim-pclose'), pickHint: q('.sim-pickhint'), picked: q('.sim-picked'), pickName: q('.sim-pickname'),
+    pdist: q('.sim-pdist'), porbit: q('.sim-porbit'), pwall: q('.sim-pwall'), ptop: q('.sim-ptop'), pshot: q('.sim-pshot'), pshotHere: q('.sim-pshothere'), pconf: q('.sim-pconf'), shotbar: q('.sim-shotbar'),
     warn: q('.sim-warn'), warnList: q('.sim-warnlist'), warnBtn: q('.sim-warnbtn'), warnClose: q('.sim-warnclose'), credit: q('.sim-credit'), clockAll: '',
   };
 }

@@ -368,6 +368,8 @@
             <option value="double">Double grid: second pass at 90° (crosshatch)</option>
             <option value="oblique">Oblique double grid: camera tilted (3D)</option>
             <option value="orbit">Orbit a structure, camera on its centre</option>
+            <option value="facade">Wall close-up (set up on the 3D site)</option>
+            <option value="shots">Shots (set up on the 3D site)</option>
           </select>
         </label>
         <div class="grid2">
@@ -376,7 +378,7 @@
           <label class="field">Front overlap (%)<input type="number" id="mFront" min="50" max="95" step="1" value="80"></label>
           <label class="field">Side overlap (%)<input type="number" id="mSide" min="30" max="90" step="1" value="70"></label>
           <label class="field">Line direction (°)<input type="number" id="mAngle" min="0" max="179" step="1" placeholder="auto"></label>
-          <label class="field">Extend past area (m)<input type="number" id="mMargin" min="0" max="200" step="1" value="10"></label>
+          <label class="field"><span id="mMarginLabel">Extend past area (m)</span><input type="number" id="mMargin" min="0" max="200" step="1" value="10"></label>
           <label class="field">Speed (m/s)<input type="number" id="mSpeed" min="1" max="15" step="0.1" placeholder="auto"></label>
           <label class="field">Gimbal pitch (°)<input type="number" id="mPitch" min="-90" max="-20" step="1" value="-90"></label>
         </div>
@@ -406,6 +408,19 @@
         </div>
         <label class="field">Max waypoints per mission<input type="number" id="mMaxWp" min="20" max="65535" step="1"></label>
         <label class="field">Usable flight time per battery (min)<input type="number" id="mBattery" min="5" max="60" step="1"></label>
+      </div>
+      <div class="card" id="mSiteCard">
+        <h2>Site model (3D)</h2>
+        <p class="muted small" id="mSiteInfo">Plan around what stands on a site you have mapped: the trees and buildings found in its map (and splats), shown here and on the 3D site, and every route checked against them.</p>
+        <div class="row wrap">
+          <button id="mSiteUse" class="btn" type="button">Use this project's site</button>
+          <button id="mPlan3d" class="btn primary" type="button">Plan in 3D</button>
+          <button id="mSiteTakeoff" class="btn" type="button">Set take-off point</button>
+        </div>
+        <div class="grid2" id="mSiteOpts" hidden>
+          <label class="check"><input type="checkbox" id="mClearOn" checked> Check routes against it</label>
+          <label class="field">Safety margin (m)<input type="number" id="mClearM" min="1" max="50" step="0.5" value="5"></label>
+        </div>
       </div>
       <div class="card">
         <h2>Plan</h2>

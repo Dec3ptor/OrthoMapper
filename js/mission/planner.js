@@ -14,6 +14,8 @@ export const PATTERNS = {
   double: 'Double grid',
   oblique: 'Oblique double grid',
   orbit: 'Orbit',
+  facade: 'Wall close-up',
+  shots: 'Shots',
 };
 
 /**
@@ -55,7 +57,10 @@ export function planFlights(area, flights, shared = {}) {
   const frame = new LocalFrame(lat0, lon0, 0);
   const toLL = (e, n) => { const g = frame.toGeodetic(e, n, 0); return [g[0], g[1]]; };
   const poly = area.map(([la, lo]) => { const e = frame.toENU(la, lo, 0); return [e[0], e[1]]; });
-  const F = flights.map((f) => flightPlan({ ...shared, ...f }, poly, toLL));
+  // (a flight may have its own outline: a thing on the site to orbit or fly over)
+  const polyOf = (A) => A.map(([la, lo]) => { const e = frame.toENU(la, lo, 0); return [e[0], e[1]]; });
+  const toEN = (la, lo) => { const e = frame.toENU(la, lo, 0); return [e[0], e[1]]; };
+  const F = flights.map((f) => flightPlan({ ...shared, ...f }, f.area?.length >= 3 ? polyOf(f.area) : poly, toLL, toEN));
   const photosAll = F.reduce((a, f) => a + f.lines.reduce((b, L) => b + L.photos, 0), 0);
   if (photosAll > MAX_PLAN_PHOTOS) throw tooBig(photosAll, ' (all its flights together)');
   const d = F[0].p.drone, many = F.length > 1;
@@ -113,11 +118,29 @@ export function planFlights(area, flights, shared = {}) {
         const w = { lat, lon, lineStart: k === 0, lineEnd: k === u.L.points.length - 1, line: li, photos: u.L.photos, ...own };
         if (q.height != null || many) w.height = hOf(q, f);
         if (q.heading != null) w.heading = q.heading;
+        if (q.pitch != null) w.pitch = q.pitch;
         if (q.pass) w.pass = true;
         return m.waypointsLL.push(w);
       });
     });
     delete m.units; delete m.transits;
+  }
+  // what stands on the site (shared.clearance: a path [[lat, lon, height above take-off]] → the
+  // spans too close to it): each mission's way from its first waypoint to its last
+  let conflicts = [];
+  if (shared.clearance) {
+    missions.forEach((m, mi) => {
+      const path = m.waypointsLL.map((w) => [w.lat, w.lon, w.height ?? F[w.flight]?.p.height ?? F[0].p.height]);
+      for (const c of shared.clearance(path)) {
+        const w = m.waypointsLL[c.from] || m.waypointsLL[0];
+        conflicts.push({ ...c, mission: mi, flight: w.flight ?? 0 });
+      }
+    });
+    if (conflicts.length) {
+      const what = (c) => (c.object ? `${c.object.kind === 'object' ? 'something' : `a ${c.object.kind}`} (${Math.round(c.object.height)} m tall)` : 'the ground');
+      const list = conflicts.slice(0, 4).map((c) => `mission ${c.mission + 1}, flight ${c.flight + 1}: ${Math.max(0, c.d).toFixed(1)} m from ${what(c)}${c.need != null ? `, clear above ${Math.ceil(c.need)} m` : ''}`).join('; ');
+      advice.unshift({ level: 'bad', text: `Too close to what stands on the site (${shared.clearanceMargin ?? 5} m margin) in ${conflicts.length} place${conflicts.length > 1 ? 's' : ''} (red on the map): ${list}${conflicts.length > 4 ? '…' : ''}. Fly higher or further off, or move the take-off point if the heights are wrong.` });
+    } else advice.push({ level: 'good', text: `Clear of everything the site model shows by at least ${shared.clearanceMargin ?? 5} m (from the first waypoint to the last). Thin things (wires, thin branches) may not be in it.` });
   }
   const total = missions.reduce((a, m) => ({ time: a.time + m.time, distance: a.distance + m.distance, photos: a.photos + m.photos, waypoints: a.waypoints + m.waypoints }), { time: 0, distance: 0, photos: 0, waypoints: 0 });
   if (missions.length > 1) advice.push({ level: 'info', text: `Split into ${missions.length} missions (waypoint limit ${maxWp} / about ${Math.round(maxTime / 60)} min of flying each).` });
@@ -142,7 +165,7 @@ export function planFlights(area, flights, shared = {}) {
   return {
     frame, poly, angle: f0.angle, speed: f0.speed, footprint: f0.fp, lineSpacing: f0.lineSpacing, photoSpacing: f0.photoSpacing, area: polygonAreaXY(poly), pattern: f0.pattern, orbit: f0.orbitInfo,
     missions, total, advice, height: f0.p.height, maxHeight: Math.max(...F.map((f) => f.hMax)), minHeight: Math.min(...F.map((f) => f.hMin)), pitch: f0.pitch, trigger: f0.trigger, hover: f0.hover, terrain: f0.terrain,
-    distanceInterval: f0.photoSpacing, timeInterval: f0.photoSpacing / f0.speed, end, flights: perFlight,
+    distanceInterval: f0.photoSpacing, timeInterval: f0.photoSpacing / f0.speed, end, flights: perFlight, conflicts,
     lineCoords: F.flatMap((f) => f.lines.map((L) => [toLL(L.a[0], L.a[1]), toLL(L.b[0], L.b[1])])),
   };
 }
@@ -152,21 +175,63 @@ function flightName(f) { return `${PATTERNS[f.pattern]} at ${Math.round(f.p.heig
 
 // One flight: its lines and points (east, north in the plan's frame; heights, headings), speed,
 // photo spacing, advice; lineTime(L) its time on a line. Not split into missions.
-function flightPlan(p, poly, toLL) {
+function flightPlan(p, poly, toLL, toEN) {
   const d = p.drone;
   const pattern = PATTERNS[p.pattern] ? p.pattern : p.crosshatch ? 'double' : 'grid';
-  const orbit = pattern === 'orbit';
-  const trigger = orbit ? 'waypoint' : p.trigger;
+  const orbit = pattern === 'orbit', own = pattern === 'facade' || pattern === 'shots';
+  const trigger = orbit || own ? 'waypoint' : p.trigger;
   const margin = p.margin ?? 0;
   let pitch = p.pitch ?? -90;
   if (pattern === 'oblique' && pitch <= -85) pitch = -60;
+  if (pattern === 'facade') pitch = Math.max(-45, Math.min(20, p.pitch > -85 ? p.pitch : 0));
   let fp = footprintAt(d, p.height);
   const lineSpacing = fp.across * (1 - p.side);
   let photoSpacing = fp.along * (1 - p.front);
   const angle = p.angle != null && isFinite(p.angle) ? p.angle : bestAngle(poly);
   const advice = [];
   let lines, orbitInfo = null;
-  if (orbit) {
+  if (pattern === 'facade') {
+    // a wall, close up: rows along it at a distance, from its foot to its top, the camera facing it
+    const W = p.wall;
+    if (!W) throw new Error('A wall close-up needs a wall: pick one on the 3D site.');
+    const A = toEN(W.a[0], W.a[1]), B = toEN(W.b[0], W.b[1]), len = Math.hypot(B[0] - A[0], B[1] - A[1]);
+    const ux = (B[0] - A[0]) / len, uy = (B[1] - A[1]) / len;
+    // (outwards: the side given, else to the right of a → b)
+    const ox = W.out ? W.out[0] : uy, oy = W.out ? W.out[1] : -ux;
+    const dist = Math.max(2, p.margin || 8);
+    fp = { ...footprintAt(d, dist), slant: dist };
+    const across = fp.across * (1 - p.front), up = fp.along * (1 - p.side);
+    if (!(across > 0.2 && up > 0.2)) throw new Error('The overlap is too high for this distance: the photos would be less than 20 cm apart.');
+    const z0 = W.z0 != null ? Math.min(p.height, W.z0) : Math.max(2, Math.min(p.height, 3)), z1 = Math.max(z0, p.height);
+    const rows = Math.max(1, Math.ceil((z1 - z0) / up) + 1), ext = fp.across * 0.3;
+    if (rows * Math.ceil((len + 2 * ext) / across) > MAX_PLAN_PHOTOS) throw tooBig(rows * (len + 2 * ext) / across);
+    let hd = Math.atan2(-ox, -oy) / DEG; if (hd <= -180) hd += 360;
+    lines = [];
+    for (let r = 0; r < rows; r++) {
+      const z = rows > 1 ? z1 - ((z1 - z0) * r) / (rows - 1) : z1, flip = r % 2 === 1;
+      const s0 = flip ? len + ext : -ext, s1 = flip ? -ext : len + ext;
+      const a = [A[0] + ux * s0 + ox * dist, A[1] + uy * s0 + oy * dist], b = [A[0] + ux * s1 + ox * dist, A[1] + uy * s1 + oy * dist];
+      const n = Math.max(2, Math.ceil((len + 2 * ext) / across) + 1);
+      const pts = Array.from({ length: n }, (_, k) => { const q = lerp(a, b, k / (n - 1)); return { e: q[0], n: q[1], height: Math.round(z * 10) / 10, heading: Math.round(hd * 10) / 10 || 0, photo: true }; });
+      lines.push({ a, b, length: len + 2 * ext, photos: n, points: pts });
+    }
+    photoSpacing = across;
+    orbitInfo = null;
+    advice.push({ level: 'info', text: `Wall close-up: ${rows} row${rows > 1 ? 's' : ''} from ${fmtM(z0)} to ${fmtM(z1)} m, ${fmtM(dist)} m from the wall, a photo every ${across.toFixed(1)} m (${(fp.gsd * 100).toFixed(2)} cm a pixel on it). The drone faces the wall: check nothing (a tree, a wire) is between it and the wall.` });
+  } else if (pattern === 'shots') {
+    // single photos, each where and as it was set up
+    const S = p.shots || [];
+    if (!S.length) throw new Error('No shots set up yet: set them up on the 3D site.');
+    const pts = S.map((q) => { const e = toEN(q.lat, q.lon); return { e: e[0], n: e[1], height: Math.round(q.height * 10) / 10, heading: Math.round(q.heading * 10) / 10, pitch: Math.round(q.pitch), photo: true }; });
+    let len = 0;
+    for (let k = 1; k < pts.length; k++) len += Math.hypot(pts[k].e - pts[k - 1].e, pts[k].n - pts[k - 1].n, pts[k].height - pts[k - 1].height);
+    lines = [{ a: [pts[0].e, pts[0].n], b: [pts[pts.length - 1].e, pts[pts.length - 1].n], length: len, photos: pts.length, points: pts }];
+    const dists = S.map((q) => q.dist).filter((x) => x > 0);
+    fp = { ...footprintAt(d, dists.length ? dists.reduce((a, b) => a + b) / dists.length : p.height), slant: true };
+    photoSpacing = len / Math.max(1, pts.length - 1) || 1;
+    pitch = pts[0].pitch;
+    advice.push({ level: 'info', text: `${pts.length} shot${pts.length > 1 ? 's' : ''} set up on the 3D site, flown in the order set up, the drone stopping and turning for each.` });
+  } else if (orbit) {
     // a circle around the outline, the camera turned to its centre
     const c = centroid(poly);
     const r = Math.max(5, Math.max(...poly.map((q) => dist(q, c))) + margin);
@@ -208,7 +273,7 @@ function flightPlan(p, poly, toLL) {
 
   // heights: flat, or following the ground
   let terrain = null;
-  if (p.terrain) {
+  if (p.terrain && !own) {
     const T = p.terrain, t0 = T.at(T.takeoff[0], T.takeoff[1]);
     if (t0 == null) advice.push({ level: 'bad', text: 'The take-off point is outside the height map: move it, or use another height source.' });
     else {
@@ -244,12 +309,13 @@ function flightPlan(p, poly, toLL) {
   if (!speed) {
     speed = Math.min(d.maxSpeed, blurLimit);
     if (trigger !== 'waypoint') speed = Math.min(speed, photoSpacing / (d.minInterval * 1.1));
-    speed = Math.min(speed, trigger === 'waypoint' ? (orbit ? 5 : 8) : 10);
+    speed = Math.min(speed, trigger === 'waypoint' ? (orbit || own ? 5 : 8) : 10);
     if (d.shutter === 'rolling') speed = Math.min(speed, 8);
     speed = Math.max(1, Math.floor(speed * 10) / 10);
   }
   const hover = trigger === 'waypoint' ? Math.max(0, Math.min(10, p.hover || 0)) : 0;
   if (hMax > 120) advice.push({ level: 'warn', text: terrain ? `Waypoints reach ${Math.round(hMax)} m above the take-off point: over the usual 120 m limit, and the drone's own height limit may stop the mission. Take off from higher ground or fly lower.` : 'Above 120 m (400 ft): over the usual legal limit in the UK, EU, US and many other places.' });
+  if (!terrain && hMin < -0.5) advice.push({ level: 'warn', text: `Some waypoints are below the take-off point (down to ${Math.round(hMin)} m): the drone flies lower than where it took off. Some apps and drones refuse that; if so, take off from lower ground and plan again.` });
   if (terrain && hMin < 5) advice.push({ level: 'bad', text: `Some waypoints are only ${Math.round(hMin)} m above the take-off point (the ground drops below it, or rises less than expected). Check the route is clear.` });
   if (trigger !== 'waypoint' && photoSpacing / speed < d.minInterval) advice.push({ level: 'bad', text: `Photos would be ${(photoSpacing / speed).toFixed(1)} s apart; this camera needs ${d.minInterval} s. Slow down or reduce front overlap.` });
   const blurPx = (speed * (1 / 1000)) / fp.gsd;
@@ -263,8 +329,8 @@ function flightPlan(p, poly, toLL) {
     if (orbitInfo.radius > 120) advice.push({ level: 'warn', text: 'Orbits suit a single building or structure: outline just that (the circle runs "Extend past area" metres outside it). For a large area, use a grid or an oblique double grid.' });
   }
   if (pattern === 'oblique') advice.push({ level: 'info', text: `Camera tilted to ${pitch}°: lines run ${Math.round(p.height * Math.tan((90 + pitch) * DEG))} m past the area so its edges are seen from all four sides. Good for 3D models; for a flat map, a grid at -90° is sharper.` });
-  if (!orbit && (p.front < 0.7 || p.side < 0.6)) advice.push({ level: 'warn', text: 'Low overlap: 75–80% front and 65–75% side give much better maps (more over trees).' });
-  if (!orbit) {
+  if (!orbit && !own && (p.front < 0.7 || p.side < 0.6)) advice.push({ level: 'warn', text: 'Low overlap: 75–80% front and 65–75% side give much better maps (more over trees).' });
+  if (!orbit && !own) {
     // parallax at seams: photos B apart from height H see a thing h tall about h·B/H apart
     const side = lineSpacing / p.height, front = photoSpacing / p.height, cm = (x) => Math.round(x * 100);
     advice.push({
@@ -273,7 +339,7 @@ function flightPlan(p, poly, toLL) {
         (side > 0.35 ? `For sites with fences, posts or buildings, ${Math.ceil((1 - (0.3 * p.height) / fp.across) * 100 / 5) * 5}% side overlap brings it to about 30 cm. ` : '') + 'Flying higher does not reduce it; only more overlap does.',
     });
   }
-  if (!terrain) advice.push({ level: 'info', text: 'Heights are relative to the take-off point and do not follow terrain. On slopes, turn on "Follow the ground", take off from the highest point, or raise the height.' });
+  if (!terrain && !own) advice.push({ level: 'info', text: 'Heights are relative to the take-off point and do not follow terrain. On slopes, turn on "Follow the ground", take off from the highest point, or raise the height.' });
 
   const stopTime = 2.5 + hover; // s per stop-and-shoot waypoint (decelerate, shoot, accelerate)
   const lineTime = (L) => L.length / speed + (trigger === 'waypoint' ? L.photos * stopTime : 6);

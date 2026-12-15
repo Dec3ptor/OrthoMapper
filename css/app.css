@@ -417,7 +417,22 @@ body.v3-open { overscroll-behavior: none; }
 .sim-bar .sim-play { min-width: 44px; font-size: 15px; }
 .sim-clock { font-variant-numeric: tabular-nums; min-width: 84px; }
 .sim-credit { position: absolute; left: 8px; right: 8px; bottom: calc(var(--simbar, 60px) + 3px); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 10px; color: rgba(255,255,255,.75); text-shadow: 0 1px 2px #000; pointer-events: none; }
-.sim-opts[hidden], .sim-warn[hidden], .sim-inset[hidden], .sim-mlist[hidden], .sim-mbtn[hidden] { display: none; }
+.sim-opts[hidden], .sim-warn[hidden], .sim-inset[hidden], .sim-mlist[hidden], .sim-mbtn[hidden], .sim-plan[hidden], .sim-shotbar[hidden], .sim-picked[hidden], .sim-pickhint[hidden], .sim-planbtn[hidden] { display: none; }
+.sim-plan { position: absolute; z-index: 4; left: 10px; bottom: calc(var(--simbar, 60px) + 8px); width: min(360px, calc(100vw - 20px)); max-height: calc(100% - var(--simbar, 60px) - 90px); overflow: auto; background: rgba(10,14,16,.95); border: 1px solid #3b4a4e; border-radius: 12px; padding: 12px; display: grid; gap: 8px; font-size: 13px; }
+.sim-plan .btn, .sim-shotbar .btn { background: #232b2e; color: #eef3f3; border-color: #3b4a4e; }
+.sim-plan .btn:disabled { opacity: .45; }
+.sim-plan .btn.primary, .sim-shotbar .btn.primary { background: var(--accent); color: #fff; }
+.sim-plan input[type=number] { width: 70px; min-height: 32px; border-radius: 8px; border: 1px solid #3b4a4e; background: #232b2e; color: #eef3f3; padding: 0 6px; }
+.sim-picked { display: grid; gap: 8px; padding: 8px; border-radius: 10px; background: rgba(255,214,0,.1); border: 1px solid rgba(255,214,0,.35); }
+.sim-pickname { font-weight: 600; }
+.sim-pbtns { display: flex; flex-wrap: wrap; gap: 6px; }
+.sim-plan .advice { margin: 0; }
+.sim-plan .advice li { background: rgba(255,255,255,.07); color: #eef3f3; }
+.sim-plan .advice li.bad { background: rgba(198,40,40,.4); } .sim-plan .advice li.good { background: rgba(46,125,50,.4); }
+.sim-shotbar { position: absolute; z-index: 4; left: 50%; transform: translateX(-50%); bottom: calc(var(--simbar, 60px) + 8px); width: min(460px, calc(100vw - 20px)); background: rgba(10,14,16,.92); border: 1px solid #3b4a4e; border-radius: 12px; padding: 10px; display: grid; gap: 8px; justify-items: center; }
+.sim-shotbar .btn { min-width: 44px; }
+@media (max-width: 700px) { .sim-plan { left: 6px; right: 6px; width: auto; max-height: 48vh; } .sim.sim-shooting .sim-hud { font-size: 12px; } .sim-shotbar { padding: 6px; gap: 6px; } .sim-shotbar .btn { min-width: 38px; padding: 6px 9px; min-height: 36px; } .sim-shothint { display: none; } }
+
 .sim-headrow { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .sim-headrow .sim-title { overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 .sim-mbtn { border: 0; border-radius: 12px; padding: 3px 10px; background: var(--accent); color: #fff; font-size: 13px; font-weight: 600; white-space: nowrap; flex: none; align-self: flex-start; }

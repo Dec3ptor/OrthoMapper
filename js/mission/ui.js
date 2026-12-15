@@ -40,7 +40,7 @@ const PRESETS = {
   },
 };
 
-export function initPlanner(map, L, { toast, getProject = () => null, log = () => {} }) {
+export function initPlanner(map, L, { toast, getProject = () => null, log = () => {}, splatKey = () => null }) {
   const group = L.layerGroup();
   const planLayer = L.layerGroup().addTo(group);
   let area = [];
@@ -62,6 +62,9 @@ export function initPlanner(map, L, { toast, getProject = () => null, log = () =
   const FLIGHT = ['mPreset', 'mPattern', 'mAlt', 'mFront', 'mSide', 'mAngle', 'mMargin', 'mSpeed', 'mPitch', 'mTrigger', 'mHover'];
   const readFlight = () => Object.fromEntries(FLIGHT.map((f) => [f, $(f).value]));
   const writeFlight = (F) => { for (const f of FLIGHT) if (F[f] != null) $(f).value = F[f]; };
+  // (a flight set up on the 3D site keeps what the form has no field for: x… — its outline, wall, shots, name)
+  const extras = (F) => Object.fromEntries(Object.entries(F || {}).filter(([k]) => k[0] === 'x'));
+  const plain = (F) => Object.fromEntries(Object.entries(F || {}).filter(([k]) => k[0] !== 'x'));
   let flights = Array.isArray(saved.flights) && saved.flights.length ? saved.flights : [readFlight()];
   let cur = Math.max(0, Math.min(flights.length - 1, saved.cur | 0));
   writeFlight(flights[cur]);
@@ -108,9 +111,9 @@ export function initPlanner(map, L, { toast, getProject = () => null, log = () =
   let dem = null, demKey = '', demFile = null, demBusy = null;
   function showTakeoff() {
     if (takeoffMarker) { group.removeLayer(takeoffMarker); takeoffMarker = null; }
-    if ($('mTerrain').value === 'off' || !takeoff) return;
+    if (($('mTerrain').value === 'off' && !siteM) || !takeoff) return;
     takeoffMarker = L.marker(takeoff, { draggable: true, title: 'Take-off point', icon: L.divIcon({ className: '', html: '<div style="background:#111;color:#fff;border:2px solid #fff;border-radius:50%;width:24px;height:24px;line-height:20px;text-align:center;font-weight:700;font-size:13px">H</div>', iconSize: [24, 24], iconAnchor: [12, 12] }) }).addTo(group);
-    takeoffMarker.on('dragend', (e) => { const p = e.target.getLatLng(); takeoff = [p.lat, p.lng]; save(); retryTerrain(); });
+    takeoffMarker.on('dragend', (e) => { const p = e.target.getLatLng(); takeoff = [p.lat, p.lng]; save(); retryTerrain(); replan(); });
   }
   function terrainChanged() {
     const mode = $('mTerrain').value;
@@ -122,11 +125,13 @@ export function initPlanner(map, L, { toast, getProject = () => null, log = () =
     retryTerrain();
   }
   $('mTerrain').addEventListener('change', () => { $('mPreset').value = 'custom'; terrainChanged(); replan(); });
-  $('mTakeoffBtn').addEventListener('click', () => {
-    placingTakeoff = !placingTakeoff;
-    $('mTakeoffBtn').textContent = placingTakeoff ? 'Click the map…' : 'Set take-off point';
-    map.getContainer().style.cursor = placingTakeoff ? 'crosshair' : '';
-  });
+  function placeTakeoff(on) {
+    placingTakeoff = on;
+    for (const b of ['mTakeoffBtn', 'mSiteTakeoff']) $(b).textContent = on ? 'Click the map…' : 'Set take-off point';
+    map.getContainer().style.cursor = on ? 'crosshair' : '';
+  }
+  $('mTakeoffBtn').addEventListener('click', () => placeTakeoff(!placingTakeoff));
+  $('mSiteTakeoff').addEventListener('click', () => placeTakeoff(!placingTakeoff));
   $('mDem').addEventListener('change', (e) => {
     const f = e.target.files[0];
     e.target.value = '';
@@ -194,8 +199,8 @@ export function initPlanner(map, L, { toast, getProject = () => null, log = () =
   function onMapClick(e) {
     if (placingTakeoff) {
       takeoff = [e.latlng.lat, e.latlng.lng];
-      $('mTakeoffBtn').click();
-      save(); showTakeoff(); retryTerrain();
+      placeTakeoff(false);
+      save(); showTakeoff(); retryTerrain(); replan();
       return;
     }
     if (!drawing) return;
@@ -221,9 +226,62 @@ export function initPlanner(map, L, { toast, getProject = () => null, log = () =
   $('mLocate').addEventListener('click', () => map.locate({ setView: true, maxZoom: 17 }));
   map.on('locationerror', () => toast('Location not available.'));
 
+  // ---- the site model: what stands on a mapped site (sitemodel.js), drawn here, routes checked against it ----
+  let siteM = null, siteBusy = null;
+  const siteLayer = L.layerGroup().addTo(group);
+  if (saved.clearOn === false) $('mClearOn').checked = false;
+  if (+saved.clearM > 0) $('mClearM').value = saved.clearM;
+  const margin = () => Math.max(1, +$('mClearM').value || 5);
+  const KIND = { tree: ['#2e7d32', 'Probably a tree'], building: ['#ef6c00', 'Probably a building'], object: ['#757575', 'Something'] };
+  const describeObj = (o) => `${KIND[o.kind][1]} · ${Math.round(o.height)} m tall · about ${Math.round(o.size[0])} × ${Math.round(o.size[1])} m`;
+  function drawSite() {
+    siteLayer.clearLayers();
+    if (!siteM) return;
+    for (const ob of siteM.objects) {
+      if (ob.outlineLL.length < 3) continue;
+      L.polygon(ob.outlineLL, { color: KIND[ob.kind][0], weight: 1.5, fillOpacity: 0.2 }).bindTooltip(describeObj(ob)).addTo(siteLayer);
+    }
+  }
+  /** The site model of the project open (made once; a promise). */
+  function useSite() {
+    const pr = getProject();
+    if (siteM && siteM.project === pr) return Promise.resolve(siteM);
+    if (!pr?.recon || !pr.map || pr.scan) { toast('Make a map of the site first (the Map tab): its heights, and its splats when made, are the site model.'); return Promise.resolve(null); }
+    if (siteBusy) return siteBusy;
+    const info = $('mSiteInfo');
+    siteBusy = (async () => {
+      try {
+        const { siteModel } = await import('./sitemodel.js');
+        const M = await siteModel(pr, { splat: splatKey(), onStatus: (t) => { info.textContent = t; } });
+        if (!M) { info.textContent = 'This project has no map to read.'; return null; }
+        M.project = pr; siteM = M;
+        const c = M.counts, n = (k, one, many) => `${c[k]} ${c[k] === 1 ? one : many}`;
+        info.innerHTML = `<b>${M.name}</b>: ${n('building', 'building', 'buildings')}, ${n('tree', 'tree', 'trees')} and ${n('object', 'other thing', 'other things')} over 2 m tall found in ${M.source} (every ${M.cell.toFixed(1)} m). ` +
+          (M.coarse ? 'These heights are from the tie points only, so rough: make the dense surface or splats for a closer model. ' : '') +
+          'Wires, thin branches and poles are not in it: keep a margin, and keep watching the drone.';
+        $('mSiteOpts').hidden = false;
+        // the take-off point: where the photos' flight started, until one is set
+        if (!takeoff) {
+          const { projectShots } = await import('./replayproject.js');
+          const sh = projectShots(pr).sort((a, b) => (a.t ?? 0) - (b.t ?? 0));
+          if (sh.length) { takeoff = [sh[0].lat, sh[0].lon]; save(); }
+        }
+        drawSite(); showTakeoff();
+        if (area.length < 3 && M.objects.length) map.fitBounds(L.latLngBounds(M.objects.flatMap((ob) => ob.outlineLL)).pad(0.3));
+        replan();
+        return M;
+      } catch (e) { info.textContent = `Could not read the site: ${e.message}`; log(`Site model: ${e.message}`, 'warn'); return null; }
+      finally { siteBusy = null; }
+    })();
+    return siteBusy;
+  }
+  $('mSiteUse').addEventListener('click', () => useSite());
+  $('mClearOn').addEventListener('change', () => { save(); replan(); });
+  $('mClearM').addEventListener('input', () => { save(); replan(); });
+
   // ---- plan ----
   let timer = null;
-  function replan() { flights[cur] = readFlight(); clearTimeout(timer); timer = setTimeout(doPlan, 120); save(); }
+  function replan() { flights[cur] = { ...extras(flights[cur]), ...readFlight() }; clearTimeout(timer); timer = setTimeout(doPlan, 120); save(); }
   // each flight's settings; those all share (the drone, limits, the ground, the end)
   function flightParams(F) {
     const num = (id) => (F[id] == null || F[id] === '' ? null : +F[id]);
@@ -231,6 +289,7 @@ export function initPlanner(map, L, { toast, getProject = () => null, log = () =
       height: num('mAlt') || 80, front: (num('mFront') ?? 80) / 100, side: (num('mSide') ?? 70) / 100,
       angle: num('mAngle'), margin: num('mMargin') ?? 0, speed: num('mSpeed'), pitch: num('mPitch') ?? -90,
       trigger: F.mTrigger || 'waypoint', pattern: F.mPattern || 'grid', hover: num('mHover') || 0,
+      area: F.xArea || null, wall: F.xWall || null, shots: F.xShots || null,
     };
   }
   function shared() {
@@ -238,12 +297,14 @@ export function initPlanner(map, L, { toast, getProject = () => null, log = () =
     return {
       drone: drone(), maxWaypoints: num('mMaxWp'), battery: num('mBattery'), end: $('mEnd').value,
       terrain: $('mTerrain').value !== 'off' && dem && takeoff ? { at: dem.at, takeoff, source: dem.source, bare: !!dem.bare } : null,
+      clearance: siteM && $('mClearOn').checked ? (path) => siteM.check(path, margin(), takeoff) : null, clearanceMargin: margin(),
     };
   }
 
   // ---- the flights' list: choose one to edit, add, move, remove ----
   let fitRoute = false; // (after adding a flight: the map zoomed out to the whole route)
-  const flightName = (F) => `${PATTERNS[F.mPattern] || 'Grid'} at ${F.mAlt || 80} m`;
+  const flightName = (F) => F.mPattern === 'shots' ? `${F.xShots?.length || 0} shot${F.xShots?.length === 1 ? '' : 's'}${F.xName ? ` of ${F.xName}` : ''}`
+    : `${PATTERNS[F.mPattern] || 'Grid'}${F.xName ? ` of ${F.xName}` : ''} at ${F.mAlt || 80} m`;
   const END = { goHome: 'return home and land', autoLand: 'land where it finishes', noAction: 'hover where it finishes', gotoFirstWaypoint: 'fly back to the first waypoint' };
   function renderFlights() {
     const n = flights.length;
@@ -259,7 +320,7 @@ export function initPlanner(map, L, { toast, getProject = () => null, log = () =
     $('mFlightTitle').textContent = n > 1 ? `Flight ${cur + 1} of ${n}: ${flightName(flights[cur])}` : 'Flight';
   }
   function choose(k) {
-    flights[cur] = readFlight();
+    flights[cur] = { ...extras(flights[cur]), ...readFlight() };
     cur = k;
     writeFlight(flights[cur]);
     syncGsd(); renderFlights(); replan();
@@ -268,7 +329,7 @@ export function initPlanner(map, L, { toast, getProject = () => null, log = () =
     const row = e.target.closest('.flight-row[data-k]');
     if (!row) return;
     const k = +row.dataset.k, act = e.target.closest('button')?.dataset.act;
-    flights[cur] = readFlight();
+    flights[cur] = { ...extras(flights[cur]), ...readFlight() };
     if (act === 'up' || act === 'down') {
       const j = act === 'up' ? k - 1 : k + 1;
       if (j < 0 || j >= flights.length) return;
@@ -283,8 +344,8 @@ export function initPlanner(map, L, { toast, getProject = () => null, log = () =
   });
   // a new flight: the one being edited copied, as the pattern asked for (another orbit 20 m higher)
   document.querySelectorAll('[data-add]').forEach((b) => b.addEventListener('click', () => {
-    flights[cur] = readFlight();
-    const pattern = b.dataset.add, last = flights[flights.length - 1], F = { ...flights[cur], mPattern: pattern, mPreset: 'custom' };
+    flights[cur] = { ...extras(flights[cur]), ...readFlight() };
+    const pattern = b.dataset.add, last = flights[flights.length - 1], F = { ...plain(flights[cur]), mPattern: pattern, mPreset: 'custom' };
     F.mPitch = pattern === 'oblique' ? '-60' : '-90';
     if (pattern === 'orbit') {
       F.mTrigger = 'waypoint';
@@ -298,10 +359,13 @@ export function initPlanner(map, L, { toast, getProject = () => null, log = () =
     toast(`Added flight ${cur + 1}: ${flightName(F)}. Its settings are below.`);
   }));
   function triggerUi() {
-    const orbit = $('mPattern').value === 'orbit', stop = orbit || $('mTrigger').value === 'waypoint';
+    const pat = $('mPattern').value, orbit = pat === 'orbit' || pat === 'facade' || pat === 'shots', stop = orbit || $('mTrigger').value === 'waypoint';
     $('mTrigger').disabled = orbit;
+    $('mMarginLabel').textContent = pat === 'facade' ? 'Distance from the wall (m)' : pat === 'orbit' ? 'Distance outside the outline (m)' : 'Extend past area (m)';
     $('mHoverRow').hidden = !stop;
-    $('mTriggerNote').textContent = orbit ? 'An orbit always stops at each photo, turned to the centre.'
+    $('mTriggerNote').textContent = pat === 'facade' ? 'A wall close-up stops at each photo, facing the wall: the height is its top row; the rows go down to the foot set on the 3D site.'
+      : pat === 'shots' ? 'Shots are set up on the 3D site (Plan in 3D): the drone stops at each, turned and tilted as set.'
+      : orbit ? 'An orbit always stops at each photo, turned to the centre.'
       : stop ? 'The drone stops, (optionally) pauses, shoots and moves on: slower, but every photo is sharp and undistorted.'
         : drone().shutter === 'rolling' ? 'This camera has a rolling shutter: photos taken while moving are slightly skewed, which shows as small misalignments in the map.' : '';
   }
@@ -360,6 +424,8 @@ export function initPlanner(map, L, { toast, getProject = () => null, log = () =
       const s = w[0];
       L.marker([s.lat, s.lon], { icon: L.divIcon({ className: '', html: `<div style="background:${colOf(s)};color:#fff;border-radius:10px;padding:0 6px;font-weight:700;font-size:12px;white-space:nowrap">Start ${plan.missions.length > 1 ? k + 1 : ''}</div>`, iconAnchor: [0, 22] }), interactive: false }).addTo(planLayer);
     });
+    // too close to what stands on the site: red
+    for (const c of plan.conflicts || []) L.circleMarker(c.at, { radius: 8, color: '#d50000', weight: 3, fillOpacity: 0.25 }).bindTooltip(`Too close: ${Math.max(0, c.d).toFixed(1)} m from ${c.object ? `a ${c.object.kind === 'object' ? 'thing' : c.object.kind} ${Math.round(c.object.height)} m tall` : 'the ground'} (mission ${c.mission + 1})`).addTo(planLayer);
     if (fitRoute) {
       fitRoute = false;
       const pts = plan.missions.flatMap((m) => m.waypointsLL.map((q) => [q.lat, q.lon]));
@@ -420,20 +486,104 @@ export function initPlanner(map, L, { toast, getProject = () => null, log = () =
     const sim = await openSim({ missions, drones: DRONES, droneKey, home: home ? home.slice() : null, battery: +$('mBattery').value || drone().battery, toast, site, start });
     if (sim) window.omSim = sim; // (for tests)
   }
+  // every mission of the plan as the simulator reads it: the very KMZ each downloads as
+  async function planMissions() {
+    if (!plan) return [];
+    const d = drone(), ph = placeholder && placeholder.app === d.app ? placeholder : null;
+    const { readWpml } = await import('./flightsim.js');
+    const missions = [];
+    for (let k = 0; k < plan.missions.length; k++) {
+      const r = await buildMissionKmz(plan.missions[k], plan, d, ph, { name: `Mapping ${k + 1}` });
+      missions.push({ name: plan.missions.length > 1 ? `Mission ${k + 1}` : 'This plan', M: readWpml(r.waylines) });
+    }
+    return missions;
+  }
   // every mission of the plan (each its own battery), starting with mission `start`
   async function simulatePlan(start = 0) {
     if (!plan) { toast(planErr ? 'No flight plan was made: see the planner for why.' : 'Outline an area first.'); return; }
-    const d = drone(), ph = placeholder && placeholder.app === d.app ? placeholder : null;
-    try {
-      const { readWpml } = await import('./flightsim.js');
-      const missions = [];
-      for (let k = 0; k < plan.missions.length; k++) {
-        const r = await buildMissionKmz(plan.missions[k], plan, d, ph, { name: `Mapping ${k + 1}` });
-        missions.push({ name: plan.missions.length > 1 ? `Mission ${k + 1}` : 'This plan', M: readWpml(r.waylines) });
-      }
-      await simulateMissions(missions, { start });
-    } catch (e) { toast(`Could not simulate it: ${e.message}`); }
+    try { await simulateMissions(await planMissions(), { start }); } catch (e) { toast(`Could not simulate it: ${e.message}`); }
   }
+
+  // ---- planning on the 3D site: flights and shots set up in the simulator come here ----
+  const undoStack = [];
+  const snapshot = () => { undoStack.push(JSON.stringify({ area, flights, cur })); if (undoStack.length > 40) undoStack.shift(); };
+  // the plan now, for the simulator: its missions, a line on it, the places too close
+  async function planState() {
+    let missions = [];
+    try { missions = await planMissions(); } catch (e) { planErr ||= e; }
+    const T = plan?.total;
+    return {
+      missions, flights: flights.map(flightName), conflicts: plan?.conflicts || [], error: planErr ? planErr.message || String(planErr) : null,
+      summary: plan ? `${flights.length} flight${flights.length > 1 ? 's' : ''}: ${fmt(T.photos)} photos, ~${fmt(T.time / 60)} min, ${plan.missions.length} mission${plan.missions.length > 1 ? 's' : ''}` : planErr ? `No plan: ${planErr.message || planErr}` : 'No flights yet',
+      canUndo: undoStack.length > 0,
+    };
+  }
+  function planChanged() {
+    cur = Math.max(0, Math.min(flights.length - 1, cur));
+    writeFlight(flights[cur]); syncGsd(); redrawArea(); renderFlights();
+    clearTimeout(timer); fitRoute = true; doPlan(); save();
+    return planState();
+  }
+  /** Flights (planner flights with x… extras) added after those there. With no area yet, the first one's outline is the area and they are the plan. */
+  function addFlights(list) {
+    snapshot();
+    flights[cur] = { ...extras(flights[cur]), ...readFlight() };
+    const base = plain(flights[cur]);
+    const made = list.map((f) => ({ ...base, mPreset: 'custom', mAngle: '', ...Object.fromEntries(Object.entries(f).map(([k, v]) => [k, k[0] === 'x' ? v : String(v)])) }));
+    if (area.length < 3) { area = made[0].xArea.map((q) => q.slice()); flights = []; }
+    flights.push(...made);
+    cur = flights.length - 1;
+    return planChanged();
+  }
+  /** A shot added to the last flight when it is one of shots, else to a new one. */
+  function addShot(shot, { name = null, outline = null } = {}) {
+    snapshot();
+    flights[cur] = { ...extras(flights[cur]), ...readFlight() };
+    const last = flights[flights.length - 1];
+    if (last?.mPattern === 'shots' && area.length >= 3) { last.xShots = [...(last.xShots || []), shot]; cur = flights.length - 1; return planChanged(); }
+    // (the area round it: the thing's outline, else a square 10 m round the shot)
+    const sq = () => { const d = 5 / 111320, e = d / Math.cos((shot.lat * Math.PI) / 180); return [[shot.lat - d, shot.lon - e], [shot.lat - d, shot.lon + e], [shot.lat + d, shot.lon + e], [shot.lat + d, shot.lon - e]]; };
+    const F = { ...plain(flights[cur]), mPreset: 'custom', mPattern: 'shots', mTrigger: 'waypoint', mHover: '1', mAlt: String(Math.round(shot.height)), mPitch: String(Math.round(shot.pitch)), mSpeed: '', xShots: [shot], xArea: outline || sq(), xName: name };
+    if (area.length < 3) { area = F.xArea.map((q) => q.slice()); flights = []; }
+    flights.push(F);
+    cur = flights.length - 1;
+    return planChanged();
+  }
+  function undo() {
+    const s = undoStack.pop();
+    if (!s) return planState();
+    ({ area, flights, cur } = JSON.parse(s));
+    return planChanged();
+  }
+  // the 3D site to plan on: your map (or splats), what stands on it, the plan's missions (or, before
+  // there are any, the photos' own flight), from the take-off point
+  async function plan3d() {
+    const M = await useSite();
+    if (!M) return;
+    const pr = M.project;
+    let missions = plan ? await planMissions().catch(() => []) : [];
+    let droneKey = sel.value;
+    if (!missions.length) {
+      const { projectShots } = await import('./replayproject.js');
+      const { flownMissions } = await import('./flightsim.js');
+      missions = flownMissions(projectShots(pr), { name: 'The photos\' flight' });
+      for (const m of missions) m.M.ownFrame = true;
+    }
+    if (!missions.length) { toast('This project has no photo positions to show the site from.'); return; }
+    const { openSim } = await import('./sim3d.js');
+    const { projectSite } = await import('./site.js');
+    document.body.classList.add('v3-open');
+    const site = async (bbox) => projectSite(pr, { maxSide: Math.min(innerWidth, innerHeight) < 600 ? 2048 : 4096, near: bbox, splat: splatKey() });
+    const hasSplats = !!Object.keys(pr.cache3d?.splats || {}).length;
+    const sim = await openSim({
+      missions, drones: DRONES, droneKey, home: takeoff ? takeoff.slice() : null, battery: +$('mBattery').value || drone().battery, toast, site, start: 0,
+      mine: hasSplats ? 'splats' : pr.cache3d?.fullMesh || pr.cache3d?.mesh ? 'model' : 'map',
+      onHome: (h) => { takeoff = h.slice(); save(); showTakeoff(); clearTimeout(timer); doPlan(); },
+      planner: { model: M, margin, addFlights, addShot, undo, state: planState, describe: describeObj },
+    });
+    if (sim) window.omSim = sim; // (for tests)
+  }
+  $('mPlan3d').addEventListener('click', () => plan3d().catch((e) => toast(`Could not open the 3D site: ${e.message}`)));
   $('mSim').addEventListener('click', () => simulatePlan(0));
   // KMZ files: one or several (each a mission, in file-name order)
   $('mSimFile').addEventListener('change', async (e) => {
@@ -460,7 +610,7 @@ export function initPlanner(map, L, { toast, getProject = () => null, log = () =
   });
 
   function save() {
-    const o = { drone: sel.value, area, takeoff, flights, cur };
+    const o = { drone: sel.value, area, takeoff, flights, cur, clearOn: $('mClearOn').checked, clearM: $('mClearM').value };
     for (const f of fields) o[f] = $(f).value;
     localStorage.setItem(KEY, JSON.stringify(o));
   }
@@ -471,6 +621,7 @@ export function initPlanner(map, L, { toast, getProject = () => null, log = () =
   doPlan();
 
   return {
+    plan3d, useSite, addFlights, addShot, undo, // (for tests)
     show() { group.addTo(map); if (area.length >= 3) map.fitBounds(L.latLngBounds(area).pad(0.2)); },
     hide() { map.removeLayer(group); if (drawing) $('mDraw').click(); },
   };
