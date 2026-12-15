@@ -457,9 +457,13 @@
       <div class="card">
         <h2>Export</h2>
         <div id="mExportFly">
-          <p class="small"><b>DJI Fly (Mini 5 Pro, Mini 4 Pro, Air 3…)</b>: DJI Fly can't import files directly. Make a placeholder waypoint mission in DJI Fly first, then replace its file with this one.</p>
-          <label class="btn">Optional: load your placeholder KMZ<input type="file" id="mPlaceholder" accept=".kmz" hidden></label>
+          <p class="small"><b>DJI Fly (Mini 5 Pro, Mini 4 Pro, Air 3…)</b>: DJI Fly has no import button, so each mission goes in place of a waypoint mission saved in DJI Fly (a placeholder). Add your placeholders here once; from then on each mission is made with its placeholder’s name and drone codes, ready to drop in.</p>
+          <div class="row wrap">
+            <label class="btn">Add DJI Fly placeholders<input type="file" id="mPlaceholder" accept=".kmz,application/vnd.google-earth.kmz,application/zip,application/octet-stream" multiple hidden></label>
+            <button id="mSlotClear" class="btn" type="button" hidden>Forget them</button>
+          </div>
           <p id="mPlaceholderInfo" class="muted small"></p>
+          <ul id="mSend" class="send-list"></ul>
         </div>
         <div class="row wrap">
           <button id="mExportKmz" class="btn primary">Download mission KMZ</button>
@@ -467,13 +471,18 @@
         </div>
         <details>
           <summary>How to load it into DJI Fly</summary>
+          <p class="small"><b>Once:</b></p>
           <ol class="small" id="mHowFly">
-            <li>In DJI Fly, open <i>Waypoints</i>, add two or three points anywhere and <b>save</b> the mission. Note its name.</li>
-            <li>Connect the remote controller (RC 2 / RC-N3 phone) to a computer. On the RC 2, the files are under <code>Android/data/dji.go.v5/files/waypoint/</code> (use MTP; on a phone you may need a file manager with access to Android/data).</li>
-            <li>Open the newest folder: it holds a <code>&lt;UUID&gt;.kmz</code> with the same UUID as the folder. Optionally load that file above so this app copies its exact drone model codes.</li>
-            <li>Rename the downloaded KMZ to exactly that <code>&lt;UUID&gt;.kmz</code> and overwrite the original. Keep a backup.</li>
-            <li>Force-close and reopen DJI Fly, open the mission, check the route on the map, then fly it. Stay within visual line of sight and local rules.</li>
+            <li>In DJI Fly, open <i>Waypoints</i>, put two or three points anywhere and <b>save</b>. Make as many as the most missions you fly in one go (three or four is plenty); give them names like <i>Slot 1</i>.</li>
+            <li>Find their files. <b>iPhone</b> (RC-N2/RC-N3): the Files app, <i>On My iPhone → DJI Fly</i>, then the waypoint folder (<code>wayline_mission</code> or <code>waypoint</code>, depending on the DJI Fly version): one folder per mission, named with a long ID, holding <code>&lt;that ID&gt;.kmz</code>. <b>DJI RC 2</b> or an Android phone: <code>Android/data/dji.go.v5/files/waypoint/</code>, from a computer over USB.</li>
+            <li>Here, <i>Add DJI Fly placeholders</i> and pick those <code>.kmz</code> files (do not rename them). The app keeps them.</li>
           </ol>
+          <p class="small"><b>Each time:</b></p>
+          <ol class="small">
+            <li><b>iPhone:</b> tap <i>Send</i> by a mission, choose <i>Save to Files</i>, go to that placeholder’s folder (its name starts with the characters shown), <i>Save</i>, then <i>Replace</i>. <b>RC 2:</b> <i>Download</i>, then copy each file over the one with the same name, from a computer.</li>
+            <li>Force-close and reopen DJI Fly, open the placeholder mission: it is now this one. Check the route on the map and the speed, then fly it. Stay within visual line of sight and local rules.</li>
+          </ol>
+          <p class="small muted">Sending straight to the controller or drone (Bluetooth or a cable) is not possible from a web page: DJI’s link is closed, iPhone browsers have no Bluetooth or USB access, and DJI Fly only reads missions from its own folder.</p>
         </details>
         <details>
           <summary>How to load it into DJI Pilot 2 (Mavic 3 Enterprise)</summary>

@@ -846,15 +846,25 @@ Firefox give the best results: large photo sets need memory, and phones may run 
   **Waypoints** feature, and its missions are stored as WPML KMZ files (DJI's waypoint mission format,
   the same family as Pilot 2 and FlightHub 2).
 - **Loading a mission into DJI Fly** uses the "placeholder" method that DJI Fly users have
-  established:
-  1. In DJI Fly, create a waypoint mission with a few points anywhere and save it. This makes a
-     mission folder named by a UUID.
-  2. Connect the phone or RC to a computer and find
-     `Android/data/dji.go.v5/files/waypoint/<UUID>/<UUID>.kmz`.
-  3. In OrthoMapper, load that placeholder KMZ (optional but recommended: it copies the drone
-     codes and settings DJI Fly wrote). The download is then named `<UUID>.kmz`.
-  4. Replace the placeholder file with the downloaded one, keeping the same name, and restart DJI Fly.
-     The mission now shows your lines.
+  established (DJI Fly has no import button, and nothing outside DJI's apps can send a mission to the
+  controller or drone: their link is closed, and iPhone browsers have no Bluetooth or USB access).
+  The planner makes it as short as it can:
+  1. **Once:** in DJI Fly, save a few waypoint missions with two or three points anywhere (as many as
+     the most missions you fly in one go). Each is a folder named by an ID holding `<ID>.kmz`: on an
+     iPhone (RC-N2/RC-N3) in the Files app under *On My iPhone → DJI Fly* (guides give the folder as
+     `wayline_mission` or `waypoint`, by DJI Fly version); on the DJI RC 2 or an Android phone under
+     `Android/data/dji.go.v5/files/waypoint/<ID>/<ID>.kmz`, reached from a computer over USB.
+  2. **Once:** *Add DJI Fly placeholders* and pick those files, unrenamed. The planner keeps them
+     (with the drone codes DJI Fly wrote) between visits; *Forget them* clears the list.
+  3. **Each time:** mission 1 goes in place of placeholder 1, mission 2 of placeholder 2, and so on.
+     On an iPhone, *Send* by a mission opens the share sheet with the file already named `<ID>.kmz`:
+     *Save to Files*, the placeholder's folder (its name starts with the characters shown), *Save*,
+     *Replace*. Elsewhere it downloads under that name, to copy over the original. *Download mission
+     KMZ* names every mission with a placeholder the same way.
+  4. Force-close and reopen DJI Fly and open the placeholder mission: it is now yours. Check the
+     route and the speed before flying.
+  That DJI Fly's folder shows in the iPhone's Files app is from guides (not checked here on a phone);
+  without it, an iPhone needs a Mac or PC (Finder / iTunes file sharing) to reach it.
 - **Limits and caveats**
   - DJI Fly is not a mapping app: missions are capped at around 200 waypoints, so the planner splits
     larger areas.
