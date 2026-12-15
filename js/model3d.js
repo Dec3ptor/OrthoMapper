@@ -10,6 +10,7 @@ import { modelBounds } from './mesh.js';
 import { renderOrtho, nativeRes } from './gridmap.js';
 import { LocalFrame, insideFn } from './geo.js';
 import { heightFn, quantile } from './surface.js';
+import { projectDSM } from './meshdsm.js';
 import { RAMPS, rampLUT } from './measure.js';
 import { planViews, Fusion } from './mvs.js';
 import { enabledImages } from './dataset.js';
@@ -51,7 +52,7 @@ const areaKey = (a) => (a ? a.map((p) => p[0].toFixed(2) + ',' + p[1].toFixed(2)
  * point; x and y relative to mesh.origin), with .bounds: the box it was cut from.
  */
 export async function modelMesh(project, detail = 'medium', onProgress) {
-  const r = project.recon, S = modelSurface(r), area = project.areaENU?.() || null;
+  const r = project.recon, S = projectDSM(project) || modelSurface(r), area = project.areaENU?.() || null;
   const key = detail + '|' + areaKey(area), c = project.cache3d?.mesh;
   if (c && c.S === S && c.key === key) return c.mesh;
   const bounds = modelBounds(S, r.coverage, area);

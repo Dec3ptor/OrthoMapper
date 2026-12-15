@@ -9,6 +9,7 @@ import { hasWebGPU } from './gpu.js';
 import { model3D, modelPoints, modelSurface, resolveMethod, splatModel, splatMade, splatTraining, fullMade, splatKey, splatKeyName, SPLATS, DETAIL } from './model3d.js';
 import { SF, SH1, HF, quatRot, sigmoid, depthOrder } from './splat.js';
 import { heightFn, quantile } from './surface.js';
+import { projectDSM } from './meshdsm.js';
 import { RAMPS } from './measure.js';
 
 const FOV = (45 * Math.PI) / 180, SAMPLES = 4;
@@ -370,13 +371,13 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
       for (let i = 0; i < zs.length; i++) zs[i] = mesh.pos[3 * Math.floor((i * mesh.nv) / zs.length) + 2];
       const zLo = quantile(zs, 0.02), zHi = Math.max(zLo + 0.5, quantile(zs, 0.98));
       const [bx0, by0, bx1, by1] = mesh.bounds, span = Math.max(bx1 - bx0, by1 - by0);
-      const S = modelSurface(r), hf = heightFn(S);
+      const S = projectDSM(project) || modelSurface(r), hf = heightFn(S);
       const first = !model; // (a new map clears the model: switching method or detail keeps the view)
       // the view is relative to the model's origin: keep it on the same spot
       if (model && (model.origin[0] !== mesh.origin[0] || model.origin[1] !== mesh.origin[1])) {
         view.target[0] += model.origin[0] - mesh.origin[0]; view.target[1] += model.origin[1] - mesh.origin[1];
       }
-      model = { kind: M.kind, mesh, tex, cloud: M.cloud, points: model?.mesh === mesh ? model.points : null, hf, zBase: zLo, zLo, zHi, span, origin: mesh.origin, cell: S.cell || mesh.step };
+      model = { kind: M.kind, mesh, tex, cloud: M.cloud, points: model?.mesh === mesh ? model.points : null, hf, zBase: zLo, zLo, zHi, span, origin: mesh.origin, cell: S.cell || mesh.step, fromModel: M.kind !== 'full' && !!S.fromModel };
       G = {
         mesh: { vb: buffer(mesh.pos, GPUBufferUsage.VERTEX), ub: buffer(mesh.uv, GPUBufferUsage.VERTEX), ib: buffer(mesh.idx, GPUBufferUsage.INDEX), count: mesh.idx.length },
         tex: uploadTexture(tex.canvas),
@@ -553,7 +554,7 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
     let what;
     if (Z) what = `${splatKeyName(Z.skey)}: ${fmt(Z.n)}`;
     else if (view.show === 'points' || !m) what = P ? `${fmt(P.n)} ${model.kind === 'scan' ? 'LiDAR points' : P.full ? '3D points' : P.dense ? 'dense points' : 'tie points'}` : '';
-    else what = model.kind === 'full' ? `Full 3D: ${fmt(m.nt)} triangles` : `Height map${quickInstead ? ' (quick)' : ''}: ${fmt(m.nt)} triangles, ${fmt(m.step * 100)} cm grid`;
+    else what = model.kind === 'full' ? `Full 3D: ${fmt(m.nt)} triangles` : `Height map${quickInstead ? ' (quick)' : model.fromModel ? ' from the full 3D model' : ''}: ${fmt(m.nt)} triangles, ${fmt(m.step * 100)} cm grid`;
     if (making && $('v3Make').hidden) what += ` · making the ${making.label}: ${Math.round(making.f * 100)}%`;
     setStatus(what);
   }

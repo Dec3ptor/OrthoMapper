@@ -12,6 +12,7 @@
 import { openGeoTiff } from '../geotiff.js';
 import { LocalFrame, lonLatToPx, pxToLonLat } from '../geo.js';
 import { heightFn } from '../surface.js';
+import { projectDSM } from '../meshdsm.js';
 
 /** Where an image has content: its alpha at up to 512 px a side. */
 function maskOf(src, w, h) {
@@ -39,7 +40,7 @@ export async function projectSite(project, { maxSide = 4096, near = null, splat 
   const { canvas, z, px0, py0 } = await composeOrtho(project, maxSide, 40);
   const W = canvas.width, H = canvas.height;
   const f = project.ds.frame, F = new LocalFrame(f.lat0, f.lon0, f.h0);
-  const S = dsmOf(r), hf = heightFn(S);
+  const S = projectDSM(project) || dsmOf(r), hf = heightFn(S);
   const inside = !S ? () => false : S.plane ? () => true : (x, y) => x >= S.x0 && y >= S.y0 && x <= S.x0 + (S.w - 1) * S.cell && y <= S.y0 + (S.h - 1) * S.cell;
   const mask = maskOf(canvas, W, H), uvA = [0, 0];
   const uv = (lat, lon, out = [0, 0]) => { const [x, y] = lonLatToPx(lon, lat, z); out[0] = (x - px0) / W; out[1] = (y - py0) / H; return out; };

@@ -4,6 +4,7 @@ import { writeTiff, deflateFloatTile } from './tiff.js';
 import { writeZip } from './zip.js';
 import { pxToMerc, pxToLonLat, equirectRows, MERC_MAX, worldPx, LocalFrame, toUTM, fromUTM, utmZone, utmEpsg, convexHull, pointInPolygonXY, clipConvex, insideFn, polygonAreaXY } from './geo.js';
 import { heightFn } from './surface.js';
+import { projectDSM } from './meshdsm.js';
 import { enabledImages, timeOrder } from './dataset.js';
 import { yprFromRotation } from './camera.js';
 import { decodeTile } from './tiles.js';
@@ -144,7 +145,7 @@ export async function exportKMZ(project) {
  */
 export async function exportDSM(project) {
   const r = project.recon, ds = project.ds;
-  const S = r.dense ? denseDSM(r.dense) : r.surface;
+  const S = projectDSM(project) || (r.dense ? denseDSM(r.dense) : r.surface);
   const frame = new LocalFrame(ds.frame.lat0, ds.frame.lon0, ds.frame.h0);
   const zone = utmZone(frame.lat0, frame.lon0), south = frame.lat0 < 0;
   const hf = heightFn(S);

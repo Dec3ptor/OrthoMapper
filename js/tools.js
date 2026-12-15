@@ -4,6 +4,7 @@
 import { LocalFrame, toUTM, fromUTM, utmZone, utmEpsg, pxToLonLat } from './geo.js';
 import { invert } from './gcp.js';
 import { heightFn } from './surface.js';
+import { projectDSM } from './meshdsm.js';
 import { projectionFor } from './proj.js';
 import { decodeTile, storeLayer } from './tiles.js';
 import { download, baseName } from './exports.js';
@@ -62,9 +63,10 @@ export function initTools({ L, map, getProject, fmt, esc, toast, report, beforeO
   function ctx() {
     const p = getProject(), r = p?.recon;
     if (!r?.surface || !p.ds?.frame || !p.map) return null;
-    if (H && H.r === r) return H;
+    const S = projectDSM(p) || r.dense?.surface || r.surface;
+    if (H && H.r === r && H.S === S) return H;
     const f = p.ds.frame, frame = new LocalFrame(f.lat0, f.lon0, f.h0);
-    const S = r.dense?.surface || r.surface, hz = heightFn(S), abs = !!r.gcp?.transform;
+    const hz = heightFn(S), abs = !!r.gcp?.transform;
     // with ground control, heights in the GCPs' system (the local frame's up, plus the earth's curve)
     const disp = abs ? (E, N, z) => f.h0 + z + (E * E + N * N) / (2 * R_EARTH) : (E, N, z) => z;
     const cov = r.coverage ? heightFn(r.coverage) : null;
@@ -76,18 +78,21 @@ export function initTools({ L, map, getProject, fmt, esc, toast, report, beforeO
       r, p, frame, S, hz, abs, disp, grid,
       hf: (E, N) => disp(E, N, hz(E, N)),
       inside: (E, N) => !cov || cov(E, N) >= 0.5,
-      kind: S.plane ? 'plane' : S.mode === 'terrain' ? 'terrain' : S.mode === 'dense' ? 'dense' : 'surface',
+      kind: S.plane ? 'plane' : S.fromModel ? 'model' : S.mode === 'terrain' ? 'terrain' : S.mode === 'dense' ? 'dense' : 'surface',
       cell: S.cell || 1,
     };
     return H;
   }
   const toEN = (ll) => { const e = H.frame.toENU(ll[0], ll[1], H.frame.h0); return [e[0], e[1]]; };
   const toLL = (E, N) => { const g = H.frame.toGeodetic(E, N, 0); return [g[0], g[1]]; };
+  const S_filled = (S) => (S.filled > 0.02 ? `, the map’s own heights where the model has no surface (${fmt(100 * S.filled, 0)}% of it)` : '');
   const heightName = () => (H.abs ? 'height (GCP heights)' : 'height above take-off');
   function heightNote() {
     const pts = H.r.points?.n;
     const what = H.kind === 'plane'
       ? 'This Draft map treats the ground as flat, so heights, slopes and volumes are not measured: build at Standard or above.'
+      : H.kind === 'model'
+        ? `Heights come from the full 3D model (the top of its surface on a ${fmt(100 * H.cell, 0)} cm grid)${S_filled(H.S)}.`
       : H.kind === 'terrain'
         ? 'Standard builds smooth heights into the ground (trees and buildings are flattened): build at High or Max to measure piles and objects.'
         : H.kind === 'dense'

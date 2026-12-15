@@ -268,7 +268,14 @@ above. That is right for straight-down photos, but walls come out as slopes, and
 mound, because nothing under an edge was ever seen. *3D model method* (under the exports, and
 *Model* in the 3D view) chooses how the model is made:
 
-- *Height map*: as above. Quick, and the best for straight-down mapping flights.
+- *Height map*: as above. Quick, and the best for straight-down mapping flights. Once the project
+  has a full 3D model, the height map is made from it instead (the top of the model's surface, cell
+  by cell, at its own detail; a lone cell standing over 1 m above all its neighbours is taken as a
+  stray bit and lowered). The map's own heights, from far fewer points, can spike where matching
+  failed and flatten trees and roofs. Where the model has no surface (its edges, gaps), the map's
+  own heights fill in, lifted onto the model's ground nearby so the two meet without a step. This
+  height map is also the one used for the DSM download, measuring, the analysis layers, the QGIS
+  pack and the simulator. The map image itself is not redrawn on it.
 - *Full 3D*: a depth map for every photo (the distance to everything it shows, found by comparing
   small patches with the photos beside it at many distances), the depth maps joined into a 3D point
   cloud where at least two photos agree, a surface fitted to the points (walls, overhangs and the
