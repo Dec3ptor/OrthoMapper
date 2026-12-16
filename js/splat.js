@@ -1046,11 +1046,12 @@ export function tidySplats(S, n, level = 1) {
   for (let j = 0; j < G; j++) for (let i = 0; i < G; i++) {
     let s = 0;
     for (let b = Math.max(0, j - 1); b <= Math.min(G - 1, j + 1); b++) for (let a = Math.max(0, i - 1); a <= Math.min(G - 1, i + 1); a++) s += sum[b * G + a];
-    near[j * G + i] = s;
+    // (tidy more: the cell's own splats too, so a stray one just past the edge of the site goes)
+    near[j * G + i] = more ? Math.min(s, 9 * sum[j * G + i]) : s;
   }
   const filled = [];
   for (let c = 0; c < G * G; c++) if (near[c] > 0) filled.push(near[c]);
-  const thin = (more ? 0.3 : 0.12) * (filled.length ? q(filled, 0.5) : 0);
+  const thin = (more ? 0.2 : 0.12) * (filled.length ? q(filled, 0.5) : 0);
   for (let i = 0; i < n; i++) {
     const o = i * SF, z = S[o + 2];
     let a = S[o + 4], b = S[o + 5], c = S[o + 6];
