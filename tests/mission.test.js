@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { planMission, planFlights, bestAngle } from '../js/mission/planner.js';
 import { DRONES, footprintAt, heightForGsd } from '../js/mission/drones.js';
-import { buildMissionKmz, readMissionKmz, areaKml, readFlyPlaceholders, flyFolderZip, SHOT_SNAP, onePlacemark } from '../js/mission/wpml.js';
+import { buildMissionKmz, readMissionKmz, areaKml, readFlyPlaceholders, flyFolderZip, SHOT_SNAP, onePlacemark, newMissionId } from '../js/mission/wpml.js';
 import { readZip, writeZip } from '../js/zip.js';
 
 const area = [[51.5000, -0.1000], [51.5000, -0.0950], [51.5030, -0.0950], [51.5030, -0.1000]]; // ~350 × 335 m
@@ -279,8 +279,12 @@ test('DJI Fly mission folders: placeholders read from a zipped waypoint folder, 
   // a mission written as its folder: <ID>/<ID>.kmz + <ID>/image/ShotSnap.json
   const plan = planMission(area, { drone: DRONES.mini5pro, height: 60, front: 0.8, side: 0.7, margin: 10, trigger: 'waypoint', pitch: -90 });
   const r = await buildMissionKmz(plan.missions[0], plan, DRONES.mini5pro, { prefix: 'wpml', ns: 'http://www.uav.com/wpmz/1.0.2', app: 'fly' });
-  const folder = await readZip(await (await flyFolderZip(ids[0], r.blob)).arrayBuffer());
-  assert.deepEqual([...folder.keys()].sort(), [`${ids[0]}/${ids[0]}.kmz`, `${ids[0]}/image/ShotSnap.json`]);
+  const jpg = new Blob([new Uint8Array([0xff, 0xd8, 0xff, 0xd9])], { type: 'image/jpeg' });
+  const folder = await readZip(await (await flyFolderZip([{ uuid: ids[0], kmz: r.blob, preview: jpg }])).arrayBuffer());
+  assert.deepEqual([...folder.keys()].sort(), [`${ids[0]}/${ids[0]}.kmz`, `${ids[0]}/image/ShotSnap.json`, `map_preview/${ids[0]}/${ids[0]}.jpg`]);
+  const two = await readZip(await (await flyFolderZip([{ uuid: ids[0], kmz: r.blob }, { uuid: ids[1], kmz: r.blob }], { root: 'waypoint/' })).arrayBuffer());
+  assert.equal([...two.keys()].filter((k) => /^waypoint\/[^/]+\/[^/]+\.kmz$/.test(k)).length, 2);
+  assert.match(newMissionId(), /^[0-9A-F]{8}-[0-9A-F]{4}-4[0-9A-F]{3}-[89AB][0-9A-F]{3}-[0-9A-F]{12}$/);
   assert.equal(new TextDecoder().decode(folder.get(`${ids[0]}/image/ShotSnap.json`)), SHOT_SNAP);
   const back = await readMissionKmz(folder.get(`${ids[0]}/${ids[0]}.kmz`), `${ids[0]}.kmz`);
   assert.equal(back.app, 'fly'); assert.equal(back.uuid, ids[0]);

@@ -65,6 +65,7 @@ export async function buildMissionKmz(mission, plan, drone, placeholder = null, 
 
   // ----- action groups -----
   let groupId = 0, actionSeq = 0;
+  const first = () => (fly ? 1 : 0); // (DJI Fly counts groups and actions from 1)
   const gimbal = (id) => `<${P}:action>${t('actionId', id.n)}${t('actionActuatorFunc', 'gimbalRotate')}<${P}:actionActuatorFuncParam>` +
     t('gimbalHeadingYawBase', 'aircraft') + t('gimbalRotateMode', 'absoluteAngle') + t('gimbalPitchRotateEnable', 1) + t('gimbalPitchRotateAngle', pitchOf(id.i)) +
     t('gimbalRollRotateEnable', 0) + t('gimbalRollRotateAngle', 0) + t('gimbalYawRotateEnable', 0) + t('gimbalYawRotateAngle', 0) +
@@ -176,16 +177,16 @@ export async function buildMissionKmz(mission, plan, drone, placeholder = null, 
     };
     const model = (doc) => { const a = doc.indexOf('<Placemark'), b = doc.indexOf('</Placemark>', a); return a >= 0 && b > a ? doc.slice(a, b + 12) : null; };
     const mt = model(placeholder.template), mw = model(placeholder.waylines);
-    groupId = 0; actionSeq = 0;
+    groupId = first(); actionSeq = first();
     const tp = wps.map((_, i) => (mt ? fill(mt, i, false) : templatePm(i))).join('\n');
-    groupId = 0; actionSeq = 0;
+    groupId = first(); actionSeq = first();
     const wl = wps.map((_, i) => (mw ? fill(mw, i, true) : waylinePm(i))).join('\n');
     const common = { autoFlightSpeed: fx(v, 1), updateTime: now, heightMode: 'relativeToStartPoint', executeHeightMode: 'relativeToStartPoint', globalWaypointTurnMode: turnMode, gimbalPitchMode: 'usePointSetting', finishAction: plan.end || 'goHome' };
     template = replacePlacemarks(placeholder.template, tp, P, { ...common, globalHeight: fx(H) });
     waylines = replacePlacemarks(placeholder.waylines, wl, P, { ...common, distance: fx(distance, 1), duration: fx(duration, 1) });
   } else {
     const head = `<?xml version="1.0" encoding="UTF-8"?>\n<kml xmlns="http://www.opengis.net/kml/2.2" xmlns:${P}="${ns}">\n<Document>\n`;
-    groupId = 0; actionSeq = 0;
+    groupId = first(); actionSeq = first();
     if (fly) template = head + t('author', 'fly') + t('createTime', now) + t('updateTime', now) + '\n' + missionConfig() + '\n</Document>\n</kml>\n';
     else template = head + t('author', 'OrthoMapper') + t('createTime', now) + t('updateTime', now) + '\n' + missionConfig() + '\n<Folder>' +
       t('templateType', 'waypoint') + t('templateId', 0) +
@@ -195,7 +196,7 @@ export async function buildMissionKmz(mission, plan, drone, placeholder = null, 
       t('globalWaypointTurnMode', turnMode) + t('globalUseStraightLine', 1) +
       (pilot2 && drone.wpml.lens ? `<${P}:payloadParam>${t('payloadPositionIndex', 0)}${t('imageFormat', drone.wpml.lens)}</${P}:payloadParam>` : '') + '\n' +
       wps.map((_, i) => templatePm(i)).join('\n') + '\n</Folder>\n</Document>\n</kml>\n';
-    groupId = 0; actionSeq = 0;
+    groupId = first(); actionSeq = first();
     waylines = head + missionConfig() + '\n<Folder>' + t('templateId', 0) + t('executeHeightMode', 'relativeToStartPoint') + t('waylineId', 0) +
       t('distance', fx(distance, 1)) + t('duration', fx(duration, 1)) + t('autoFlightSpeed', fx(v, 1)) + '\n' +
       wps.map((_, i) => waylinePm(i)).join('\n') + '\n</Folder>\n</Document>\n</kml>\n';
@@ -277,14 +278,32 @@ export async function readFlyPlaceholders(buffer, fileName = '') {
   return out;
 }
 
-/** A mission as DJI Fly keeps it: a zip of the folder <ID>/ with <ID>.kmz and image/ShotSnap.json. */
-export async function flyFolderZip(uuid, kmzBlob) {
-  return writeZip([
-    { name: `${uuid}/`, data: new Uint8Array(0) },
-    { name: `${uuid}/${uuid}.kmz`, data: new Uint8Array(await kmzBlob.arrayBuffer()), compress: false },
-    { name: `${uuid}/image/`, data: new Uint8Array(0) },
-    { name: `${uuid}/image/ShotSnap.json`, data: SHOT_SNAP },
-  ]);
+/**
+ * Missions as DJI Fly keeps them in its waypoint folder, zipped: for each { uuid, kmz (Blob),
+ * preview (JPEG Blob, optional) }, <ID>/<ID>.kmz, <ID>/image/ShotSnap.json and
+ * map_preview/<ID>/<ID>.jpg (the picture in DJI Fly's mission list). root: a folder to put them
+ * in (e.g. 'waypoint/').
+ */
+export async function flyFolderZip(missions, { root = '' } = {}) {
+  const files = [];
+  for (const { uuid, kmz, preview } of missions) {
+    files.push(
+      { name: `${root}${uuid}/`, data: new Uint8Array(0) },
+      { name: `${root}${uuid}/${uuid}.kmz`, data: new Uint8Array(await kmz.arrayBuffer()), compress: false },
+      { name: `${root}${uuid}/image/`, data: new Uint8Array(0) },
+      { name: `${root}${uuid}/image/ShotSnap.json`, data: SHOT_SNAP },
+    );
+    if (preview) files.push({ name: `${root}map_preview/${uuid}/${uuid}.jpg`, data: new Uint8Array(await preview.arrayBuffer()), compress: false });
+  }
+  return writeZip(files);
+}
+
+/** A new mission ID the way DJI Fly writes them (upper-case UUID). */
+export function newMissionId() {
+  const b = crypto.getRandomValues(new Uint8Array(16));
+  b[6] = (b[6] & 0x0f) | 0x40; b[8] = (b[8] & 0x3f) | 0x80;
+  const h = [...b].map((x) => x.toString(16).padStart(2, '0')).join('').toUpperCase();
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
 }
 
 /** A placeholder's document cut to its first waypoint (all the model needed), to keep it small. */

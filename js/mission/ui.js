@@ -4,8 +4,9 @@ import { DRONES, footprintAt, heightForGsd } from './drones.js';
 import { planFlights, PATTERNS, GROUND_CLEAR } from './planner.js';
 import { terrariumDem, geoTiffDem } from './terrain.js';
 import { lidarGround } from '../lidar.js';
-import { buildMissionKmz, readFlyPlaceholders, flyFolderZip, onePlacemark, areaKml, readAreaFile } from './wpml.js';
+import { buildMissionKmz, readFlyPlaceholders, flyFolderZip, newMissionId, onePlacemark, areaKml, readAreaFile } from './wpml.js';
 import { download } from '../exports.js';
+import { routePreview } from './preview.js';
 
 const $ = (id) => document.getElementById(id);
 const fmt = (n, d = 0) => (n == null || !isFinite(n) ? '–' : Number(n).toLocaleString(undefined, { maximumFractionDigits: d, minimumFractionDigits: d }));
@@ -87,6 +88,7 @@ export function initPlanner(map, L, { toast, getProject = () => null, log = () =
     if (resetDefaults || !$('mBattery').value) $('mBattery').value = d.battery;
     if (resetDefaults) $('mTrigger').value = d.app === 'pilot2' ? 'distance' : 'waypoint';
     $('mExportFly').hidden = d.app !== 'fly';
+    $('mExportFlyNew').hidden = d.app !== 'fly';
     syncGsd();
   }
   sel.addEventListener('change', () => { droneChanged(true); applySlots(); replan(); });
@@ -644,6 +646,21 @@ export function initPlanner(map, L, { toast, getProject = () => null, log = () =
     if (!plan) { toast('Outline an area first.'); return; }
     for (let k = 0; k < plan.missions.length; k++) await exportMission(k);
   });
+  // every mission as a brand-new DJI Fly mission (new IDs, with list pictures): whether DJI Fly lists
+  // missions it did not make itself is not known; this is the way to find out
+  $('mExportFlyNew')?.addEventListener('click', async () => {
+    if (!plan) { toast('Outline an area first.'); return; }
+    if (drone().app !== 'fly') { toast('This is for DJI Fly drones.'); return; }
+    try {
+      const d = drone(), list = [];
+      for (let k = 0; k < plan.missions.length; k++) {
+        const r = await buildMissionKmz(plan.missions[k], plan, d, placeholder && placeholder.app === 'fly' ? placeholder : null, { name: `Mapping ${k + 1}` });
+        list.push({ uuid: newMissionId(), kmz: r.blob, preview: await previewOf(k, plan.missions.length > 1 ? `OM ${k + 1}` : 'OM') });
+      }
+      download(await flyFolderZip(list, { root: 'waypoint/' }), 'orthomapper_dji_fly_waypoint.zip');
+      toast(`Saved ${list.length} new mission${list.length > 1 ? 's' : ''}: unzip, copy what is inside its waypoint folder into DJI Fly’s waypoint folder (adding, not replacing), restart DJI Fly and see whether they are listed.`);
+    } catch (e) { toast(`Export failed: ${e.message}`); }
+  });
   $('mExportKml').addEventListener('click', () => {
     if (area.length < 3) { toast('Outline an area first.'); return; }
     download(new Blob([areaKml(area)], { type: 'application/vnd.google-earth.kml+xml' }), 'mapping_area.kml');
@@ -687,8 +704,16 @@ export function initPlanner(map, L, { toast, getProject = () => null, log = () =
     const name = slot ? `${slot.uuid}.kmz` : `orthomapper_mission${plan.missions.length > 1 ? `_${k + 1}of${plan.missions.length}` : ''}.kmz`;
     return { blob: r.blob, name, slot };
   }
-  /** A placeholder mission's file as DJI Fly's whole folder (<ID>/<ID>.kmz + image/ShotSnap.json), zipped and named after the placeholder. */
-  const folderOf = async (f, k) => ({ blob: await flyFolderZip(f.slot.uuid, f.blob), name: `${fileSafe(slotName(f.slot, k))} ${f.slot.uuid.slice(0, 8)}.zip`, slot: f.slot });
+  // the picture DJI Fly lists the mission with: its route, and the name in big letters
+  const previewOf = (k, title) => {
+    const m = plan.missions[k], M = plan.missions.length;
+    return routePreview(m.waypointsLL, title, `${M > 1 ? `Mission ${k + 1} of ${M} · ` : ''}${m.photos} photos · ~${Math.max(1, Math.round(m.time / 60))} min · OrthoMapper`).catch(() => null);
+  };
+  /** A placeholder mission as DJI Fly's whole folder (<ID>/<ID>.kmz, <ID>/image/ShotSnap.json, map_preview/<ID>/<ID>.jpg), zipped and named after the placeholder. */
+  const folderOf = async (f, k) => {
+    const title = slotName(f.slot, k);
+    return { blob: await flyFolderZip([{ uuid: f.slot.uuid, kmz: f.blob, preview: await previewOf(k, title) }]), name: `${fileSafe(title)} ${f.slot.uuid.slice(0, 8)}.zip`, slot: f.slot };
+  };
   // the files to send, made ahead: a share sheet must open straight from the tap (iPhone)
   const canShareFiles = () => { try { return !!navigator.canShare?.({ files: [new File([new Uint8Array(1)], 'x.kmz', { type: 'application/vnd.google-earth.kmz' })] }); } catch { return false; } };
   function renderSend() {
@@ -723,7 +748,7 @@ export function initPlanner(map, L, { toast, getProject = () => null, log = () =
     if (!f) return;
     const where = `${slotName(f.slot, k)} (${slotTag(f.slot)})`;
     const done = folder
-      ? `${f.name}: open it to unzip, then copy the folder inside over ${where}’s folder in DJI Fly’s waypoint folder, replacing it. Restart DJI Fly.`
+      ? `${f.name}: open it to unzip, then copy what is inside (the ${slotTag(f.slot)} folder and map_preview) into DJI Fly’s waypoint folder, replacing ${where}’s files. Restart DJI Fly.`
       : `${f.name}: copy it over the file of the same name in ${where}’s folder, replacing it. Restart DJI Fly.`;
     const file = new File([f.blob], f.name, { type: folder ? 'application/zip' : 'application/vnd.google-earth.kmz' });
     if (canShareFiles() && navigator.canShare({ files: [file] })) {

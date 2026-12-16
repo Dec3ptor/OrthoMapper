@@ -872,6 +872,16 @@ Firefox give the best results: large photo sets need memory, and phones may run 
   4. Copy while DJI Fly is closed or not showing that mission, then restart it (on the RC 2,
      restarting the controller is surest) and open the placeholder mission: it is now yours. Check
      the route and the speed before flying.
+  DJI Fly's whole `waypoint` folder, as saved on a DJI RC 2, holds: `<ID>/<ID>.kmz` and
+  `<ID>/image/ShotSnap.json` per mission; `map_preview/<ID>/<ID>.jpg`, a 1920×1080 picture of the
+  map DJI Fly takes when a mission is saved and shows as the mission's thumbnail in its list; and
+  `capability/*.json`, the connected drone's limits (for the Mini 5 Pro: gimbal pitch −90° to 55°,
+  speed 0.1–15 m/s, zoom 1–4×, lost-signal actions). The list's name is the save date and time until
+  renamed with ✏ in DJI Fly. *folder* adds a list picture of its own: the route in DJI Fly's colours
+  with the placeholder's name (or *OM n*) in large letters, so missions are easy to tell apart in the
+  list. *DJI Fly: as new missions (test)* writes every mission as a brand-new mission (new IDs) in a
+  `waypoint/` folder, to find out whether DJI Fly lists missions copied in that it did not make: if
+  it does, no placeholders are needed.
   The files follow DJI Fly's own layout (taken from a mission saved on a DJI RC 2): `template.kml`
   holds only the mission's settings (no waypoints), `waylines.wpml` the waypoints, each action in its
   own group with ids counted through the file, the gimbal pitch in each waypoint's gimbal block, and
