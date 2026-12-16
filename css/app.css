@@ -354,7 +354,7 @@ body.v3-open { overscroll-behavior: none; }
 .gpu-fix p { margin: 0 0 6px; }
 
 /* a phone scan in the 3D view: no surface, heights or north */
-.v3-file label:has(> #v3Splat), .v3-file label:has(> #v3Shorten), .v3-scan [data-v3show="mesh"], .v3-scan [data-map], .v3-scan #v3Compass, .v3-scan #v3Save, .v3-scan #v3Top { display: none !important; }
+.v3-model [data-v3show="points"], .v3-model [data-v3show="splats"], .v3-model [data-map], .v3-model #v3Save, .v3-model #v3Flight, .v3-file #v3Flight, .v3-file #v3Save, .v3-file label:has(> #v3Splat), .v3-file label:has(> #v3Shorten), .v3-scan [data-v3show="mesh"], .v3-scan [data-map], .v3-scan #v3Compass, .v3-scan #v3Save, .v3-scan #v3Top { display: none !important; }
 /* the settings: only those for what is shown */
 .v3-opts { z-index: 2; position: absolute; left: 12px; bottom: calc(max(10px, env(safe-area-inset-bottom)) + 58px); display: flex; flex-direction: column; align-items: flex-start; gap: 10px; padding: 12px 14px; background: rgba(10,14,16,.94); border: 1px solid #3b4a4e; border-radius: 12px; font-size: 13px; max-width: calc(100vw - 24px); }
 .v3-opts > [data-for] { display: none; align-items: center; gap: 8px; white-space: nowrap; }

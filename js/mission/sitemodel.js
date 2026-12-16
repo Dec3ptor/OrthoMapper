@@ -31,7 +31,8 @@ export async function siteModel(project, { splat = null, onStatus = () => {}, pr
   const site = await projectSite(project, { maxSide: 1024, splat });
   if (!site) return null;
   // the full 3D model (its textured copy when made: the same faces, with colours), else the splats
-  const c3 = project.cache3d, ft = c3?.fullTex, mesh = prefer === 'splats' && site.splats?.n ? null : ft?.tex?.mesh && c3?.fullMesh?.mesh === ft.mesh ? ft.tex.mesh : c3?.fullMesh?.mesh || null;
+  const c3 = project.cache3d, ft = sf?.placed?.mesh ? { tex: { mesh: sf.placed.mesh, canvas: sf.placed.tex } } : c3?.fullTex;
+  const mesh = sf?.placed?.mesh || (prefer === 'splats' && site.splats?.n ? null : ft?.tex?.mesh && c3?.fullMesh?.mesh === ft.mesh ? ft.tex.mesh : c3?.fullMesh?.mesh || null);
   if (!mesh?.nt && !site.splats?.n) throw Object.assign(new Error('Make the full 3D model or Gaussian splats of the site first (the 3D view): the site model is made from them, not the height map.'), { no3d: true });
   const f = sf ? sf.frame : project.ds.frame, F = new LocalFrame(f.lat0, f.lon0, f.h0 || 0);
   // the box: the map's corners in its frame
@@ -47,7 +48,7 @@ export async function siteModel(project, { splat = null, onStatus = () => {}, pr
   const maxCells = (project.mobile || project.lowMem) ? 6e5 : 1.5e6;
   const G = mesh?.nt ? meshSurface({ bbox: [x0, y0, x1, y1], valid, mesh, maxCells, perCell: 4, color: mesh.uv && ft?.tex?.canvas ? texColour(ft.tex.mesh, ft.tex.canvas) : null })
     : splatSurface({ bbox: [x0, y0, x1, y1], valid, splats: site.splats, maxCells });
-  const from = mesh?.nt ? `the full 3D model (${mesh.nt.toLocaleString('en')} faces)` : `${site.splats.n.toLocaleString('en')} splats`;
+  const from = mesh?.nt ? `${sf ? sf.name : 'the full 3D model'} (${mesh.nt.toLocaleString('en')} faces)` : `${site.splats.n.toLocaleString('en')} splats`;
   const O = siteObstacles(G);
   const ll = (p) => A.toLL(p[0], p[1]);
   const objects = O.objects.map((o) => ({ ...o, centreLL: ll(o.centre), outlineLL: o.outline.map(ll), rectLL: o.rect?.map(ll) || null, wallsLL: o.walls.map((wl) => ({ ...wl, aLL: ll(wl.a), bLL: ll(wl.b) })) }));

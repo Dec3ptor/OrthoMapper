@@ -38,7 +38,7 @@ L.control.scale({ imperial: false, maxWidth: 160 }).addTo(map);
 const logLines = [];
 const CRUMB = 'om.buildRunning', LOWMEM = 'om.lowMem', PROC = 'om.processing', PHOTOCAP = 'om.photoCap', SHORTEN = 'om.splatShorten'; // see crumbCheck
 // shown in each build's log and in the report after a crash, to tell which version of the app ran
-const APP_VERSION = '2026-12-15p';
+const APP_VERSION = '2026-12-15q';
 let project = newProject();
 let viewer3d = null; // the 3D view (set up further down)
 let preset = localStorage.getItem('om.preset') || 'high';
@@ -528,7 +528,7 @@ async function exportScanSplats(say) {
 // opened as their own kind of project: placed on the map (by hand, unless this app placed them),
 // then viewed in 3D, and used as the site for the planner (its site model) and the simulator.
 const SFPLACE = 'om.splatPlace:';
-const isSplatFile = (f) => /\.(glb|splat|spz)$/i.test(f.name) || /\.ply$/i.test(f.name);
+const isSplatFile = (f) => /\.(glb|splat|spz|ply)$/i.test(f.name);
 let sfLayer = null, sfPlacing = null; // (the map's picture of the splats; the placing going on: { upright, top, canvas })
 const sfKey = (sf) => SFPLACE + sf.name + '|' + sf.n;
 async function openSplatFile(file) {
@@ -541,20 +541,21 @@ async function openSplatFile(file) {
   try {
     st.textContent = `Reading ${file.name} (${fmt(file.size / 1048576, 0)} MB)…`;
     await new Promise((r) => setTimeout(r, 30));
-    const { readSplatFile } = await import('./splatfile.js');
-    const raw = readSplatFile(await file.arrayBuffer(), file.name);
-    if (!raw.n) throw new Error('There are no splats in this file');
-    const sf = { name: file.name, file, raw, n: raw.n, sh: !!raw.H, own: !!raw.frame, frame: raw.frame || null, placed: null, place: null };
+    const { read3DFile } = await import('./splatfile.js');
+    const raw = read3DFile(await file.arrayBuffer(), file.name), mesh = raw.kind === 'mesh';
+    if (mesh ? !raw.mesh.nt : !raw.n) throw new Error(`There are no ${mesh ? 'triangles' : 'splats'} in this file`);
+    const sf = { name: file.name, file, raw, kind: raw.kind, n: mesh ? raw.mesh.nt : raw.n, sh: !!raw.H, own: !!raw.frame, frame: raw.frame || null, placed: null, place: null };
     project.splatFile = sf;
-    addLog(`Opened ${file.name}: ${fmt(raw.n)} Gaussian splats${raw.H ? ' with angle-dependent colour' : ''}${raw.frame ? ', placed on the map by this app' : ''}.`, 'ok');
+    $('sfTitle').textContent = mesh ? '3D model file' : 'Splat file';
+    $('sfPly').hidden = mesh;
+    addLog(`Opened ${file.name}: ${mesh ? `a 3D model, ${fmt(sf.n)} triangles${raw.texBlob ? ', textured' : ''}` : `${fmt(raw.n)} Gaussian splats${raw.H ? ' with angle-dependent colour' : ''}`}${raw.frame ? ', placed on the map by this app' : ''}.`, 'ok');
     let saved = null;
     try { saved = JSON.parse(localStorage.getItem(sfKey(sf)) || 'null'); } catch { /* ignore */ }
     if (sf.own) await placeSplatFile({ lat: raw.frame.lat0, lon: raw.frame.lon0, turn: 0, scale: 1, flip: false });
     else if (saved && Number.isFinite(saved.lat)) { await placeSplatFile(saved); toast('Placed where you put it last time: Place again to move it.', 6000); }
     else await startPlacing({ turn: 0, scale: 1, flip: false });
   } catch (e) {
-    if (e?.mesh) { report(new Error(`${file.name} is a 3D model (triangles), not Gaussian splats: open it in the 3D view's Open instead.`)); }
-    else report(e);
+    report(e);
     project.splatFile = null; st.textContent = ''; $('cardSplatFile').hidden = true;
   } finally { setBusy(false); }
 }
@@ -562,20 +563,39 @@ function sfSummary() {
   const sf = project.splatFile;
   if (!sf) return;
   const P = sf.placed, v = P?.top;
-  $('sfSummary').innerHTML = `<b>${esc(sf.name)}</b>: ${fmt(sf.n)} splats${sf.sh ? ', with angle-dependent colour' : ''}.` +
+  $('sfSummary').innerHTML = `<b>${esc(sf.name)}</b>: ${sf.kind === 'mesh' ? `a 3D model of ${fmt(sf.n)} triangles` : `${fmt(sf.n)} splats${sf.sh ? ', with angle-dependent colour' : ''}`}.` +
     (v ? ` About ${fmt(v.x1 - v.x0, 0)} × ${fmt(v.y1 - v.y0, 0)} m, up to ${fmt(Math.max(0, ...topHeights(v)), 1)} m above its ground.` : '') +
     (sf.own ? ' Placed by this app when saved.' : P ? ` Placed by hand${sf.place.turn ? `, turned ${sf.place.turn}°` : ''}${sf.place.scale !== 1 ? `, size × ${sf.place.scale}` : ''}.` : '');
 }
 function topHeights(v) { const out = []; for (let k = 0; k < v.z.length; k += 97) if (Number.isFinite(v.z[k])) out.push(v.z[k]); return out.sort((a, b) => a - b).slice(-Math.max(1, out.length >> 6)); }
 /** The upright splats at this flip and size, and their picture from above (not turned): for placing. */
 async function sfUpright(o) {
-  const sf = project.splatFile, { uprightSplats, topView, topCanvas } = await import('./splatfile.js');
-  if (!sf.raw) { const { readSplatFile } = await import('./splatfile.js'); sf.raw = readSplatFile(await sf.file.arrayBuffer(), sf.name); }
+  const sf = project.splatFile, L3 = await import('./splatfile.js');
+  if (!sf.raw) sf.raw = L3.read3DFile(await sf.file.arrayBuffer(), sf.name);
   if (sfPlacing?.flip === o.flip && sfPlacing?.scale === o.scale) return sfPlacing;
-  const u = uprightSplats(sf.raw, { flip: o.flip, scale: o.scale });
-  const top = topView(u.S, u.n, { maxCells: 6e5 });
-  sfPlacing = { flip: o.flip, scale: o.scale, upright: u, top, canvas: topCanvas(top) };
+  let u, top;
+  if (sf.kind === 'mesh') { u = L3.uprightMesh(sf.raw, { flip: o.flip, scale: o.scale }); top = L3.meshTopView(u.mesh, await sfTexture(sf), { maxCells: 6e5 }); }
+  else { u = L3.uprightSplats(sf.raw, { flip: o.flip, scale: o.scale }); top = L3.topView(u.S, u.n, { maxCells: 6e5 }); }
+  sfPlacing = { flip: o.flip, scale: o.scale, upright: u, top, canvas: L3.topCanvas(top) };
   return sfPlacing;
+}
+/** A model's texture: { canvas (for the 3D view and simulator), data, w, h (at most 2048 a side, for pictures from above) }, or null. */
+async function sfTexture(sf) {
+  if (sf.tex !== undefined) return sf.tex;
+  sf.tex = null;
+  if (!sf.raw?.texBlob) return null;
+  const bm = await createImageBitmap(sf.raw.texBlob);
+  const canvas = document.createElement('canvas');
+  canvas.width = bm.width; canvas.height = bm.height;
+  canvas.getContext('2d').drawImage(bm, 0, 0);
+  const k = Math.min(1, 2048 / Math.max(bm.width, bm.height)), w = Math.max(1, Math.round(bm.width * k)), h = Math.max(1, Math.round(bm.height * k));
+  const c2 = document.createElement('canvas');
+  c2.width = w; c2.height = h;
+  const g = c2.getContext('2d', { willReadFrequently: true });
+  g.drawImage(bm, 0, 0, w, h);
+  sf.tex = { canvas, data: g.getImageData(0, 0, w, h).data, w, h };
+  c2.width = c2.height = 0; bm.close?.();
+  return sf.tex;
 }
 /** The picture from above on the map: centred on lat, lon, turned clockwise by turn degrees. */
 function sfOverlay(canvas, v, lat, lon, turn, opacity = 0.85) {
@@ -658,25 +678,28 @@ async function placeSplatFile(place) {
   const sf = project.splatFile, st = $('sfStatus'), small = project.mobile || project.lowMem;
   st.textContent = 'Placing the splats…';
   await new Promise((r) => setTimeout(r, 30));
-  const { turnSplats, topView, splatCloud } = await import('./splatfile.js');
-  let S, H, n = sf.n;
-  if (sf.own) { ({ S, H } = sf.raw); sf.frame = sf.raw.frame; }
+  const L3 = await import('./splatfile.js');
+  let S, H, mesh = null, n = sf.n;
+  if (sf.kind === 'mesh') {
+    mesh = sf.own ? sf.raw.mesh : L3.turnMesh((await sfUpright(place)).upright.mesh, place.turn);
+    sf.frame = sf.own ? sf.raw.frame : { lat0: place.lat, lon0: place.lon, h0: 0 };
+  } else if (sf.own) { ({ S, H } = sf.raw); sf.frame = sf.raw.frame; }
   else {
-    const p = await sfUpright(place), t = turnSplats(p.upright, place.turn);
+    const p = await sfUpright(place), t = L3.turnSplats(p.upright, place.turn);
     S = t.S; H = t.H;
     sf.frame = { lat0: place.lat, lon0: place.lon, h0: 0 };
   }
   st.textContent = 'Making its picture from above and its heights…';
   await new Promise((r) => setTimeout(r, 30));
-  const top = topView(S, n, { maxCells: small ? 1.5e6 : 4e6 });
+  const tex = mesh ? await sfTexture(sf) : null;
+  const top = mesh ? L3.meshTopView(mesh, tex, { maxCells: small ? 1.5e6 : 4e6 }) : L3.topView(S, n, { maxCells: small ? 1.5e6 : 4e6 });
   sf.place = { ...place };
-  sf.placed = { S, H, n, top, canvas: null };
-  sf.scan = { name: sf.name, file: true, views: [], cloud: splatCloud(S, n, small ? 1e6 : 3e6), info: {} };
+  sf.placed = mesh ? { mesh, tex: tex?.canvas || null, n, top, canvas: null, surface: L3.surfaceOfTop(top) } : { S, H, n, top, canvas: null };
+  sf.scan = mesh ? null : { name: sf.name, file: true, views: [], cloud: L3.splatCloud(S, n, small ? 1e6 : 3e6), info: {} };
   // (only the placed copy kept: the file is read again to place it again)
   sf.raw = sf.own ? sf.raw : null; sfPlacing = null;
   dropModel(project); viewer3d?.forget();
-  const { topCanvas } = await import('./splatfile.js');
-  sf.placed.canvas = topCanvas(top);
+  sf.placed.canvas = L3.topCanvas(top);
   const bb = sfOverlay(sf.placed.canvas, top, sf.frame.lat0, sf.frame.lon0, 0, 1);
   if (!$('sfShow').checked && sfLayer) map.removeLayer(sfLayer);
   map.fitBounds(bb, { padding: [30, 30], maxZoom: 21 });
@@ -690,7 +713,7 @@ $('sfAgain').addEventListener('click', async () => {
   if (!sf || busy) return;
   if (sf.own && !confirm('This app placed these splats when they were saved. Place them by hand anyway?')) return;
   setBusy(true);
-  try { sf.own = false; if (!sf.raw?.S || sf.raw.frame) { sf.raw = null; } await startPlacing({ ...sf.place, flip: !!sf.place?.flip, scale: sf.place?.scale || 1, turn: sf.place?.turn || 0 }); } catch (e) { report(e); } finally { setBusy(false); }
+  try { sf.own = false; if (sf.raw?.frame) { sf.raw = { ...sf.raw, frame: null }; } await startPlacing({ ...sf.place, flip: !!sf.place?.flip, scale: sf.place?.scale || 1, turn: sf.place?.turn || 0 }); } catch (e) { report(e); } finally { setBusy(false); }
 });
 $('sfView3d').addEventListener('click', () => { if (!busy && project.splatFile?.placed) viewer3d.open(); });
 $('sfPlan').addEventListener('click', () => {
@@ -1694,9 +1717,16 @@ viewer3d = initViewer3d({
   method: { get: () => $('meshMethod').value, set: (v) => { $('meshMethod').value = v; save3d(); } },
   splatQuality: { get: () => $('splatQuality').value, set: (v) => { $('splatQuality').value = v; save3d(); } },
   splatShorten: { get: () => !!project.splatShorten, set: setShorten },
-  onDownload: async (say) => {
+  onDownload: async (say, show) => {
     if (busy) return;
+    if (project.splatFile?.kind === 'mesh') { X.download(project.splatFile.file, project.splatFile.name); return; }
     setBusy(true);
+    // (Photoreal shown: its splats, the .ply with their place)
+    if (show === 'splats' && !project.scan && !project.splatFile) {
+      if (!splatMade(project, $('splatQuality').value)) { setBusy(false); say('Make the splats first: Make splats in the card.'); return; }
+      try { say(await runExport('splats', say)); } catch (e) { report(e); say(''); } finally { setBusy(false); }
+      return;
+    }
     // (a scan's splats only once made: making them is asked for in Photoreal, never by a download)
     if (project.scan && !splatMade(project, $('splatQuality').value)) { setBusy(false); say('Make the splats first: Photoreal, then Make splats.'); return; }
     if (project.splatFile) { try { const r = await X.exportSplats(project); say(`Splats as placed (.ply): ${fmt(r.n)}, ${fmt(r.size / 1048576, 1)} MB.`); } catch (e) { report(e); say(''); } finally { setBusy(false); } return; }

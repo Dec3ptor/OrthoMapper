@@ -340,6 +340,9 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
     return t;
   }
 
+  /** A plain light grey picture, for a model without a texture. */
+  function plainTex() { const c = document.createElement('canvas'); c.width = c.height = 4; const g = c.getContext('2d'); g.fillStyle = '#c8c8c4'; g.fillRect(0, 0, 4, 4); return c; }
+
   function freeGPU() {
     if (!G) return;
     G.mesh?.vb.destroy(); G.mesh?.ub.destroy(); G.mesh?.ib.destroy(); G.tex?.destroy(); G.points?.pb.destroy(); G.points?.cb.destroy(); dropSplats(G.splats);
@@ -349,16 +352,17 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
   /** Make (or take from the project) the model, and put it on the GPU. */
   async function load() {
     const project = getProject(), r = project.recon, my = ++loading;
-    if (project.scan || project.splatFile?.placed) { loadScan(project.scan || project.splatFile.scan); return; }
+    const mf = project.splatFile?.placed?.mesh ? project.splatFile : null; // (a 3D model file: shown as it is)
+    if (project.scan || (project.splatFile?.placed && !mf)) { loadScan(project.scan || project.splatFile.scan); return; }
     const tick = (what) => (p) => { if (my === loading) setStatus(`${what}… ${Math.round(p * 100)}%`); };
     try {
       // (full 3D takes minutes the first time: made only when asked, the quick height map meanwhile)
-      const slow = resolveMethod(project, method.get()) === 'full' && !fullMade(project, detail.get());
+      const slow = !mf && resolveMethod(project, method.get()) === 'full' && !fullMade(project, detail.get());
       quickInstead = slow && !fullWanted;
       if (slow && fullWanted) { making = { what: 'full', key: 'full', label: 'full 3D model', text: 'Starting', f: 0 }; progressHidden = false; }
       updateCard();
       setStatus('Making the 3D model…');
-      const M = await model3D(project, { detail: detail.get(), method: quickInstead ? 'height' : method.get() }, (what, p) => {
+      const M = mf ? { kind: 'file', mesh: mf.placed.mesh, tex: { canvas: mf.placed.tex || plainTex() }, cloud: null } : await model3D(project, { detail: detail.get(), method: quickInstead ? 'height' : method.get() }, (what, p) => {
         if (making?.what === 'full') { making.text = what; making.f = p; updateCard(); } else tick(what)(p);
       });
       if (making?.what === 'full') making = null;
@@ -371,7 +375,7 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
       for (let i = 0; i < zs.length; i++) zs[i] = mesh.pos[3 * Math.floor((i * mesh.nv) / zs.length) + 2];
       const zLo = quantile(zs, 0.02), zHi = Math.max(zLo + 0.5, quantile(zs, 0.98));
       const [bx0, by0, bx1, by1] = mesh.bounds, span = Math.max(bx1 - bx0, by1 - by0);
-      const S = projectDSM(project) || modelSurface(r), hf = heightFn(S);
+      const S = mf ? mf.placed.surface : projectDSM(project) || modelSurface(r), hf = heightFn(S);
       const first = !model; // (a new map clears the model: switching method or detail keeps the view)
       // the view is relative to the model's origin: keep it on the same spot
       if (model && (model.origin[0] !== mesh.origin[0] || model.origin[1] !== mesh.origin[1])) {
@@ -555,6 +559,7 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
     if (Z && model.scan?.file) what = `${model.scan.name}: ${fmt(Z.n)} splats`;
     else if (Z) what = `${splatKeyName(Z.skey)}: ${fmt(Z.n)}`;
     else if (view.show === 'points' || !m) what = P ? `${fmt(P.n)} ${model.scan?.file ? 'splat middles' : model.kind === 'scan' ? 'LiDAR points' : P.full ? '3D points' : P.dense ? 'dense points' : 'tie points'}` : '';
+    else if (model.kind === 'file') what = `${getProject().splatFile?.name || '3D model'}: ${fmt(m.nt)} triangles`;
     else what = model.kind === 'full' ? `Full 3D: ${fmt(m.nt)} triangles` : `Height map${quickInstead ? ' (quick)' : model.fromModel ? ' from the full 3D model' : ''}: ${fmt(m.nt)} triangles, ${fmt(m.step * 100)} cm grid`;
     if (making && $('v3Make').hidden) what += ` · making the ${making.label}: ${Math.round(making.f * 100)}%`;
     setStatus(what);
@@ -832,6 +837,10 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
   /** What is shown: the buttons, and which settings apply (the options panel shows only those). */
   function setShow(v) {
     view.show = v;
+    // (the download: what is shown, splats in Photoreal)
+    const pr = getProject(), sp = v === 'splats' || !!pr?.scan;
+    $('v3DownloadText').textContent = sp ? 'Download splats' : pr?.splatFile ? 'Download file' : 'Download 3D model';
+    $('v3Download').title = sp ? 'Download the splats (.ply)' : pr?.splatFile ? 'The model file as it was opened' : 'Download the 3D model (the format chosen with the downloads)';
     showBtns.forEach((x) => x.classList.toggle('on', x.dataset.v3show === v));
     for (const k of ['mesh', 'points', 'splats']) els.root.classList.toggle(`v3-mode-${k}`, k === v);
   }
@@ -895,7 +904,7 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
   $('v3Top').addEventListener('click', () => { view.pitch = Math.PI / 2; clampView(); draw(); });
   $('v3Reset').addEventListener('click', reset);
   $('v3Compass').addEventListener('click', () => { view.yaw = 0; draw(); });
-  $('v3Download').addEventListener('click', () => onDownload((t) => setStatus(t)));
+  $('v3Download').addEventListener('click', () => onDownload((t) => setStatus(t), view.show));
   $('v3Save')?.addEventListener('click', () => onSave?.((t) => setStatus(t)));
   $('v3Close').addEventListener('click', () => close());
 
@@ -917,12 +926,14 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
   }
 
   async function openView(st = null) {
-    const project = getProject(), file = !!project?.splatFile?.placed, scan = !!project?.scan || file;
-    if (!scan && (!project?.map || !project.recon)) return;
+    const project = getProject(), meshFile = !!project?.splatFile?.placed?.mesh, file = !!project?.splatFile?.placed && !meshFile, scan = !!project?.scan || file;
+    if (!scan && !meshFile && (!project?.map || !project.recon)) return;
     if (st) { freeGPU(); model = null; applyState(st); }
     // (a phone scan: no surface, nor its settings; Photoreal, its card offering to make the splats)
     els.root.classList.toggle('v3-scan', scan);
     els.root.classList.toggle('v3-file', file);
+    els.root.classList.toggle('v3-model', meshFile);
+    if (meshFile) view.show = 'mesh';
     // (never something slow made by itself: Photoreal only where splats are made, or training)
     if (scan && view.show === 'mesh') setShow('splats');
     else if (view.show === 'splats' && !scan) {
@@ -941,10 +952,11 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
     showMsg('');
     $('v3Detail').value = detail.get();
     syncSplatInputs();
-    $('v3DownloadText').textContent = scan ? 'Download splats' : 'Download 3D model';
-    $('v3Download').title = scan ? 'Download the splats (.ply)' : 'Download the 3D model (the format chosen with the downloads)';
+    const sp = scan || view.show === 'splats';
+    $('v3DownloadText').textContent = sp ? 'Download splats' : meshFile ? 'Download file' : 'Download 3D model';
+    $('v3Download').title = sp ? 'Download the splats (.ply)' : meshFile ? 'The model file as it was opened' : 'Download the 3D model (the format chosen with the downloads)';
     $('v3Method').value = method.get();
-    const hasDense = scan || !!project.recon.dense || resolveMethod(project, method.get()) === 'full';
+    const hasDense = scan || meshFile || !!project.recon.dense || resolveMethod(project, method.get()) === 'full';
     showBtns.forEach((b) => { if (b.dataset.v3show === 'points') b.textContent = hasDense ? 'Points' : 'Tie points'; });
     if (!(await setupGPU())) return;
     load();

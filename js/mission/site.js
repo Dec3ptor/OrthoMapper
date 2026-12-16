@@ -90,8 +90,8 @@ export function splatFileSite(sf, { near = null } = {}) {
     name: sf.name, kind: 'splatfile', bbox, image: { canvas: P.canvas, uv },
     valid: (lat, lon) => { const k = cellOf(lat, lon); return k >= 0 && v.rgba[4 * k + 3] > 127; },
     height: (lat, lon) => { const k = cellOf(lat, lon); return k >= 0 && Number.isFinite(v.z[k]) ? v.z[k] : null; },
-    heights: 'surface', model: null, splats: { S: P.S, n: P.n, toLL: ll },
-    note: 'the top of its splats', coarse: false,
+    heights: 'surface', model: P.mesh ? { mesh: P.mesh, canvas: P.tex || null, toLL: ll } : null, splats: P.S ? { S: P.S, n: P.n, toLL: ll } : undefined,
+    note: P.mesh ? 'its 3D model' : 'the top of its splats', coarse: false,
   };
 }
 

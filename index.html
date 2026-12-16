@@ -27,10 +27,10 @@
     <!-- ================= PROCESS ================= -->
     <section id="process" class="tabpane">
       <div class="card" id="cardSplatFile" hidden>
-        <h2><span class="num">3D</span> Splat file</h2>
+        <h2><span class="num">3D</span> <span id="sfTitle">Splat file</span></h2>
         <p id="sfSummary" class="muted"></p>
         <div id="sfPlace" hidden>
-          <p class="small"><b>Place it:</b> tap the map where its middle goes, then turn it until it lines up with the satellite picture. Its ground is taken as the take-off height (0 m).</p>
+          <p class="small"><b>Place it:</b> this file does not say where it is on the Earth. Tap the map where its middle goes, then turn it until it lines up with the satellite picture. Its ground is taken as the take-off height (0 m).</p>
           <label class="field" title="Clockwise, as a compass">Turn <input type="range" id="sfTurn" min="-180" max="180" step="1" value="0"> <output id="sfTurnVal">0°</output></label>
           <div class="row wrap">
             <label class="field" title="Splats made by other apps are not always in metres: measure something you know (a car is about 4.5 m long) and change this until it matches">Size × <input type="number" id="sfScale" min="0.001" max="1000" step="any" value="1" style="width:6em"></label>
@@ -51,12 +51,12 @@
       <div class="card" id="cardInput">
         <h2><span class="num">1</span> Photos and flight logs</h2>
         <div id="drop" tabindex="0">
-          <p><b>Drop a folder of DJI photos here</b><br>JPEG photos plus any flight logs (MRK, CSV, GPX, KML, SRT).<br><span class="small muted">Or a splat file saved before (.glb, .ply or .splat), to view and plan on. Or a phone scan: a <i>Stray Scanner</i> recording's folder or zip (iPhone or iPad with LiDAR), for photoreal splats.</span></p>
+          <p><b>Drop a folder of DJI photos here</b><br>JPEG photos plus any flight logs (MRK, CSV, GPX, KML, SRT).<br><span class="small muted">Or splats or a 3D model saved before (.glb, .ply or .splat), to view and plan on. Or a phone scan: a <i>Stray Scanner</i> recording's folder or zip (iPhone or iPad with LiDAR), for photoreal splats.</span></p>
           <div class="row wrap">
             <label class="btn primary">Choose folder<input type="file" id="pickDir" webkitdirectory directory multiple hidden></label>
             <label class="btn">Choose files<input type="file" id="pickFiles" multiple accept=".jpg,.jpeg,.JPG,.mrk,.csv,.gpx,.kml,.srt,.txt,.tsv,.omproj,.zip,.glb,.ply,.splat,.spz" hidden></label>
             <label class="btn" title="A project saved here before (.omproj): the map, the results, the 3D models and splats">Open project<input type="file" id="pickProject" accept=".omproj" hidden></label>
-            <label class="btn" title="Gaussian splats saved before: a .glb (KHR_gaussian_splatting), a .ply or a .splat. View them in 3D, and use them as the site for planning and the simulator">Open splats<input type="file" id="pickSplats" accept=".glb,.ply,.splat,.spz" hidden></label>
+            <label class="btn" title="Gaussian splats or a 3D model saved before: .glb (splats with KHR_gaussian_splatting, or a model), .ply or .splat. View it in 3D, and use it as the site for planning and the simulator">Open 3D file<input type="file" id="pickSplats" accept=".glb,.ply,.splat,.spz" hidden></label>
           </div>
         </div>
         <div id="recentProjects" class="recent-projects" hidden></div>

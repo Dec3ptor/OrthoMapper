@@ -531,15 +531,17 @@ that defeat matching do not matter.
   camera's path from the pictures), saving a scan in a project file, and the lens's small
   distortion (the scanner's optional `distortion/` tables are not read).
 
-**Splat files: open splats saved before.** *Open splats* (or drop the file) opens Gaussian splats
-from this app or from elsewhere, to view and to plan on:
+**Open splats or a 3D model saved before.** *Open 3D file* (or drop the file) opens Gaussian splats
+or a 3D model (a mesh), from this app or from elsewhere, to view and to plan on:
 
 - **Files read:** glTF binary `.glb` with the Khronos `KHR_gaussian_splatting` extension (the
   ratified layout, and the earlier drafts' `_SCALE` / `_ROTATION` names with log sizes and logit
   opacities; node places and turns applied; degree-1 colour kept), the common 3D Gaussian splatting
   `.ply` (this app's downloads among them) and the compact `.splat`. Not yet: compressed splats
-  (`.spz`, or the glTF compression extensions); save those as `.ply` or plain `.glb` first. A
-  `.glb` of triangles is a 3D model: the 3D view's *Open* shows those.
+  (`.spz`, or the glTF compression extensions); save those as `.ply` or plain `.glb` first. 3D
+  models: a `.glb` of triangles (this app's *3D model* download, its texture kept, or another
+  app's) or a `.ply` mesh; not `.obj` yet. *Download 3D model* gives a model, not splats: in
+  Photoreal the 3D view's download gives the splats (`.ply`).
 - **Placing it.** A file this app saved (its `.ply`, with the UTM notes) opens where it was. Any
   other has no place on the Earth: the card asks you to tap the map where its middle goes (or *My
   location*), and to turn it until it lines up with the satellite picture, which shows the splats
@@ -548,7 +550,8 @@ from this app or from elsewhere, to view and to plan on:
   splats not in metres (many apps' are not: measure something you know). Its ground (the lower part
   of the lowest splats) is taken as the take-off height, 0 m. The place is remembered for that file;
   *Place again* moves it, and *Download placed .ply* saves it with its place, to open placed anywhere.
-- **Using it.** *View in 3D* shows it (Photoreal, or its middles as points). *Plan on it* opens the
+- **Using it.** *View in 3D* shows it (splats in Photoreal, or their middles as points; a model
+  as it is). *Plan on it* opens the
   planner on the map with its picture from above: *Use this project's site* finds the ground, buildings and
   trees in it for the clearance check, and *Plan in 3D* opens the simulator with the splats as the
   ground, starting from a ring of views around it (there is no photo flight to replay). The

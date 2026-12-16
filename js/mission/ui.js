@@ -881,13 +881,13 @@ export function initPlanner(map, L, { toast, getProject = () => null, log = () =
     // (its heights the site model's, from the 3D model or splats: not the map's height map)
     const site = async (bbox) => {
       const got = await projectSite(pr, { maxSide: Math.min(innerWidth, innerHeight) < 600 ? 2048 : 4096, near: bbox, splat: splatKey() });
-      if (got) Object.assign(got, { height: M.surfaceAt, heights: 'surface', note: M.kind === 'model' ? 'its full 3D model' : 'its splats', coarse: false });
+      if (got) Object.assign(got, { height: M.surfaceAt, heights: 'surface', note: pr.splatFile ? got.note : M.kind === 'model' ? 'its full 3D model' : 'its splats', coarse: false });
       return got;
     };
-    const hasSplats = !!pr.splatFile || !!Object.keys(pr.cache3d?.splats || {}).length;
+    const hasSplats = !!pr.splatFile?.placed?.S || !!Object.keys(pr.cache3d?.splats || {}).length;
     const sim = await openSim({
       missions, drones: DRONES, droneKey, home: takeoff ? takeoff.slice() : null, battery: +$('mBattery').value || drone().battery, toast, site, start: 0, lidar: $('mTerrain').value === 'lidar',
-      mine: hasSplats ? 'splats' : pr.cache3d?.fullMesh || pr.cache3d?.mesh ? 'model' : 'map',
+      mine: hasSplats ? 'splats' : pr.cache3d?.fullMesh || pr.cache3d?.mesh || pr.splatFile?.placed?.mesh ? 'model' : 'map',
       onHome: (h) => { clearTimeout(timer); setTakeoff(h.slice(), 'map'); },
       planner: { model: M, margin, groundMargin, addFlights, addShot, undo, state: planState, describe: describeObj },
     });

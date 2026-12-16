@@ -9,7 +9,7 @@
 // come the pictures and heights the rest of the app works with: a picture from above (the map's
 // layer and the simulator's ground picture) and a height map (the planner's and simulator's heights).
 import { readGLB } from './meshio.js';
-import { readPLYFile } from './scene3d.js';
+import { readPLYFile, readModelGLB } from './scene3d.js';
 import { SF, SH0, HF, logit, sigmoid } from './splat.js';
 
 const C1 = Math.SQRT1_2;
@@ -199,6 +199,23 @@ export function readDotSplat(buf) {
  * app's notes) | null, heights, up ('y' from a .glb: already z up; 'z' from this app's .ply; null:
  * not known) }.
  */
+/**
+ * A splat file or a 3D model (a mesh): { kind: 'splats', ... as readSplatFile } or { kind: 'mesh',
+ * name, mesh (pos relative to mesh.origin; in the frame when placed), texBlob, frame | null, up }.
+ */
+export function read3DFile(buf, name = 'model') {
+  try { return { kind: 'splats', ...readSplatFile(buf, name) }; } catch (e) {
+    const glb = new Uint8Array(buf, 0, Math.min(4, buf.byteLength))[0] === 0x67;
+    if (glb && e.mesh) { const r = readModelGLB(buf, name); return { kind: 'mesh', name, mesh: r.mesh, texBlob: r.texBlob, frame: r.frame, heights: r.heights, up: 'y' }; }
+    if (/no Gaussian splats/.test(e.message)) {
+      const r = readPLYFile(buf, name);
+      if (r.kind === 'model' && r.mesh?.nt) return { kind: 'mesh', name, mesh: r.mesh, texBlob: null, colours: r.mesh.col || null, frame: r.frame, heights: r.heights, up: r.frame ? 'z' : null };
+      throw new Error('This .ply has points only (no splats, no triangles): not read as a site yet');
+    }
+    throw e;
+  }
+}
+
 export function readSplatFile(buf, name = 'splats') {
   const u8 = new Uint8Array(buf, 0, Math.min(4, buf.byteLength));
   const ext = (/\.(\w+)$/.exec(name)?.[1] || '').toLowerCase();
@@ -212,7 +229,8 @@ export function readSplatFile(buf, name = 'splats') {
   }
   if (ext === 'splat') return { name, frame: null, heights: 'file', ...readDotSplat(buf) };
   if (ext === 'spz') throw new Error('.spz (compressed splats) is not read yet: save the splats as .ply or .glb');
-  throw new Error('Not a splat file the app reads (.glb with KHR_gaussian_splatting, .ply or .splat)');
+  if (ext === 'obj' || ext === 'zip') throw new Error('An .obj model is not read yet: save it as .glb or .ply');
+  throw new Error('Not a file the app reads (splats: .glb with KHR_gaussian_splatting, .ply or .splat; 3D models: .glb or .ply)');
 }
 
 // ---------------- placing ----------------
@@ -381,4 +399,99 @@ export function topCanvas(v) {
   c.width = v.w; c.height = v.h;
   c.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(v.rgba), v.w, v.h), 0, 0);
   return c;
+}
+
+// ---------------- a 3D model (mesh) as a site ----------------
+
+/**
+ * Ready to place, as uprightSplats for a mesh: z up (a .glb's own up, else guessed), upside down
+ * when flip, scaled about its middle, the middle at x = y = 0 and the ground at 0; a mesh placed by
+ * this app keeps its place. Returns { mesh (pos relative to mesh.origin), frame | null }.
+ */
+export function uprightMesh(f, { flip = false, scale = 1 } = {}) {
+  const m = f.mesh;
+  if (f.frame) return { mesh: m, frame: f.frame };
+  const nv = m.nv, [ox, oy] = m.origin || [0, 0], P = new Float32Array(3 * nv);
+  for (let i = 0; i < nv; i++) { P[3 * i] = m.pos[3 * i] + ox; P[3 * i + 1] = m.pos[3 * i + 1] + oy; P[3 * i + 2] = m.pos[3 * i + 2]; }
+  // (a stand-in splat array, to find up, the middle and the ground the same way as splats')
+  const step = Math.max(1, Math.floor(nv / 300000)), k = Math.ceil(nv / step), S = new Float32Array(SF * k);
+  for (let i = 0, q = 0; i < nv; i += step, q++) { S[SF * q] = P[3 * i]; S[SF * q + 1] = P[3 * i + 1]; S[SF * q + 2] = P[3 * i + 2]; S[SF * q + 3] = 5; }
+  let R = f.up === 'y' || f.up === 'z' ? [1, 0, 0, 0, 1, 0, 0, 0, 1] : guessUp(S, k);
+  if (flip) R = mul3([1, 0, 0, 0, -1, 0, 0, 0, -1], R);
+  const T = transformSplats(S, k, null, R).S, { middle, ground } = middleAndGround(T, k), sc = scale > 0 ? scale : 1;
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  for (let i = 0; i < nv; i++) {
+    const x = P[3 * i], y = P[3 * i + 1], z = P[3 * i + 2];
+    const X = (R[0] * x + R[1] * y + R[2] * z - middle[0]) * sc, Y = (R[3] * x + R[4] * y + R[5] * z - middle[1]) * sc, Z = (R[6] * x + R[7] * y + R[8] * z - ground) * sc;
+    P[3 * i] = X; P[3 * i + 1] = Y; P[3 * i + 2] = Z;
+    if (X < x0) x0 = X; if (X > x1) x1 = X; if (Y < y0) y0 = Y; if (Y > y1) y1 = Y;
+  }
+  // (flipped: the triangles' order too, so their fronts stay outside)
+  let idx = m.idx;
+  if (flip) { idx = Uint32Array.from(m.idx); for (let t = 0; t < m.nt; t++) { const a = idx[3 * t + 1]; idx[3 * t + 1] = idx[3 * t + 2]; idx[3 * t + 2] = a; } }
+  return { mesh: { ...m, pos: P, idx, origin: [0, 0], bounds: [x0, y0, x1, y1], step: m.step * sc }, frame: null };
+}
+
+/** An upright mesh (uprightMesh) turned clockwise by turn degrees: a new mesh. */
+export function turnMesh(m, turn = 0) {
+  if (!turn) return m;
+  const R = turnZ(turn), nv = m.nv, P = new Float32Array(3 * nv), [ox, oy] = m.origin || [0, 0];
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  for (let i = 0; i < nv; i++) {
+    const x = m.pos[3 * i] + ox, y = m.pos[3 * i + 1] + oy, X = R[0] * x + R[1] * y, Y = R[3] * x + R[4] * y;
+    P[3 * i] = X; P[3 * i + 1] = Y; P[3 * i + 2] = m.pos[3 * i + 2];
+    if (X < x0) x0 = X; if (X > x1) x1 = X; if (Y < y0) y0 = Y; if (Y > y1) y1 = Y;
+  }
+  return { ...m, pos: P, origin: [0, 0], bounds: [x0, y0, x1, y1] };
+}
+
+/**
+ * The view from straight above and the height map of a mesh (as topView): each triangle drawn into
+ * the cells whose middles it covers, the highest showing, coloured from the texture (tex: { data, w, h },
+ * ImageData-like) at that spot, else grey.
+ */
+export function meshTopView(m, tex = null, { maxCells = 4e6 } = {}) {
+  const [ox, oy] = m.origin || [0, 0], P = m.pos, I = m.idx, U = m.uv;
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  for (let i = 0; i < m.nv; i++) { const x = P[3 * i] + ox, y = P[3 * i + 1] + oy; if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
+  if (!(x1 > x0 && y1 > y0)) throw new Error('The model is empty');
+  const area = (x1 - x0) * (y1 - y0), cell = Math.max(0.01, Math.sqrt(area / maxCells), Math.min(m.step || 0.1, Math.sqrt(area / 2e5)) * 0.5);
+  const w = Math.ceil((x1 - x0) / cell) + 1, h = Math.ceil((y1 - y0) / cell) + 1, N = w * h;
+  const z = new Float32Array(N).fill(NaN), rgba = new Uint8ClampedArray(4 * N);
+  for (let t = 0; t < m.nt; t++) {
+    const a = I[3 * t], b = I[3 * t + 1], c = I[3 * t + 2];
+    const ax = P[3 * a] + ox, ay = P[3 * a + 1] + oy, az = P[3 * a + 2], bx = P[3 * b] + ox, by = P[3 * b + 1] + oy, bz = P[3 * b + 2], cx = P[3 * c] + ox, cy = P[3 * c + 1] + oy, cz = P[3 * c + 2];
+    const det = (by - cy) * (ax - cx) + (cx - bx) * (ay - cy);
+    if (!det) continue;
+    const i0 = Math.max(0, Math.ceil((Math.min(ax, bx, cx) - x0) / cell)), i1 = Math.min(w - 1, Math.floor((Math.max(ax, bx, cx) - x0) / cell));
+    const j0 = Math.max(0, Math.ceil((Math.min(ay, by, cy) - y0) / cell)), j1 = Math.min(h - 1, Math.floor((Math.max(ay, by, cy) - y0) / cell));
+    for (let j = j0; j <= j1; j++) for (let i = i0; i <= i1; i++) {
+      const px = x0 + i * cell, py = y0 + j * cell;
+      const l1 = ((by - cy) * (px - cx) + (cx - bx) * (py - cy)) / det, l2 = ((cy - ay) * (px - cx) + (ax - cx) * (py - cy)) / det, l3 = 1 - l1 - l2;
+      if (l1 < -1e-6 || l2 < -1e-6 || l3 < -1e-6) continue;
+      const zz = l1 * az + l2 * bz + l3 * cz, k = j * w + i;
+      if (zz <= z[k]) continue;
+      z[k] = zz;
+      let r = 150, g = 150, bl = 150;
+      if (tex && U) {
+        const u = l1 * U[2 * a] + l2 * U[2 * b] + l3 * U[2 * c], v = l1 * U[2 * a + 1] + l2 * U[2 * b + 1] + l3 * U[2 * c + 1];
+        const tx = Math.min(tex.w - 1, Math.max(0, Math.floor(u * tex.w))), ty = Math.min(tex.h - 1, Math.max(0, Math.floor(v * tex.h))), q = 4 * (ty * tex.w + tx);
+        r = tex.data[q]; g = tex.data[q + 1]; bl = tex.data[q + 2];
+      }
+      rgba[4 * k] = r; rgba[4 * k + 1] = g; rgba[4 * k + 2] = bl; rgba[4 * k + 3] = 255;
+    }
+  }
+  const flip = new Uint8ClampedArray(4 * N), zf = new Float32Array(N);
+  for (let j = 0; j < h; j++) { flip.set(rgba.subarray(4 * j * w, 4 * (j + 1) * w), 4 * (h - 1 - j) * w); zf.set(z.subarray(j * w, (j + 1) * w), (h - 1 - j) * w); }
+  return { x0, y0, x1: x0 + (w - 1) * cell, y1: y0 + (h - 1) * cell, cell, w, h, z: zf, rgba: flip };
+}
+
+/** A top view's heights as the app's surface grid (surface.js: row 0 the south edge), gaps at the lowest height. */
+export function surfaceOfTop(v) {
+  let lo = Infinity;
+  for (const x of v.z) if (x < lo) lo = x;
+  if (!Number.isFinite(lo)) lo = 0;
+  const z = new Float32Array(v.w * v.h);
+  for (let j = 0; j < v.h; j++) for (let i = 0; i < v.w; i++) { const q = v.z[(v.h - 1 - j) * v.w + i]; z[j * v.w + i] = Number.isFinite(q) ? q : lo; }
+  return { x0: v.x0, y0: v.y0, cell: v.cell, w: v.w, h: v.h, z };
 }

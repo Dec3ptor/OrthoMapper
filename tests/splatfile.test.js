@@ -124,3 +124,29 @@ test('ground, middle and the view from above of placed splats', () => {
   assert.ok(Math.abs(T[0] * 0 + T[1] * 1 - 1) < 1e-9 && Math.abs(T[3] * 0 + T[4] * 1) < 1e-9);
   assert.equal(qmul([1, 0, 0, 0], [0, 1, 0, 0])[1], 1);
 });
+
+test('3D models (meshes) as sites: a .glb of triangles read, set upright and seen from above', async () => {
+  const { writeGLB } = await import('../js/meshio.js');
+  const { read3DFile, uprightMesh, turnMesh, meshTopView, surfaceOfTop } = await import('../js/splatfile.js');
+  // glTF axes (x east, y up, z south): a 10 × 10 m ground at y = 2 with a 2 m tall box in its north-east
+  const P = [], I = [];
+  const quad = (a, b, c, d) => { const k = P.length / 3; P.push(...a, ...b, ...c, ...d); I.push(k, k + 1, k + 2, k, k + 2, k + 3); };
+  quad([0, 2, 0], [10, 2, 0], [10, 2, -10], [0, 2, -10]);
+  quad([6, 4, -6], [8, 4, -6], [8, 4, -8], [6, 4, -8]);
+  const blob = writeGLB({ pos: Float32Array.from(P), idx: Uint32Array.from(I) });
+  const f = read3DFile(await blob.arrayBuffer(), 'm.glb');
+  assert.equal(f.kind, 'mesh'); assert.equal(f.mesh.nt, 4); assert.equal(f.frame, null);
+  const u = uprightMesh(f, {});
+  const v = meshTopView(u.mesh, null, { maxCells: 4e4 });
+  const at = (x, y) => v.z[Math.round((v.y1 - y) / v.cell) * v.w + Math.round((x - v.x0) / v.cell)];
+  // its middle at 0, its ground (y = 2 in the file) at 0: the box's top 2 m up, 2 m east and north of the middle
+  assert.ok(Math.abs(at(2, 2) - 2) < 1e-4, `box ${at(2, 2)}`);
+  assert.ok(Math.abs(at(-3, -3)) < 1e-4);
+  // turned 90° clockwise: the north-east box goes to the south-east
+  const v2 = meshTopView(turnMesh(u.mesh, 90), null, { maxCells: 4e4 });
+  const at2 = (x, y) => v2.z[Math.round((v2.y1 - y) / v2.cell) * v2.w + Math.round((x - v2.x0) / v2.cell)];
+  assert.ok(Math.abs(at2(2, -2) - 2) < 1e-4 && Math.abs(at2(2, 2)) < 1e-4);
+  // as the app's surface grid: row 0 the south
+  const S = surfaceOfTop(v);
+  assert.ok(Math.abs(S.z[Math.round((2 - S.y0) / S.cell) * S.w + Math.round((2 - S.x0) / S.cell)] - 2) < 1e-4);
+});
