@@ -238,3 +238,41 @@ export async function readAreaFile(file) {
   if (pts.length < 3) throw new Error('Need at least three points for an area');
   return pts;
 }
+
+// ---- DJI Fly mission folders: waypoint/<ID>/<ID>.kmz and waypoint/<ID>/image/ShotSnap.json ----
+const ID = '[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}';
+/** DJI Fly's per-mission photo-snapshot index, empty: the new route's waypoints have none. */
+export const SHOT_SNAP = '{"WAY_POINT":{},"POI_POINT":{}}';
+
+/**
+ * The DJI Fly placeholders in a picked file: one mission's <ID>.kmz, or a zip holding mission
+ * folders (<ID>/<ID>.kmz, as when a mission folder, or the whole waypoint folder, is zipped).
+ * Returns readMissionKmz() results, each with its uuid.
+ */
+export async function readFlyPlaceholders(buffer, fileName = '') {
+  const files = await readZip(buffer);
+  const names = [...files.keys()].filter((k) => !/(^|\/)__MACOSX\//.test(k) && !/(^|\/)\._/.test(k));
+  if (names.some((k) => /(^|\/)(template\.kml|waylines\.wpml)$/i.test(k))) return [await readMissionKmz(buffer, fileName)];
+  const out = [], seen = new Set();
+  for (const k of names) {
+    const m = new RegExp(`(?:^|/)(${ID})\\.kmz$`).exec(k);
+    if (!m || seen.has(m[1].toUpperCase())) continue;
+    // inside its own folder (<ID>/<ID>.kmz) when there is one; a loose <ID>.kmz is taken too
+    const dir = /(?:^|\/)([^/]+)\/[^/]+$/.exec(k)?.[1];
+    if (dir && new RegExp(`^${ID}$`).test(dir) && dir.toUpperCase() !== m[1].toUpperCase()) continue;
+    seen.add(m[1].toUpperCase());
+    try { out.push(await readMissionKmz(files.get(k), `${m[1]}.kmz`)); } catch { /* not a mission */ }
+  }
+  if (!out.length) throw new Error('no DJI Fly mission inside (a folder named with a long ID holding <ID>.kmz)');
+  return out;
+}
+
+/** A mission as DJI Fly keeps it: a zip of the folder <ID>/ with <ID>.kmz and image/ShotSnap.json. */
+export async function flyFolderZip(uuid, kmzBlob) {
+  return writeZip([
+    { name: `${uuid}/`, data: new Uint8Array(0) },
+    { name: `${uuid}/${uuid}.kmz`, data: new Uint8Array(await kmzBlob.arrayBuffer()), compress: false },
+    { name: `${uuid}/image/`, data: new Uint8Array(0) },
+    { name: `${uuid}/image/ShotSnap.json`, data: SHOT_SNAP },
+  ]);
+}

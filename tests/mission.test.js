@@ -2,8 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { planMission, planFlights, bestAngle } from '../js/mission/planner.js';
 import { DRONES, footprintAt, heightForGsd } from '../js/mission/drones.js';
-import { buildMissionKmz, readMissionKmz, areaKml } from '../js/mission/wpml.js';
-import { readZip } from '../js/zip.js';
+import { buildMissionKmz, readMissionKmz, areaKml, readFlyPlaceholders, flyFolderZip, SHOT_SNAP } from '../js/mission/wpml.js';
+import { readZip, writeZip } from '../js/zip.js';
 
 const area = [[51.5000, -0.1000], [51.5000, -0.0950], [51.5030, -0.0950], [51.5030, -0.1000]]; // ~350 × 335 m
 
@@ -245,4 +245,35 @@ test('3D / splats flights: orbits a photo every 6–8°, heights that join up, a
   assert.ok(q.advice.some((a) => a.level === 'warn' && /Flight 1.*every 18°/.test(a.text)));
   // a straight-down grid alone: no 3D camera advice
   assert.ok(!planFlights(house, [{ ...f, pattern: 'grid', height: 60, front: 0.8, pitch: -90, margin: 5 }], { drone: DRONES.mini5pro }).advice.some((a) => /fixed exposure/.test(a.text)));
+});
+
+test('DJI Fly mission folders: placeholders read from a zipped waypoint folder, missions written as the same folder', async () => {
+  const ids = ['D99695CF-8139-491D-B9E2-FFA42D8DE788', '0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d'];
+  const kml = (ns) => `<?xml version="1.0" encoding="UTF-8"?><kml xmlns="http://www.opengis.net/kml/2.2" xmlns:wpml="${ns}"><Document><wpml:missionConfig><wpml:droneInfo><wpml:droneEnumValue>68</wpml:droneEnumValue><wpml:droneSubEnumValue>0</wpml:droneSubEnumValue></wpml:droneInfo></wpml:missionConfig><Folder><Placemark><Point><coordinates>-0.1,51.5</coordinates></Point></Placemark></Folder></Document></kml>`;
+  const kmz = async (ns = 'http://www.uav.com/wpmz/1.0.2') => new Uint8Array(await (await writeZip([{ name: 'wpmz/template.kml', data: kml(ns) }, { name: 'wpmz/waylines.wpml', data: kml(ns) }])).arrayBuffer());
+  // a zip of the waypoint folder, as a Mac makes it (with its __MACOSX extras)
+  const zip = await writeZip([
+    ...(await Promise.all(ids.map(async (id) => [
+      { name: `waypoint/${id}/${id}.kmz`, data: await kmz() },
+      { name: `waypoint/${id}/image/ShotSnap.json`, data: SHOT_SNAP },
+    ]))).flat(),
+    { name: `__MACOSX/waypoint/${ids[0]}/._${ids[0]}.kmz`, data: new Uint8Array(10) },
+  ]);
+  const found = await readFlyPlaceholders(await zip.arrayBuffer(), 'waypoint.zip');
+  assert.deepEqual(found.map((p) => p.uuid).sort(), [...ids].sort());
+  assert.ok(found.every((p) => p.app === 'fly' && p.drone.drone === 68));
+  // one mission's own .kmz still works
+  const one = await readFlyPlaceholders(await kmz(), `${ids[0]}.kmz`);
+  assert.equal(one.length, 1); assert.equal(one[0].uuid, ids[0]);
+  await assert.rejects(readFlyPlaceholders(await (await writeZip([{ name: 'notes.txt', data: 'x' }])).arrayBuffer(), 'x.zip'), /no DJI Fly mission/);
+
+  // a mission written as its folder: <ID>/<ID>.kmz + <ID>/image/ShotSnap.json
+  const plan = planMission(area, { drone: DRONES.mini5pro, height: 60, front: 0.8, side: 0.7, margin: 10, trigger: 'waypoint', pitch: -90 });
+  const r = await buildMissionKmz(plan.missions[0], plan, DRONES.mini5pro, { prefix: 'wpml', ns: 'http://www.uav.com/wpmz/1.0.2', app: 'fly' });
+  const folder = await readZip(await (await flyFolderZip(ids[0], r.blob)).arrayBuffer());
+  assert.deepEqual([...folder.keys()].sort(), [`${ids[0]}/${ids[0]}.kmz`, `${ids[0]}/image/ShotSnap.json`]);
+  assert.equal(new TextDecoder().decode(folder.get(`${ids[0]}/image/ShotSnap.json`)), SHOT_SNAP);
+  const back = await readMissionKmz(folder.get(`${ids[0]}/${ids[0]}.kmz`), `${ids[0]}.kmz`);
+  assert.equal(back.app, 'fly'); assert.equal(back.uuid, ids[0]);
+  assert.ok(back.waypoints > 3);
 });

@@ -456,3 +456,5 @@ body.v3-open { overscroll-behavior: none; }
 }
 .send-list { list-style: none; padding: 0; margin: 6px 0; }
 .send-list li { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 13px; padding: 5px 0; border-top: 1px solid var(--line); }
+.send-list li > .row { display: flex; gap: 6px; flex-shrink: 0; }
+.send-list input[type="text"] { width: 9em; max-width: 40vw; padding: 3px 6px; font: inherit; }

@@ -4,7 +4,7 @@ import { DRONES, footprintAt, heightForGsd } from './drones.js';
 import { planFlights, PATTERNS, GROUND_CLEAR } from './planner.js';
 import { terrariumDem, geoTiffDem } from './terrain.js';
 import { lidarGround } from '../lidar.js';
-import { buildMissionKmz, readMissionKmz, areaKml, readAreaFile } from './wpml.js';
+import { buildMissionKmz, readFlyPlaceholders, flyFolderZip, areaKml, readAreaFile } from './wpml.js';
 import { download } from '../exports.js';
 
 const $ = (id) => document.getElementById(id);
@@ -652,16 +652,32 @@ export function initPlanner(map, L, { toast, getProject = () => null, log = () =
   // (kept: { uuid, app, prefix, ns, drone }, in the order added; mission k goes in place of the k-th)
   const slotFor = (k) => (drone().app === 'fly' && flySlots[k] ? { ...flySlots[k], n: k + 1 } : null);
   const slotTag = (q) => `${q.uuid.slice(0, 8)}…`;
+  const slotName = (q, i) => (q.label || '').trim() || `Placeholder ${i + 1}`;
+  const fileSafe = (t) => t.replace(/[\\/:*?"<>|]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 40);
   function applySlots() {
     const d = drone(), q = flySlots.find((x) => x.drone);
     placeholder = null;
     if (d.app === 'fly' && q) { d.wpml = { ...d.wpml, drone: q.drone.drone, droneSub: q.drone.droneSub }; placeholder = { ...q, app: 'fly' }; }
     $('mSlotClear').hidden = !flySlots.length;
     $('mPlaceholderInfo').innerHTML = flySlots.length
-      ? `${flySlots.length} placeholder${flySlots.length > 1 ? 's' : ''}: ${flySlots.map((x, i) => `<b>${i + 1}</b> <code>${slotTag(x)}</code>`).join(', ')}${q ? ` (drone code ${q.drone.drone}/${q.drone.droneSub})` : ''}.`
+      ? `${flySlots.length} placeholder${flySlots.length > 1 ? 's' : ''}${q ? ` (drone code ${q.drone.drone}/${q.drone.droneSub})` : ''}. Type each one’s name as it shows in DJI Fly, so you can find it there:`
       : 'None yet: missions download with plain names, to rename by hand.';
+    $('mSlots').innerHTML = flySlots.map((x, i) => `<li><span><b>${i + 1}</b> <input type="text" data-slot-name="${i}" value="${esc(x.label || '')}" placeholder="${esc(slotName(x, i))}" maxlength="40" aria-label="Placeholder ${i + 1}’s name in DJI Fly"> <code>${slotTag(x)}</code></span>` +
+      `<button class="btn small" type="button" data-slot-del="${i}" aria-label="Forget placeholder ${i + 1}">✕</button></li>`).join('');
     renderSend();
   }
+  $('mSlots').addEventListener('change', (e) => {
+    const i = e.target.dataset?.slotName;
+    if (i == null || !flySlots[+i]) return;
+    flySlots[+i].label = e.target.value.trim().slice(0, 40);
+    save(); applySlots();
+  });
+  $('mSlots').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-slot-del]');
+    if (!b) return;
+    flySlots.splice(+b.dataset.slotDel, 1);
+    save(); applySlots();
+  });
   /** Mission k's KMZ: { blob, name, slot } — named for its placeholder when there is one. */
   async function missionFile(k) {
     const d = drone(), slot = slotFor(k);
@@ -670,6 +686,8 @@ export function initPlanner(map, L, { toast, getProject = () => null, log = () =
     const name = slot ? `${slot.uuid}.kmz` : `orthomapper_mission${plan.missions.length > 1 ? `_${k + 1}of${plan.missions.length}` : ''}.kmz`;
     return { blob: r.blob, name, slot };
   }
+  /** A placeholder mission's file as DJI Fly's whole folder (<ID>/<ID>.kmz + image/ShotSnap.json), zipped and named after the placeholder. */
+  const folderOf = async (f, k) => ({ blob: await flyFolderZip(f.slot.uuid, f.blob), name: `${fileSafe(slotName(f.slot, k))} ${f.slot.uuid.slice(0, 8)}.zip`, slot: f.slot });
   // the files to send, made ahead: a share sheet must open straight from the tap (iPhone)
   const canShareFiles = () => { try { return !!navigator.canShare?.({ files: [new File([new Uint8Array(1)], 'x.kmz', { type: 'application/vnd.google-earth.kmz' })] }); } catch { return false; } };
   function renderSend() {
@@ -681,41 +699,51 @@ export function initPlanner(map, L, { toast, getProject = () => null, log = () =
     if (!plan || drone().app !== 'fly' || !flySlots.length) { ul.innerHTML = ''; return; }
     const share = canShareFiles();
     const M = plan.missions.length, n = Math.min(M, flySlots.length), lab = (k) => (M > 1 ? `Mission ${k + 1}` : 'The mission');
-    ul.innerHTML = plan.missions.slice(0, n).map((m, k) => `<li><span>${lab(k)} → placeholder ${k + 1} <code>${slotTag(flySlots[k])}</code></span>` +
-      ` <button class="btn small" type="button" data-send="${k}" disabled>${share ? 'Send' : 'Download'}</button></li>`).join('') +
+    ul.innerHTML = plan.missions.slice(0, n).map((m, k) => `<li><span>${lab(k)} → <b>${esc(slotName(flySlots[k], k))}</b> <code>${slotTag(flySlots[k])}</code></span>` +
+      `<span class="row"><button class="btn small" type="button" data-send="${k}" data-kind="kmz" disabled title="${share ? 'Send' : 'Download'} the .kmz, to copy over the file of the same name">${share ? 'Send ' : ''}KMZ</button>` +
+      `<button class="btn small" type="button" data-send="${k}" data-kind="folder" disabled title="${share ? 'Send' : 'Download'} the whole mission folder (with its image folder), zipped">${share ? 'Send ' : ''}folder</button></span></li>`).join('') +
       (M > n ? `<li><span class="muted">${M - n === 1 ? `Mission ${n + 1} has` : `Missions ${n + 1}–${M} have`} no placeholder: add ${M - n} more, or download ${M - n === 1 ? 'it' : 'them'} and rename by hand.</span></li>` : '');
     sendTimer = setTimeout(async () => {
       for (let k = 0; k < Math.min(plan.missions.length, flySlots.length); k++) {
-        try { const f = await missionFile(k); if (gen !== sendGen) return; sendFiles[k] = f; } catch { continue; }
-        const b = ul.querySelector(`[data-send="${k}"]`);
-        if (b) b.disabled = false;
+        try {
+          const kmz = await missionFile(k);
+          const folder = await folderOf(kmz, k);
+          if (gen !== sendGen) return;
+          sendFiles[k] = { kmz, folder };
+        } catch { continue; }
+        ul.querySelectorAll(`[data-send="${k}"]`).forEach((b) => { b.disabled = false; });
       }
     }, 250);
   }
   $('mSend')?.addEventListener('click', (e) => {
     const b = e.target.closest('[data-send]');
     if (!b) return;
-    const f = sendFiles[+b.dataset.send];
+    const k = +b.dataset.send, folder = b.dataset.kind === 'folder', f = sendFiles[k]?.[folder ? 'folder' : 'kmz'];
     if (!f) return;
-    const file = new File([f.blob], f.name, { type: 'application/vnd.google-earth.kmz' });
+    const where = `${slotName(f.slot, k)} (${slotTag(f.slot)})`;
+    const done = folder
+      ? `${f.name}: open it to unzip, then copy the folder inside over ${where}’s folder in DJI Fly’s waypoint folder, replacing it. Restart DJI Fly.`
+      : `${f.name}: copy it over the file of the same name in ${where}’s folder, replacing it. Restart DJI Fly.`;
+    const file = new File([f.blob], f.name, { type: folder ? 'application/zip' : 'application/vnd.google-earth.kmz' });
     if (canShareFiles() && navigator.canShare({ files: [file] })) {
       navigator.share({ files: [file] })
-        .then(() => toast(f.slot ? `Sent ${f.name}: saved in placeholder ${f.slot.n}’s folder (${slotTag(f.slot)}) with Replace, it is ready in DJI Fly after a restart.` : `Sent ${f.name}.`))
-        .catch((err) => { if (err?.name !== 'AbortError') { download(f.blob, f.name); toast(`Could not open the share sheet: downloaded ${f.name} instead.`); } });
-    } else { download(f.blob, f.name); toast(`Saved ${f.name}.`); }
+        .then(() => toast(`Sent ${done}`))
+        .catch((err) => { if (err?.name !== 'AbortError') { download(f.blob, f.name); toast(`Could not open the share sheet: downloaded ${done}`); } });
+    } else { download(f.blob, f.name); toast(`Saved ${done}`); }
   });
   $('mPlaceholder').addEventListener('change', async (e) => {
     const files = [...e.target.files];
     e.target.value = '';
     const notes = [];
     for (const f of files) {
-      try {
-        const ph = await readMissionKmz(await f.arrayBuffer(), f.name);
-        if (!ph.uuid) { notes.push(`${f.name}: its name is not a DJI Fly mission’s ID; pick the .kmz inside the mission’s folder without renaming it`); continue; }
-        if (ph.app !== 'fly') { notes.push(`${f.name}: a DJI Pilot mission, not DJI Fly`); continue; }
-        if (flySlots.some((q) => q.uuid === ph.uuid)) { notes.push(`${f.name}: already added`); continue; }
-        flySlots.push({ uuid: ph.uuid, app: 'fly', prefix: ph.prefix, ns: ph.ns, drone: ph.drone || null, t: Date.now() });
-      } catch (err) { notes.push(`${f.name}: could not read it (${err.message})`); }
+      let found;
+      try { found = await readFlyPlaceholders(await f.arrayBuffer(), f.name); } catch (err) { notes.push(`${f.name}: could not read it (${err.message})`); continue; }
+      for (const ph of found) {
+        if (!ph.uuid) { notes.push(`${f.name}: its name is not a DJI Fly mission’s ID; pick the .kmz inside the mission’s folder without renaming it, or zip the folder`); continue; }
+        if (ph.app !== 'fly') { notes.push(`${ph.fileName}: a DJI Pilot mission, not DJI Fly`); continue; }
+        if (flySlots.some((q) => q.uuid.toUpperCase() === ph.uuid.toUpperCase())) { notes.push(`${slotTag(ph)}: already added`); continue; }
+        flySlots.push({ uuid: ph.uuid, app: 'fly', prefix: ph.prefix, ns: ph.ns, drone: ph.drone || null, label: '', t: Date.now() });
+      }
     }
     save(); applySlots();
     if (notes.length) $('mPlaceholderInfo').innerHTML += `<br>${notes.map((t) => esc(t)).join('<br>')}`;

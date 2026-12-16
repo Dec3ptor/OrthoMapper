@@ -850,16 +850,23 @@ Firefox give the best results: large photo sets need memory, and phones may run 
   controller or drone: their link is closed, and iPhone browsers have no Bluetooth or USB access).
   The planner makes it as short as it can:
   1. **Once:** in DJI Fly, save a few waypoint missions with two or three points anywhere (as many as
-     the most missions you fly in one go). Each is a folder named by an ID holding `<ID>.kmz`: on an
-     iPhone (RC-N2/RC-N3) in the Files app under *On My iPhone → DJI Fly* (guides give the folder as
-     `wayline_mission` or `waypoint`, by DJI Fly version); on the DJI RC 2 or an Android phone under
-     `Android/data/dji.go.v5/files/waypoint/<ID>/<ID>.kmz`, reached from a computer over USB.
-  2. **Once:** *Add DJI Fly placeholders* and pick those files, unrenamed. The planner keeps them
-     (with the drone codes DJI Fly wrote) between visits; *Forget them* clears the list.
-  3. **Each time:** mission 1 goes in place of placeholder 1, mission 2 of placeholder 2, and so on.
-     On an iPhone, *Send* by a mission opens the share sheet with the file already named `<ID>.kmz`:
-     *Save to Files*, the placeholder's folder (its name starts with the characters shown), *Save*,
-     *Replace*. Elsewhere it downloads under that name, to copy over the original. *Download mission
+     the most missions you fly in one go), and name them there so they are easy to find (e.g. *OM 1*,
+     *OM 2*): DJI Fly keeps the name itself, not in the file, so it survives the file being replaced.
+     Each mission is a folder named by an ID holding `<ID>.kmz` and `image/ShotSnap.json` (DJI Fly's
+     index of waypoint snapshots): on the DJI RC 2 or an Android phone under
+     `Android/data/dji.go.v5/files/waypoint/<ID>/`, reached from a computer over USB; on an iPhone
+     (RC-N2/RC-N3) in the Files app under *On My iPhone → DJI Fly* (guides give the folder as
+     `wayline_mission` or `waypoint`, by DJI Fly version).
+  2. **Once:** *Add DJI Fly placeholders* and pick those folders zipped (a zip of the whole `waypoint`
+     folder works) or the `.kmz` files inside them, unrenamed, then type each one's DJI Fly name next
+     to it. The planner keeps them (with the drone codes DJI Fly wrote) between visits; ✕ forgets one,
+     *Forget them* all.
+  3. **Each time:** mission 1 goes in place of placeholder 1, mission 2 of placeholder 2, and so on,
+     each listed with its placeholder's name. *KMZ* gives the file named `<ID>.kmz`, to copy over the
+     original inside its folder. *folder* gives the whole mission folder zipped (`<ID>/<ID>.kmz` and
+     `<ID>/image/ShotSnap.json`, the snapshot index empty since the new route has none), named after
+     the placeholder: unzip it and copy the folder into `waypoint/`, replacing the old one. On an
+     iPhone both open the share sheet (*Save to Files*); elsewhere they download. *Download mission
      KMZ* names every mission with a placeholder the same way.
   4. Force-close and reopen DJI Fly and open the placeholder mission: it is now yours. Check the
      route and the speed before flying.
