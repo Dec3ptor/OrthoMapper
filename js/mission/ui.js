@@ -4,7 +4,7 @@ import { DRONES, footprintAt, heightForGsd } from './drones.js';
 import { planFlights, PATTERNS, GROUND_CLEAR } from './planner.js';
 import { terrariumDem, geoTiffDem } from './terrain.js';
 import { lidarGround } from '../lidar.js';
-import { buildMissionKmz, readFlyPlaceholders, flyFolderZip, areaKml, readAreaFile } from './wpml.js';
+import { buildMissionKmz, readFlyPlaceholders, flyFolderZip, onePlacemark, areaKml, readAreaFile } from './wpml.js';
 import { download } from '../exports.js';
 
 const $ = (id) => document.getElementById(id);
@@ -681,7 +681,8 @@ export function initPlanner(map, L, { toast, getProject = () => null, log = () =
   /** Mission k's KMZ: { blob, name, slot } — named for its placeholder when there is one. */
   async function missionFile(k) {
     const d = drone(), slot = slotFor(k);
-    const ph = slot ? { prefix: slot.prefix, ns: slot.ns, app: 'fly' } : placeholder && placeholder.app === d.app ? placeholder : null;
+    // DJI Fly's own documents for the placeholder when kept (only the waypoints change), else DJI Fly's layout
+    const ph = slot ? { prefix: slot.prefix, ns: slot.ns, app: 'fly', template: slot.template, waylines: slot.waylines } : placeholder && placeholder.app === d.app ? placeholder : null;
     const r = await buildMissionKmz(plan.missions[k], plan, d, ph, { name: `Mapping ${k + 1}` });
     const name = slot ? `${slot.uuid}.kmz` : `orthomapper_mission${plan.missions.length > 1 ? `_${k + 1}of${plan.missions.length}` : ''}.kmz`;
     return { blob: r.blob, name, slot };
@@ -742,7 +743,8 @@ export function initPlanner(map, L, { toast, getProject = () => null, log = () =
         if (!ph.uuid) { notes.push(`${f.name}: its name is not a DJI Fly mission’s ID; pick the .kmz inside the mission’s folder without renaming it, or zip the folder`); continue; }
         if (ph.app !== 'fly') { notes.push(`${ph.fileName}: a DJI Pilot mission, not DJI Fly`); continue; }
         if (flySlots.some((q) => q.uuid.toUpperCase() === ph.uuid.toUpperCase())) { notes.push(`${slotTag(ph)}: already added`); continue; }
-        flySlots.push({ uuid: ph.uuid, app: 'fly', prefix: ph.prefix, ns: ph.ns, drone: ph.drone || null, label: '', t: Date.now() });
+        flySlots.push({ uuid: ph.uuid, app: 'fly', prefix: ph.prefix, ns: ph.ns, drone: ph.drone || null, label: '', t: Date.now(),
+          template: ph.template && ph.template.length < 200000 ? onePlacemark(ph.template) : null, waylines: ph.waylines && ph.waylines.length < 400000 ? onePlacemark(ph.waylines) : null });
       }
     }
     save(); applySlots();

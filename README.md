@@ -850,8 +850,9 @@ Firefox give the best results: large photo sets need memory, and phones may run 
   controller or drone: their link is closed, and iPhone browsers have no Bluetooth or USB access).
   The planner makes it as short as it can:
   1. **Once:** in DJI Fly, save a few waypoint missions with two or three points anywhere (as many as
-     the most missions you fly in one go), and name them there so they are easy to find (e.g. *OM 1*,
-     *OM 2*): DJI Fly keeps the name itself, not in the file, so it survives the file being replaced.
+     the most missions you fly in one go). DJI Fly names them by date and time; rename them with the
+     ✏ in its waypoint list so they are easy to find (e.g. *OM 1*, *OM 2*): DJI Fly keeps the name
+     itself, not in the file, so it survives the file being replaced.
      Each mission is a folder named by an ID holding `<ID>.kmz` and `image/ShotSnap.json` (DJI Fly's
      index of waypoint snapshots): on the DJI RC 2 or an Android phone under
      `Android/data/dji.go.v5/files/waypoint/<ID>/`, reached from a computer over USB; on an iPhone
@@ -868,8 +869,14 @@ Firefox give the best results: large photo sets need memory, and phones may run 
      the placeholder: unzip it and copy the folder into `waypoint/`, replacing the old one. On an
      iPhone both open the share sheet (*Save to Files*); elsewhere they download. *Download mission
      KMZ* names every mission with a placeholder the same way.
-  4. Force-close and reopen DJI Fly and open the placeholder mission: it is now yours. Check the
-     route and the speed before flying.
+  4. Copy while DJI Fly is closed or not showing that mission, then restart it (on the RC 2,
+     restarting the controller is surest) and open the placeholder mission: it is now yours. Check
+     the route and the speed before flying.
+  The files follow DJI Fly's own layout (taken from a mission saved on a DJI RC 2): `template.kml`
+  holds only the mission's settings (no waypoints), `waylines.wpml` the waypoints, each action in its
+  own group with ids counted through the file, the gimbal pitch in each waypoint's gimbal block, and
+  the turn modes DJI Fly writes. When a placeholder is added, its own two documents are kept, and
+  each mission is written into them (only the waypoints, distance, time and update time change).
   That DJI Fly's folder shows in the iPhone's Files app is from guides (not checked here on a phone);
   without it, an iPhone needs a Mac or PC (Finder / iTunes file sharing) to reach it.
   With a **DJI RC 2** (DJI Fly runs on the controller), the file has to be copied onto the controller

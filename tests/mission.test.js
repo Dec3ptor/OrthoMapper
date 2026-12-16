@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { planMission, planFlights, bestAngle } from '../js/mission/planner.js';
 import { DRONES, footprintAt, heightForGsd } from '../js/mission/drones.js';
-import { buildMissionKmz, readMissionKmz, areaKml, readFlyPlaceholders, flyFolderZip, SHOT_SNAP } from '../js/mission/wpml.js';
+import { buildMissionKmz, readMissionKmz, areaKml, readFlyPlaceholders, flyFolderZip, SHOT_SNAP, onePlacemark } from '../js/mission/wpml.js';
 import { readZip, writeZip } from '../js/zip.js';
 
 const area = [[51.5000, -0.1000], [51.5000, -0.0950], [51.5030, -0.0950], [51.5030, -0.1000]]; // ~350 × 335 m
@@ -44,8 +44,18 @@ test('KMZ has template.kml and waylines.wpml with matching waypoints, and a plac
   const files = await readZip(await k.blob.arrayBuffer());
   const tpl = new TextDecoder().decode(files.get('wpmz/template.kml'));
   const wl = new TextDecoder().decode(files.get('wpmz/waylines.wpml'));
-  assert.equal((tpl.match(/<Placemark>/g) || []).length, m.waypointsLL.length);
+  // DJI Fly's own layout: the template holds only the settings, the waypoints are in the waylines
+  assert.equal((tpl.match(/<Placemark>/g) || []).length, 0);
+  assert.doesNotMatch(tpl, /<Folder>/);
+  assert.match(tpl, /<wpml:droneEnumValue>68</);
   assert.equal((wl.match(/<Placemark>/g) || []).length, m.waypointsLL.length);
+  assert.doesNotMatch(wl, /DiscontinuityCurvature|globalRTHHeight|takeOffSecurityHeight/);
+  assert.equal((wl.match(/<wpml:waypointGimbalPitchAngle>-90</g) || []).length, m.waypointsLL.length);
+  assert.ok(!files.has('wpmz/res/'));
+  // one action per group, actions numbered through the file
+  for (const g of wl.match(/<wpml:actionGroup>[\s\S]*?<\/wpml:actionGroup>/g)) assert.equal((g.match(/<wpml:action>/g) || []).length, 1);
+  const ids = [...wl.matchAll(/<wpml:actionId>(\d+)</g)].map((x) => +x[1]);
+  assert.equal(new Set(ids).size, ids.length);
   assert.match(tpl, /xmlns:wpml="http:\/\/www\.uav\.com\/wpmz\/1\.0\.2"/);
   assert.equal((wl.match(/takePhoto/g) || []).length, m.waypointsLL.length);
   // pretend this is a DJI Fly placeholder with different model codes
@@ -103,7 +113,6 @@ test('orbit circles the outline with the camera turned to the centre', async () 
   const k = await buildMissionKmz(p2.missions[0], p2, DRONES.mini5pro);
   assert.equal((k.waylines.match(/smoothTransition/g) || []).length, w.length);
   assert.equal((k.waylines.match(/<wpml:actionActuatorFunc>hover</g) || []).length, w.length, 'a pause before each photo');
-  assert.equal((k.template.match(/<wpml:useGlobalHeadingParam>0</g) || []).length, w.length);
   assert.match(k.waylines, /<wpml:hoverTime>1</);
 });
 
@@ -276,4 +285,31 @@ test('DJI Fly mission folders: placeholders read from a zipped waypoint folder, 
   const back = await readMissionKmz(folder.get(`${ids[0]}/${ids[0]}.kmz`), `${ids[0]}.kmz`);
   assert.equal(back.app, 'fly'); assert.equal(back.uuid, ids[0]);
   assert.ok(back.waypoints > 3);
+});
+
+test('a mission made from a DJI Fly placeholder keeps DJI Fly’s own documents, only the waypoints change', async () => {
+  const head = '<?xml version="1.0" encoding="UTF-8"?>\n<kml xmlns="http://www.opengis.net/kml/2.2" xmlns:wpml="http://www.uav.com/wpmz/1.0.2">\n  <Document>\n';
+  const cfg = '    <wpml:missionConfig><wpml:flyToWaylineMode>safely</wpml:flyToWaylineMode><wpml:finishAction>goHome</wpml:finishAction><wpml:globalTransitionalSpeed>2.5</wpml:globalTransitionalSpeed><wpml:droneInfo><wpml:droneEnumValue>68</wpml:droneEnumValue><wpml:droneSubEnumValue>0</wpml:droneSubEnumValue></wpml:droneInfo></wpml:missionConfig>\n';
+  const template = `${head}    <wpml:author>fly</wpml:author>\n    <wpml:createTime>1797000000000</wpml:createTime>\n    <wpml:updateTime>1797000000000</wpml:updateTime>\n${cfg}  </Document>\n</kml>\n`;
+  const pm = (i, lon) => `      <Placemark><Point><coordinates>${lon},51.5</coordinates></Point><wpml:index>${i}</wpml:index><wpml:executeHeight>50</wpml:executeHeight><wpml:waypointSpeed>2.5</wpml:waypointSpeed>` +
+    '<wpml:waypointTurnParam><wpml:waypointTurnMode>toPointAndStopWithContinuityCurvature</wpml:waypointTurnMode><wpml:waypointTurnDampingDist>0</wpml:waypointTurnDampingDist></wpml:waypointTurnParam><wpml:useStraightLine>0</wpml:useStraightLine>' +
+    '<wpml:actionGroup><wpml:actionGroupId>1</wpml:actionGroupId><wpml:action><wpml:actionId>1</wpml:actionId><wpml:actionActuatorFunc>gimbalRotate</wpml:actionActuatorFunc></wpml:action></wpml:actionGroup>' +
+    '<wpml:waypointGimbalHeadingParam><wpml:waypointGimbalPitchAngle>0</wpml:waypointGimbalPitchAngle><wpml:waypointGimbalYawAngle>0</wpml:waypointGimbalYawAngle></wpml:waypointGimbalHeadingParam></Placemark>\n';
+  const waylines = `${head}${cfg}    <Folder><wpml:templateId>0</wpml:templateId><wpml:executeHeightMode>relativeToStartPoint</wpml:executeHeightMode><wpml:distance>0</wpml:distance><wpml:duration>0</wpml:duration><wpml:autoFlightSpeed>2.5</wpml:autoFlightSpeed>\n${pm(0, -0.1)}${pm(1, -0.099)}${pm(2, -0.098)}    </Folder>\n  </Document>\n</kml>\n`;
+  const zip = await writeZip([{ name: 'wpmz/template.kml', data: template }, { name: 'wpmz/waylines.wpml', data: waylines }]);
+  const ph = await readMissionKmz(await zip.arrayBuffer(), '0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d.kmz');
+  assert.equal(ph.waypoints, 3);
+  const plan = planMission(area, { drone: DRONES.mini5pro, height: 60, front: 0.8, side: 0.7, margin: 10, trigger: 'waypoint', pitch: -90 });
+  const m = plan.missions[0];
+  const r = await buildMissionKmz(m, plan, DRONES.mini5pro, { ...ph, template: onePlacemark(ph.template), waylines: onePlacemark(ph.waylines) });
+  assert.equal(r.template.replace(/<wpml:updateTime>\d+</, ''), template.replace(/<wpml:updateTime>\d+</, ''), 'their template, only the time changed');
+  const pms = r.waylines.match(/<Placemark>[\s\S]*?<\/Placemark>/g);
+  assert.equal(pms.length, m.waypointsLL.length);
+  for (const q of pms) {
+    assert.ok(q.indexOf('takePhoto') < q.indexOf('<wpml:waypointGimbalHeadingParam>'), 'actions before the gimbal block, as DJI Fly writes them');
+    assert.match(q, /<wpml:waypointGimbalPitchAngle>-90</);
+    assert.match(q, /<wpml:executeHeight>60</);
+    assert.doesNotMatch(q, /<wpml:actionGroupId>1<\/wpml:actionGroupId><wpml:action><wpml:actionId>1<\/wpml:actionId><wpml:actionActuatorFunc>gimbalRotate<\/wpml:actionActuatorFunc><\/wpml:action>/, 'their own actions dropped');
+  }
+  assert.match(r.waylines, /<wpml:distance>[1-9]/);
 });

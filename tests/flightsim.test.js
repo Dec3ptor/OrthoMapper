@@ -35,7 +35,7 @@ test('an orbit then a grid: every photo taken, stopped, facing the centre on the
   // ends on the ground at home, after climbing to the return height
   const end = S.at(S.stats.duration);
   assert.ok(Math.hypot(end.x - S.home[0], end.y - S.home[1]) < 1e-6 && Math.abs(end.z) < 1e-6);
-  assert.ok(S.stats.maxHeight >= M.config.rthHeight - 1e-6);
+  assert.ok(S.stats.maxHeight >= (M.config.rthHeight ?? 30) - 1e-6); // (DJI Fly files leave it to the drone's setting)
   // time runs forward and the speed never passes the legs' own
   let last = -1;
   for (const g of S.segs) { assert.ok(g.t0 >= last - 1e-9); last = g.t0; }
