@@ -26,14 +26,37 @@
   <aside id="side">
     <!-- ================= PROCESS ================= -->
     <section id="process" class="tabpane">
+      <div class="card" id="cardSplatFile" hidden>
+        <h2><span class="num">3D</span> Splat file</h2>
+        <p id="sfSummary" class="muted"></p>
+        <div id="sfPlace" hidden>
+          <p class="small"><b>Place it:</b> tap the map where its middle goes, then turn it until it lines up with the satellite picture. Its ground is taken as the take-off height (0 m).</p>
+          <label class="field" title="Clockwise, as a compass">Turn <input type="range" id="sfTurn" min="-180" max="180" step="1" value="0"> <output id="sfTurnVal">0°</output></label>
+          <div class="row wrap">
+            <label class="field" title="Splats made by other apps are not always in metres: measure something you know (a car is about 4.5 m long) and change this until it matches">Size × <input type="number" id="sfScale" min="0.001" max="1000" step="any" value="1" style="width:6em"></label>
+            <label class="field" title="If it shows upside down (the ground on top), or the wrong way up"><input type="checkbox" id="sfFlip"> Upside down</label>
+          </div>
+          <div class="row wrap"><button id="sfDone" class="btn primary">Done</button><button id="sfHere" class="btn" title="Put its middle where you (this phone) are">My location</button></div>
+        </div>
+        <div id="sfActions" class="row wrap" hidden>
+          <button id="sfView3d" class="btn primary">View in 3D</button>
+          <button id="sfPlan" class="btn" title="Plan missions on it: the planner's site model (ground, trees, buildings, clearance) and 3D planning in the simulator">Plan on it</button>
+          <button id="sfAgain" class="btn">Place again</button>
+          <button id="sfPly" class="btn" title="The splats as placed, as a .ply with their place in it (UTM): it opens placed next time">Download placed <small>.ply</small></button>
+          <label class="field"><input type="checkbox" id="sfShow" checked> On the map</label>
+        </div>
+        <p id="sfStatus" class="small" role="status"></p>
+      </div>
+
       <div class="card" id="cardInput">
         <h2><span class="num">1</span> Photos and flight logs</h2>
         <div id="drop" tabindex="0">
-          <p><b>Drop a folder of DJI photos here</b><br>JPEG photos plus any flight logs (MRK, CSV, GPX, KML, SRT).<br><span class="small muted">Or a phone scan: a <i>Stray Scanner</i> recording's folder or zip (iPhone or iPad with LiDAR), for photoreal splats.</span></p>
+          <p><b>Drop a folder of DJI photos here</b><br>JPEG photos plus any flight logs (MRK, CSV, GPX, KML, SRT).<br><span class="small muted">Or a splat file saved before (.glb, .ply or .splat), to view and plan on. Or a phone scan: a <i>Stray Scanner</i> recording's folder or zip (iPhone or iPad with LiDAR), for photoreal splats.</span></p>
           <div class="row wrap">
             <label class="btn primary">Choose folder<input type="file" id="pickDir" webkitdirectory directory multiple hidden></label>
-            <label class="btn">Choose files<input type="file" id="pickFiles" multiple accept=".jpg,.jpeg,.JPG,.mrk,.csv,.gpx,.kml,.srt,.txt,.tsv,.omproj,.zip" hidden></label>
+            <label class="btn">Choose files<input type="file" id="pickFiles" multiple accept=".jpg,.jpeg,.JPG,.mrk,.csv,.gpx,.kml,.srt,.txt,.tsv,.omproj,.zip,.glb,.ply,.splat,.spz" hidden></label>
             <label class="btn" title="A project saved here before (.omproj): the map, the results, the 3D models and splats">Open project<input type="file" id="pickProject" accept=".omproj" hidden></label>
+            <label class="btn" title="Gaussian splats saved before: a .glb (KHR_gaussian_splatting), a .ply or a .splat. View them in 3D, and use them as the site for planning and the simulator">Open splats<input type="file" id="pickSplats" accept=".glb,.ply,.splat,.spz" hidden></label>
           </div>
         </div>
         <div id="recentProjects" class="recent-projects" hidden></div>

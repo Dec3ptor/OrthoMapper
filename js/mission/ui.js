@@ -435,7 +435,7 @@ export function initPlanner(map, L, { toast, getProject = () => null, log = () =
   function useSite() {
     const pr = getProject();
     if (siteM && siteM.project === pr) return Promise.resolve(siteM);
-    if (!pr?.recon || !pr.map || pr.scan) { toast('Make a map of the site first (the Map tab): its heights, and its splats when made, are the site model.'); return Promise.resolve(null); }
+    if (!pr?.splatFile?.placed && (!pr?.recon || !pr.map || pr.scan)) { toast(pr?.splatFile ? 'Place the splat file on the map first (its card in the Map tab).' : 'Make a map of the site first (the Map tab): its heights, and its splats when made, are the site model. Or open a splat file there.'); return Promise.resolve(null); }
     if (siteBusy) return siteBusy;
     const info = $('mSiteInfo');
     siteBusy = (async () => {
@@ -784,7 +784,7 @@ export function initPlanner(map, L, { toast, getProject = () => null, log = () =
     // this project's own map, as the ground where it covers the flight
     const site = async (bbox) => {
       const pr = getProject();
-      if (!pr?.recon) return null;
+      if (!pr?.recon && !pr?.splatFile?.placed) return null;
       const { projectSite } = await import('./site.js');
       return projectSite(pr, { maxSide: Math.min(innerWidth, innerHeight) < 600 ? 2048 : 4096, near: bbox });
     };
@@ -871,7 +871,7 @@ export function initPlanner(map, L, { toast, getProject = () => null, log = () =
     if (!missions.length) {
       const { projectShots } = await import('./replayproject.js');
       const { flownMissions } = await import('./flightsim.js');
-      missions = flownMissions(projectShots(pr), { name: 'The photos\' flight' });
+      missions = flownMissions(pr.splatFile ? lookAround(M) : projectShots(pr), { name: pr.splatFile ? 'A look around' : 'The photos\' flight' });
       for (const m of missions) m.M.ownFrame = true;
     }
     if (!missions.length) { toast('This project has no photo positions to show the site from.'); return; }
@@ -884,7 +884,7 @@ export function initPlanner(map, L, { toast, getProject = () => null, log = () =
       if (got) Object.assign(got, { height: M.surfaceAt, heights: 'surface', note: M.kind === 'model' ? 'its full 3D model' : 'its splats', coarse: false });
       return got;
     };
-    const hasSplats = !!Object.keys(pr.cache3d?.splats || {}).length;
+    const hasSplats = !!pr.splatFile || !!Object.keys(pr.cache3d?.splats || {}).length;
     const sim = await openSim({
       missions, drones: DRONES, droneKey, home: takeoff ? takeoff.slice() : null, battery: +$('mBattery').value || drone().battery, toast, site, start: 0, lidar: $('mTerrain').value === 'lidar',
       mine: hasSplats ? 'splats' : pr.cache3d?.fullMesh || pr.cache3d?.mesh ? 'model' : 'map',
@@ -892,6 +892,18 @@ export function initPlanner(map, L, { toast, getProject = () => null, log = () =
       planner: { model: M, margin, groundMargin, addFlights, addShot, undo, state: planState, describe: describeObj },
     });
     if (sim) window.omSim = sim; // (for tests)
+  }
+  /** A splat file has no photos' flight: a ring of shots around the site, looking in, to start from. */
+  function lookAround(M) {
+    const pr = getProject(), v = pr.splatFile.placed.top, cx = (v.x0 + v.x1) / 2, cy = (v.y0 + v.y1) / 2;
+    let top = 0;
+    for (const z of v.z) if (z > top) top = z;
+    const r = Math.max(10, 0.6 * Math.hypot(v.x1 - v.x0, v.y1 - v.y0)), z = Math.max(15, top + 10), out = [];
+    for (let k = 0; k < 12; k++) {
+      const a = (k / 12) * 2 * Math.PI, x = cx + r * Math.sin(a), y = cy + r * Math.cos(a), [lat, lon] = M.toLL(x, y);
+      out.push({ t: null, lat, lon, z, yaw: k < 6 ? k * 30 + 180 - 360 : k * 30 - 180, pitch: -Math.round((Math.atan2(z, r) * 180) / Math.PI), name: `look ${k + 1}` });
+    }
+    return out;
   }
   $('mPlan3d').addEventListener('click', () => plan3d().catch((e) => toast(`Could not open the 3D site: ${e.message}`)));
   $('mSim').addEventListener('click', () => simulatePlan(0));

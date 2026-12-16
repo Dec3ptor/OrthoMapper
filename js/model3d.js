@@ -391,6 +391,8 @@ export const splatKey = (quality, short) => `${quality}${short ? '+short' : ''}`
 /** Its words: 'Fast fine splats (needles shortened)'. */
 export const splatKeyName = (key) => { const [q, sh] = key.split('+'); return `${SPLATS[q]?.label || q} splats${sh ? ' (needles shortened)' : ''}`; };
 export function splatModel(project, quality = 'standard', onProgress = () => {}) {
+  // (a splat file opened: its own splats, whatever the quality)
+  if (project.splatFile?.placed) { const P = project.splatFile.placed; return Promise.resolve({ S: P.S, n: P.n, H: P.H }); }
   if (!SPLATS[quality]) quality = 'standard';
   // (each quality's splats are kept, and saved with the project: see projectfile.js)
   // (made at another photo size cap: made again; those from a project file are kept)
@@ -418,12 +420,14 @@ export function splatModel(project, quality = 'standard', onProgress = () => {})
 
 /** Whether the splats of a quality (needles shortened or not) are made and kept: showing them is quick. */
 export function splatMade(project, quality, short = !!project.splatShorten) {
+  if (project.splatFile?.placed) return true;
   const src = project.scan || project.recon, cap = project.photoCap || 0, sh = short ? 1 : 0, d = project.cache3d?.splats?.[splatKey(quality, sh)];
   return !!(src && d && d.r === src && (d.cap ?? cap) === cap && (d.short ?? sh) === sh);
 }
 /** The splats training now: { quality, short (0 or 1), listeners, p } or null. */
 export function splatTraining(project) {
   const c = project.cache3d?.splatRun, src = project.scan || project.recon;
+  if (project.splatFile) return null;
   return c && !c.done && c.r === src ? c : null;
 }
 /** Whether full 3D's model (at this detail, with its texture) is made and kept: showing it is quick. */

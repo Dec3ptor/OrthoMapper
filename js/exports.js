@@ -27,6 +27,7 @@ export function download(blob, name) {
 }
 
 export const baseName = (project) => {
+  if (project.splatFile) return project.splatFile.name.replace(/\.\w+$/, '').replace(/_gaussian_splats(_utm\d+[NS])?$/, '').replace(/[^\w.-]+/g, '_');
   const d = project.ds?.images?.[0]?.meta?.time;
   const date = d ? new Date(d).toISOString().slice(0, 10) : 'map';
   return `orthomap_${date}`;
@@ -307,9 +308,9 @@ const encodeCanvas = (c, type, quality) => (c.convertToBlob ? c.convertToBlob({ 
  * 3D printing: full 3D's is its own closed surface, model3d.js fullSolid). onProgress(what, fraction).
  */
 export async function exportMesh(project, { format = 'glb', detail = 'medium', method = 'auto' } = {}, onProgress = () => {}) {
-  const r = project.recon, ds = project.ds;
-  const frame = new LocalFrame(ds.frame.lat0, ds.frame.lon0, ds.frame.h0);
-  const zone = utmZone(frame.lat0, frame.lon0), south = frame.lat0 < 0, abs = !!r.gcp?.transform, epsg = utmEpsg(zone, south);
+  const r = project.recon, fr = project.splatFile?.placed ? project.splatFile.frame : project.ds.frame;
+  const frame = new LocalFrame(fr.lat0, fr.lon0, fr.h0 || 0);
+  const zone = utmZone(frame.lat0, frame.lon0), south = frame.lat0 < 0, abs = !!r?.gcp?.transform, epsg = utmEpsg(zone, south);
   const M = format === 'stl' && resolveMethod(project, method) === 'full'
     ? { kind: 'full', mesh: await fullSolid(project, detail, onProgress), tex: null }
     : await model3D(project, { detail, method, forFile: format !== 'ply', texture: format !== 'stl' }, onProgress);
@@ -371,9 +372,9 @@ export async function exportMesh(project, { format = 'glb', detail = 'medium', m
  * grid there. onProgress(what, fraction).
  */
 export async function exportSplats(project, { quality = 'standard' } = {}, onProgress = () => {}) {
-  const r = project.recon, ds = project.ds;
-  const frame = new LocalFrame(ds.frame.lat0, ds.frame.lon0, ds.frame.h0);
-  const zone = utmZone(frame.lat0, frame.lon0), south = frame.lat0 < 0, abs = !!r.gcp?.transform, epsg = utmEpsg(zone, south);
+  const r = project.recon, fr = project.splatFile?.placed ? project.splatFile.frame : project.ds.frame;
+  const frame = new LocalFrame(fr.lat0, fr.lon0, fr.h0 || 0);
+  const zone = utmZone(frame.lat0, frame.lon0), south = frame.lat0 < 0, abs = !!r?.gcp?.transform, epsg = utmEpsg(zone, south);
   const { S, n, H } = await splatModel(project, quality, onProgress);
   onProgress('Writing the file', 0);
   let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;

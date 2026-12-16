@@ -29,6 +29,7 @@ function maskOf(src, w, h) {
 
 /** This project's map, its surface and (when made) its full 3D model; null without a map, or when it is not within near ([[s, w], [n, e]]). */
 export async function projectSite(project, { maxSide = 4096, near = null, splat = null } = {}) {
+  if (project?.splatFile?.placed) return splatFileSite(project.splatFile, { near });
   const r = project?.recon, m = project?.map;
   if (!r || !m?.bounds || !project.store) return null;
   // (not near the flight: nothing to draw)
@@ -67,6 +68,31 @@ export async function projectSite(project, { maxSide = 4096, near = null, splat 
   if (!best) for (const d of Object.values(c?.splats || {})) if (d?.res?.n && d.r === src && (d.cap ?? cap) === cap && (!best || d.res.n > best.n)) best = d.res;
   if (best && !project.scan) site.splats = { S: best.S, n: best.n, toLL: (x, y) => { const g = F.toGeodetic(x, y, 0); return [g[0], g[1]]; } };
   return site;
+}
+
+/**
+ * A splat file placed on the map (app.js, splatfile.js): its view from above as the picture, its
+ * top as the heights (above its ground, as a project's are above the take-off point), its splats.
+ * sf: { name, frame, placed: { S, n, top (topView) } }.
+ */
+export function splatFileSite(sf, { near = null } = {}) {
+  const P = sf.placed, v = P.top, f = sf.frame, F = new LocalFrame(f.lat0, f.lon0, f.h0 || 0);
+  const ll = (x, y) => { const g = F.toGeodetic(x, y, 0); return [g[0], g[1]]; };
+  const x0 = v.x0 - v.cell / 2, y0 = v.y0 - v.cell / 2, x1 = v.x1 + v.cell / 2, y1 = v.y1 + v.cell / 2;
+  const cs = [ll(x0, y0), ll(x1, y0), ll(x0, y1), ll(x1, y1)];
+  const bbox = [[Math.min(...cs.map((c) => c[0])), Math.min(...cs.map((c) => c[1]))], [Math.max(...cs.map((c) => c[0])), Math.max(...cs.map((c) => c[1]))]];
+  if (near && (bbox[0][0] > near[1][0] || bbox[1][0] < near[0][0] || bbox[0][1] > near[1][1] || bbox[1][1] < near[0][1])) return null;
+  if (!P.canvas) { P.canvas = document.createElement('canvas'); P.canvas.width = v.w; P.canvas.height = v.h; P.canvas.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(v.rgba), v.w, v.h), 0, 0); }
+  const W = v.w * v.cell, H = v.h * v.cell;
+  const uv = (lat, lon, out = [0, 0]) => { const e = F.toENU(lat, lon, f.h0 || 0); out[0] = (e[0] - x0) / W; out[1] = (y1 - e[1]) / H; return out; };
+  const cellOf = (lat, lon) => { const e = F.toENU(lat, lon, f.h0 || 0), i = Math.round((e[0] - v.x0) / v.cell), j = Math.round((v.y1 - e[1]) / v.cell); return i >= 0 && j >= 0 && i < v.w && j < v.h ? j * v.w + i : -1; };
+  return {
+    name: sf.name, kind: 'splatfile', bbox, image: { canvas: P.canvas, uv },
+    valid: (lat, lon) => { const k = cellOf(lat, lon); return k >= 0 && v.rgba[4 * k + 3] > 127; },
+    height: (lat, lon) => { const k = cellOf(lat, lon); return k >= 0 && Number.isFinite(v.z[k]) ? v.z[k] : null; },
+    heights: 'surface', model: null, splats: { S: P.S, n: P.n, toLL: ll },
+    note: 'the top of its splats', coarse: false,
+  };
 }
 
 /**

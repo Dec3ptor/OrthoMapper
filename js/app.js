@@ -38,7 +38,7 @@ L.control.scale({ imperial: false, maxWidth: 160 }).addTo(map);
 const logLines = [];
 const CRUMB = 'om.buildRunning', LOWMEM = 'om.lowMem', PROC = 'om.processing', PHOTOCAP = 'om.photoCap', SHORTEN = 'om.splatShorten'; // see crumbCheck
 // shown in each build's log and in the report after a crash, to tell which version of the app ran
-const APP_VERSION = '2026-12-15o';
+const APP_VERSION = '2026-12-15p';
 let project = newProject();
 let viewer3d = null; // the 3D view (set up further down)
 let preset = localStorage.getItem('om.preset') || 'high';
@@ -352,7 +352,7 @@ function setBusy(b) {
   if ($('btnPlan')) $('btnPlan').disabled = b;
   if ($('btn3d')) $('btn3d').disabled = b;
   document.querySelectorAll('[data-save-project]').forEach((el) => { el.disabled = b; });
-  if ($('pickProject')) { $('pickProject').disabled = b; $('pickProject').closest('label')?.classList.toggle('disabled', b); }
+  for (const id of ['pickProject', 'pickSplats']) if ($(id)) { $(id).disabled = b; $(id).closest('label')?.classList.toggle('disabled', b); }
   for (const id of ['btnArea', 'btnAreaClear', 'pickArea']) $(id).disabled = b;
   $('pickArea').closest('label').classList.toggle('disabled', b);
   if (b) areaDraw?.close();
@@ -409,10 +409,13 @@ async function addFiles(files) {
   if (busy) { toast('Wait for the current step to finish, or cancel it.'); return; }
   const pf = files.find(isProjectFile);
   if (pf) { openProjectFile(pf); return; }
+  // (a splat file: on its own, or the only one among other files)
+  const sfs = files.filter(isSplatFile);
+  if (sfs.length && !files.some((f) => /\.jpe?g$/i.test(f.name))) { openSplatFile(sfs[0]); return; }
   // (a phone scan: Stray Scanner's folder, or a zip of it)
   const sc = await scanOf(files).catch(() => null);
   if (sc) { openScan(sc); return; }
-  if (project.scan) startOver();
+  if (project.scan || project.splatFile) startOver();
   if (project.opened && project.ds) { photosBack(files); return; }
   if (project.stage !== 'empty' && project.stage !== 'files' && project.stage !== 'metadata') resetResults();
   const r = project.addFiles(files);
@@ -520,6 +523,188 @@ async function exportScanSplats(say) {
   X.download(blob, `${project.scan.name.replace(/[^\w.-]+/g, '_')}_gaussian_splats.ply`);
   return `Gaussian splats (.ply): ${fmt(n)} splats, ${fmt(blob.size / 1048576, 1)} MB. Metres, z up, from where the scan started.`;
 }
+// ---------------- splat files ----------------
+// Gaussian splats saved before (splatfile.js: .glb with KHR_gaussian_splatting, .ply, .splat),
+// opened as their own kind of project: placed on the map (by hand, unless this app placed them),
+// then viewed in 3D, and used as the site for the planner (its site model) and the simulator.
+const SFPLACE = 'om.splatPlace:';
+const isSplatFile = (f) => /\.(glb|splat|spz)$/i.test(f.name) || /\.ply$/i.test(f.name);
+let sfLayer = null, sfPlacing = null; // (the map's picture of the splats; the placing going on: { upright, top, canvas })
+const sfKey = (sf) => SFPLACE + sf.name + '|' + sf.n;
+async function openSplatFile(file) {
+  if (busy) { toast('Wait for the current step to finish, or cancel it.'); return; }
+  if ((project.map || project.ds) && !confirm(`Open ${file.name}? The project open now is closed (save it first to keep it).`)) return;
+  startOver();
+  setBusy(true);
+  $('cardSplatFile').hidden = false;
+  const st = $('sfStatus');
+  try {
+    st.textContent = `Reading ${file.name} (${fmt(file.size / 1048576, 0)} MB)…`;
+    await new Promise((r) => setTimeout(r, 30));
+    const { readSplatFile } = await import('./splatfile.js');
+    const raw = readSplatFile(await file.arrayBuffer(), file.name);
+    if (!raw.n) throw new Error('There are no splats in this file');
+    const sf = { name: file.name, file, raw, n: raw.n, sh: !!raw.H, own: !!raw.frame, frame: raw.frame || null, placed: null, place: null };
+    project.splatFile = sf;
+    addLog(`Opened ${file.name}: ${fmt(raw.n)} Gaussian splats${raw.H ? ' with angle-dependent colour' : ''}${raw.frame ? ', placed on the map by this app' : ''}.`, 'ok');
+    let saved = null;
+    try { saved = JSON.parse(localStorage.getItem(sfKey(sf)) || 'null'); } catch { /* ignore */ }
+    if (sf.own) await placeSplatFile({ lat: raw.frame.lat0, lon: raw.frame.lon0, turn: 0, scale: 1, flip: false });
+    else if (saved && Number.isFinite(saved.lat)) { await placeSplatFile(saved); toast('Placed where you put it last time: Place again to move it.', 6000); }
+    else await startPlacing({ turn: 0, scale: 1, flip: false });
+  } catch (e) {
+    if (e?.mesh) { report(new Error(`${file.name} is a 3D model (triangles), not Gaussian splats: open it in the 3D view's Open instead.`)); }
+    else report(e);
+    project.splatFile = null; st.textContent = ''; $('cardSplatFile').hidden = true;
+  } finally { setBusy(false); }
+}
+function sfSummary() {
+  const sf = project.splatFile;
+  if (!sf) return;
+  const P = sf.placed, v = P?.top;
+  $('sfSummary').innerHTML = `<b>${esc(sf.name)}</b>: ${fmt(sf.n)} splats${sf.sh ? ', with angle-dependent colour' : ''}.` +
+    (v ? ` About ${fmt(v.x1 - v.x0, 0)} × ${fmt(v.y1 - v.y0, 0)} m, up to ${fmt(Math.max(0, ...topHeights(v)), 1)} m above its ground.` : '') +
+    (sf.own ? ' Placed by this app when saved.' : P ? ` Placed by hand${sf.place.turn ? `, turned ${sf.place.turn}°` : ''}${sf.place.scale !== 1 ? `, size × ${sf.place.scale}` : ''}.` : '');
+}
+function topHeights(v) { const out = []; for (let k = 0; k < v.z.length; k += 97) if (Number.isFinite(v.z[k])) out.push(v.z[k]); return out.sort((a, b) => a - b).slice(-Math.max(1, out.length >> 6)); }
+/** The upright splats at this flip and size, and their picture from above (not turned): for placing. */
+async function sfUpright(o) {
+  const sf = project.splatFile, { uprightSplats, topView, topCanvas } = await import('./splatfile.js');
+  if (!sf.raw) { const { readSplatFile } = await import('./splatfile.js'); sf.raw = readSplatFile(await sf.file.arrayBuffer(), sf.name); }
+  if (sfPlacing?.flip === o.flip && sfPlacing?.scale === o.scale) return sfPlacing;
+  const u = uprightSplats(sf.raw, { flip: o.flip, scale: o.scale });
+  const top = topView(u.S, u.n, { maxCells: 6e5 });
+  sfPlacing = { flip: o.flip, scale: o.scale, upright: u, top, canvas: topCanvas(top) };
+  return sfPlacing;
+}
+/** The picture from above on the map: centred on lat, lon, turned clockwise by turn degrees. */
+function sfOverlay(canvas, v, lat, lon, turn, opacity = 0.85) {
+  // (the box of the turned picture, in metres about the middle; drawn turned into it)
+  const t = (turn * Math.PI) / 180, c = Math.cos(t), s = Math.sin(t);
+  const xs = [v.x0 - v.cell / 2, v.x1 + v.cell / 2], ys = [v.y0 - v.cell / 2, v.y1 + v.cell / 2];
+  const pts = xs.flatMap((x) => ys.map((y) => [x * c + y * s, -x * s + y * c]));
+  const X0 = Math.min(...pts.map((p) => p[0])), X1 = Math.max(...pts.map((p) => p[0])), Y0 = Math.min(...pts.map((p) => p[1])), Y1 = Math.max(...pts.map((p) => p[1]));
+  const k = Math.min(1, 1600 / Math.max(canvas.width, canvas.height)), px = k / v.cell;
+  const out = document.createElement('canvas');
+  out.width = Math.max(1, Math.ceil((X1 - X0) * px)); out.height = Math.max(1, Math.ceil((Y1 - Y0) * px));
+  const g = out.getContext('2d');
+  g.translate(-X0 * px, Y1 * px); g.rotate(t); g.drawImage(canvas, xs[0] * px, -ys[1] * px, canvas.width * k, canvas.height * k);
+  const F = new LocalFrame(lat, lon, 0), a = F.toGeodetic(X0, Y0, 0), b = F.toGeodetic(X1, Y1, 0);
+  const url = out.toDataURL('image/png');
+  out.width = out.height = 0;
+  if (sfLayer) { sfLayer.setUrl(url); sfLayer.setBounds(L.latLngBounds([a[0], a[1]], [b[0], b[1]])); sfLayer.setOpacity(opacity); }
+  else sfLayer = L.imageOverlay(url, [[a[0], a[1]], [b[0], b[1]]], { opacity, interactive: false }).addTo(map);
+  return [[a[0], a[1]], [b[0], b[1]]];
+}
+async function startPlacing(o) {
+  const sf = project.splatFile;
+  sf.place = { ...o };
+  if (!Number.isFinite(sf.place.lat)) { const c = map.getCenter(); sf.place.lat = c.lat; sf.place.lon = c.lng; }
+  $('sfPlace').hidden = false; $('sfActions').hidden = true;
+  $('sfTurn').value = String(sf.place.turn); $('sfTurnVal').textContent = `${sf.place.turn}°`;
+  $('sfScale').value = String(sf.place.scale); $('sfFlip').checked = !!sf.place.flip;
+  $('sfStatus').textContent = 'Making a picture of it from above…';
+  await new Promise((r) => setTimeout(r, 30));
+  const p = await sfUpright(sf.place);
+  const bb = sfOverlay(p.canvas, p.top, sf.place.lat, sf.place.lon, sf.place.turn, 0.75);
+  // (zoomed in on a place already: there; else the user finds the site first)
+  const far = map.getZoom() < 12;
+  if (!far) map.fitBounds(bb, { padding: [30, 30], maxZoom: 21 });
+  $('sfStatus').textContent = far ? 'Find the site on the map (or My location), then tap where its middle goes.' : 'Tap the map where its middle goes; turn it to line up with the satellite picture; then Done.';
+  sfSummary();
+}
+let sfDraw = 0;
+function sfRedraw() {
+  cancelAnimationFrame(sfDraw);
+  sfDraw = requestAnimationFrame(() => { const sf = project.splatFile; if (sf?.place && sfPlacing) sfOverlay(sfPlacing.canvas, sfPlacing.top, sf.place.lat, sf.place.lon, sf.place.turn, 0.75); });
+}
+map.on('click', (e) => {
+  const sf = project.splatFile;
+  if (!sf || $('sfPlace').hidden || busy) return;
+  sfMoveTo(e.latlng.lat, e.latlng.lng);
+});
+function sfMoveTo(lat, lon) {
+  const sf = project.splatFile;
+  sf.place.lat = lat; sf.place.lon = lon;
+  sfRedraw();
+  if (map.getZoom() < 15 && sfPlacing) { const v = sfPlacing.top, r = Math.max(v.x1 - v.x0, v.y1 - v.y0), F = new LocalFrame(lat, lon, 0), a = F.toGeodetic(-r, -r, 0), b = F.toGeodetic(r, r, 0); map.fitBounds([[a[0], a[1]], [b[0], b[1]]], { maxZoom: 21 }); }
+  $('sfStatus').textContent = 'Turn it to line up with the satellite picture (tap again to move it), then Done.';
+}
+$('sfHere').addEventListener('click', () => {
+  if (!navigator.geolocation) { toast('This browser cannot tell where you are.'); return; }
+  $('sfStatus').textContent = 'Finding where you are…';
+  navigator.geolocation.getCurrentPosition((p) => { if (project.splatFile?.place) sfMoveTo(p.coords.latitude, p.coords.longitude); }, (e) => { $('sfStatus').textContent = ''; toast(`Could not tell where you are (${e.message}).`); }, { enableHighAccuracy: true, timeout: 20000 });
+});
+$('sfTurn').addEventListener('input', (e) => { const sf = project.splatFile; if (!sf?.place) return; sf.place.turn = +e.target.value; $('sfTurnVal').textContent = `${sf.place.turn}°`; sfRedraw(); });
+for (const id of ['sfScale', 'sfFlip']) $(id).addEventListener('change', async () => {
+  const sf = project.splatFile;
+  if (!sf?.place || busy) return;
+  const sc = +$('sfScale').value;
+  sf.place.scale = sc > 0 ? sc : 1; sf.place.flip = $('sfFlip').checked;
+  setBusy(true);
+  try { await startPlacing(sf.place); } catch (e) { report(e); } finally { setBusy(false); }
+});
+$('sfDone').addEventListener('click', async () => {
+  const sf = project.splatFile;
+  if (!sf?.place || busy) return;
+  setBusy(true);
+  try {
+    await placeSplatFile(sf.place);
+    try { localStorage.setItem(sfKey(sf), JSON.stringify(sf.place)); } catch { /* ignore */ }
+  } catch (e) { report(e); } finally { setBusy(false); }
+});
+/** Place the splats (place: { lat, lon, turn, scale, flip }): the splats in the map's frame there, their picture and heights. */
+async function placeSplatFile(place) {
+  const sf = project.splatFile, st = $('sfStatus'), small = project.mobile || project.lowMem;
+  st.textContent = 'Placing the splats…';
+  await new Promise((r) => setTimeout(r, 30));
+  const { turnSplats, topView, splatCloud } = await import('./splatfile.js');
+  let S, H, n = sf.n;
+  if (sf.own) { ({ S, H } = sf.raw); sf.frame = sf.raw.frame; }
+  else {
+    const p = await sfUpright(place), t = turnSplats(p.upright, place.turn);
+    S = t.S; H = t.H;
+    sf.frame = { lat0: place.lat, lon0: place.lon, h0: 0 };
+  }
+  st.textContent = 'Making its picture from above and its heights…';
+  await new Promise((r) => setTimeout(r, 30));
+  const top = topView(S, n, { maxCells: small ? 1.5e6 : 4e6 });
+  sf.place = { ...place };
+  sf.placed = { S, H, n, top, canvas: null };
+  sf.scan = { name: sf.name, file: true, views: [], cloud: splatCloud(S, n, small ? 1e6 : 3e6), info: {} };
+  // (only the placed copy kept: the file is read again to place it again)
+  sf.raw = sf.own ? sf.raw : null; sfPlacing = null;
+  dropModel(project); viewer3d?.forget();
+  const { topCanvas } = await import('./splatfile.js');
+  sf.placed.canvas = topCanvas(top);
+  const bb = sfOverlay(sf.placed.canvas, top, sf.frame.lat0, sf.frame.lon0, 0, 1);
+  if (!$('sfShow').checked && sfLayer) map.removeLayer(sfLayer);
+  map.fitBounds(bb, { padding: [30, 30], maxZoom: 21 });
+  $('sfPlace').hidden = true; $('sfActions').hidden = false;
+  st.textContent = '';
+  sfSummary();
+  addLog(`Placed ${sf.name} at ${place.lat.toFixed(6)}, ${place.lon.toFixed(6)}${place.turn ? `, turned ${place.turn}°` : ''}: ${fmt(top.x1 - top.x0, 0)} × ${fmt(top.y1 - top.y0, 0)} m.`);
+}
+$('sfAgain').addEventListener('click', async () => {
+  const sf = project.splatFile;
+  if (!sf || busy) return;
+  if (sf.own && !confirm('This app placed these splats when they were saved. Place them by hand anyway?')) return;
+  setBusy(true);
+  try { sf.own = false; if (!sf.raw?.S || sf.raw.frame) { sf.raw = null; } await startPlacing({ ...sf.place, flip: !!sf.place?.flip, scale: sf.place?.scale || 1, turn: sf.place?.turn || 0 }); } catch (e) { report(e); } finally { setBusy(false); }
+});
+$('sfView3d').addEventListener('click', () => { if (!busy && project.splatFile?.placed) viewer3d.open(); });
+$('sfPlan').addEventListener('click', () => {
+  if (busy || !project.splatFile?.placed) return;
+  setTab('plan');
+  toast('Draw the area to plan on the splats, or open the 3D site (3D planning) to place flights around what stands there.', 7000);
+});
+$('sfShow').addEventListener('change', (e) => { if (!sfLayer) return; if (e.target.checked) sfLayer.addTo(map); else map.removeLayer(sfLayer); });
+$('sfPly').addEventListener('click', async () => {
+  if (busy || !project.splatFile?.placed) return;
+  setBusy(true);
+  try { const r = await X.exportSplats(project); $('sfStatus').textContent = `Downloaded ${fmt(r.n)} splats, ${fmt(r.size / 1048576, 1)} MB (UTM zone ${r.zone}${r.south ? 'S' : 'N'}): it opens placed next time.`; } catch (e) { report(e); } finally { setBusy(false); }
+});
+$('pickSplats').addEventListener('change', (e) => { const f = e.target.files[0]; e.target.value = ''; if (f) openSplatFile(f); });
 $('btnCopyLog').addEventListener('click', async (e) => {
   e.preventDefault();
   const text = `OrthoMapper ${APP_VERSION} · ${navigator.userAgent}\n` + logLines.join('\n');
@@ -528,6 +713,8 @@ $('btnCopyLog').addEventListener('click', async (e) => {
 
 function startOver() {
   scanSrc = null; $('cardScan').hidden = true;
+  $('cardSplatFile').hidden = true; $('sfPlace').hidden = true; $('sfActions').hidden = true; sfPlacing = null; $('sfStatus').textContent = ''; $('sfSummary').textContent = '';
+  if (sfLayer) { map.removeLayer(sfLayer); sfLayer = null; }
   resetResults();
   setPicking(false);
   closeGcp();
@@ -1512,6 +1699,7 @@ viewer3d = initViewer3d({
     setBusy(true);
     // (a scan's splats only once made: making them is asked for in Photoreal, never by a download)
     if (project.scan && !splatMade(project, $('splatQuality').value)) { setBusy(false); say('Make the splats first: Photoreal, then Make splats.'); return; }
+    if (project.splatFile) { try { const r = await X.exportSplats(project); say(`Splats as placed (.ply): ${fmt(r.n)}, ${fmt(r.size / 1048576, 1)} MB.`); } catch (e) { report(e); say(''); } finally { setBusy(false); } return; }
     try { say(project.scan ? await exportScanSplats(say) : await runExport('mesh', say)); } catch (e) { report(e); say(''); } finally { setBusy(false); }
   },
   onSave: (say) => saveProjectFile(say),
@@ -1536,7 +1724,7 @@ $('v3Flight').addEventListener('click', () => {
 // splats, the 3D view), to open again here in moments. The photos are not in it.
 const isProjectFile = (f) => /\.omproj(\.zip)?$/i.test(f.name);
 // (iPhone and iPad: the file picker greys out a type it does not know, so let it offer any file)
-if (/iPhone|iPad|iPod/.test(navigator.userAgent) || (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1)) $('pickProject').removeAttribute('accept');
+if (/iPhone|iPad|iPod/.test(navigator.userAgent) || (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1)) { $('pickProject').removeAttribute('accept'); $('pickSplats').removeAttribute('accept'); $('pickFiles').removeAttribute('accept'); }
 function setProjectStatus(t) { $('projectStatus').textContent = t; $('projectStatus').hidden = !t; }
 function photosHere(what) {
   if (!project.opened) return true;

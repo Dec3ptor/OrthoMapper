@@ -24,8 +24,8 @@ function affineLL(F, x0, y0, x1, y1) {
  * counts }.
  */
 export async function siteModel(project, { splat = null, onStatus = () => {}, prefer = 'model' } = {}) {
-  const r = project?.recon;
-  if (!r || !project.map) return null;
+  const r = project?.recon, sf = project?.splatFile?.placed ? project.splatFile : null;
+  if (!sf && (!r || !project.map)) return null;
   onStatus('Reading the 3D model…');
   const { projectSite } = await import('./site.js');
   const site = await projectSite(project, { maxSide: 1024, splat });
@@ -33,7 +33,7 @@ export async function siteModel(project, { splat = null, onStatus = () => {}, pr
   // the full 3D model (its textured copy when made: the same faces, with colours), else the splats
   const c3 = project.cache3d, ft = c3?.fullTex, mesh = prefer === 'splats' && site.splats?.n ? null : ft?.tex?.mesh && c3?.fullMesh?.mesh === ft.mesh ? ft.tex.mesh : c3?.fullMesh?.mesh || null;
   if (!mesh?.nt && !site.splats?.n) throw Object.assign(new Error('Make the full 3D model or Gaussian splats of the site first (the 3D view): the site model is made from them, not the height map.'), { no3d: true });
-  const f = project.ds.frame, F = new LocalFrame(f.lat0, f.lon0, f.h0 || 0);
+  const f = sf ? sf.frame : project.ds.frame, F = new LocalFrame(f.lat0, f.lon0, f.h0 || 0);
   // the box: the map's corners in its frame
   const [[s, w], [n, e]] = site.bbox, cs = [[s, w], [s, e], [n, w], [n, e]].map(([la, lo]) => F.toENU(la, lo, f.h0 || 0));
   let x0 = Math.min(...cs.map((c) => c[0])), x1 = Math.max(...cs.map((c) => c[0])), y0 = Math.min(...cs.map((c) => c[1])), y1 = Math.max(...cs.map((c) => c[1]));

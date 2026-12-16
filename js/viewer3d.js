@@ -349,7 +349,7 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
   /** Make (or take from the project) the model, and put it on the GPU. */
   async function load() {
     const project = getProject(), r = project.recon, my = ++loading;
-    if (project.scan) { loadScan(project.scan); return; }
+    if (project.scan || project.splatFile?.placed) { loadScan(project.scan || project.splatFile.scan); return; }
     const tick = (what) => (p) => { if (my === loading) setStatus(`${what}… ${Math.round(p * 100)}%`); };
     try {
       // (full 3D takes minutes the first time: made only when asked, the quick height map meanwhile)
@@ -552,8 +552,9 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
     if (!model) return;
     const m = model.mesh, P = model.points, Z = view.show === 'splats' ? G?.splats : null;
     let what;
-    if (Z) what = `${splatKeyName(Z.skey)}: ${fmt(Z.n)}`;
-    else if (view.show === 'points' || !m) what = P ? `${fmt(P.n)} ${model.kind === 'scan' ? 'LiDAR points' : P.full ? '3D points' : P.dense ? 'dense points' : 'tie points'}` : '';
+    if (Z && model.scan?.file) what = `${model.scan.name}: ${fmt(Z.n)} splats`;
+    else if (Z) what = `${splatKeyName(Z.skey)}: ${fmt(Z.n)}`;
+    else if (view.show === 'points' || !m) what = P ? `${fmt(P.n)} ${model.scan?.file ? 'splat middles' : model.kind === 'scan' ? 'LiDAR points' : P.full ? '3D points' : P.dense ? 'dense points' : 'tie points'}` : '';
     else what = model.kind === 'full' ? `Full 3D: ${fmt(m.nt)} triangles` : `Height map${quickInstead ? ' (quick)' : model.fromModel ? ' from the full 3D model' : ''}: ${fmt(m.nt)} triangles, ${fmt(m.step * 100)} cm grid`;
     if (making && $('v3Make').hidden) what += ` · making the ${making.label}: ${Math.round(making.f * 100)}%`;
     setStatus(what);
@@ -569,7 +570,7 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
 
   function reset() {
     if (!model) return;
-    if (model.kind === 'scan') {
+    if (model.kind === 'scan' && model.scan.views?.length) {
       // where the phone first looked from: its camera a little back, looking the same way (level-ish)
       const v0 = model.scan.views[0], f = v0.R.slice(6), o = model.origin, d = Math.max(0.8, Math.min(3, model.span * 0.35));
       const h = Math.hypot(f[0], f[1]) || 1;
@@ -916,11 +917,12 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
   }
 
   async function openView(st = null) {
-    const project = getProject(), scan = !!project?.scan;
+    const project = getProject(), file = !!project?.splatFile?.placed, scan = !!project?.scan || file;
     if (!scan && (!project?.map || !project.recon)) return;
     if (st) { freeGPU(); model = null; applyState(st); }
     // (a phone scan: no surface, nor its settings; Photoreal, its card offering to make the splats)
     els.root.classList.toggle('v3-scan', scan);
+    els.root.classList.toggle('v3-file', file);
     // (never something slow made by itself: Photoreal only where splats are made, or training)
     if (scan && view.show === 'mesh') setShow('splats');
     else if (view.show === 'splats' && !scan) {
