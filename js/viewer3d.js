@@ -7,13 +7,15 @@
 // software GPU (Chrome with graphics acceleration off, or a headless browser) starts that way.
 import { hasWebGPU } from './gpu.js';
 import { model3D, modelPoints, modelSurface, resolveMethod, splatModel, splatMade, splatTraining, fullMade, splatKey, splatKeyName, SPLATS, DETAIL } from './model3d.js';
-import { SF, SH1, HF, quatRot, sigmoid, depthOrder } from './splat.js';
+import { SF, SH1, HF, quatRot, sigmoid, depthOrder, tidySplats } from './splat.js';
+import { MOVES, cameraPath, recordedPath, videoSize, pickEncoder, encodeMP4, recordFrames } from './video.js';
 import { heightFn, quantile } from './surface.js';
 import { projectDSM } from './meshdsm.js';
 import { RAMPS } from './measure.js';
 
 const FOV = (45 * Math.PI) / 180, SAMPLES = 4;
 const SUN = (() => { const v = [-0.5, 0.5, 0.707], l = Math.hypot(...v); return v.map((x) => x / l); })(); // from the north-west, 45° up
+const TIDY = 'om.splatTidy'; // the Edges setting (applyTidy)
 
 const rampWGSL = () => {
   const c = RAMPS.height.map((s) => [1, 3, 5].map((k) => (parseInt(s.slice(k, k + 2), 16) / 255).toFixed(4)));
@@ -220,6 +222,10 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
   const view = { target: [0, 0, 0], dist: 100, yaw: 0, pitch: 0.9, exag: 1, show: 'mesh', colour: 'photo' };
   let open = false, pending = false, loading = 0;
   let restore = null; // a saved view to take up when the model is in (see state())
+  // Photoreal's edges: 0 every splat, 1 tidy, 2 tidy more (splat.js tidySplats), kept between visits
+  let tidy = 1;
+  try { const t = localStorage.getItem(TIDY); if (t !== null && ['0', '1', '2'].includes(t)) tidy = +t; } catch { /* ignore */ }
+  let videoBusy = false; // a video being made: the view draws nothing else meanwhile
 
   const setStatus = (t) => { status.textContent = t; };
   const showMsg = (t) => { msg.hidden = !t; msg.textContent = t || ''; };
@@ -485,6 +491,10 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
         const hb = buffer(sp.H ? sp.H.subarray(0, HF * sp.n) : new Float32Array(4), GPUBufferUsage.STORAGE);
         if (G.splats) dropSplats(G.splats);
         G.splats = { skey: key, sb, ob, hb, sh: !!sp.H, n: sp.n, D, ord, scratch, key: v.key, loss: sp.loss, sorter: null, busy: false, next: null, spare: null, bind: dev.createBindGroup({ layout: pipes.sLayout, entries: [{ binding: 0, resource: { buffer: sbuf } }, { binding: 1, resource: { buffer: sb } }, { binding: 2, resource: { buffer: ob } }, { binding: 3, resource: { buffer: hb } }] }) };
+        G.splats.S = sp.S; G.splats.masks = {};
+        G.splats.alpha = new Float32Array(sp.n);
+        for (let i = 0; i < sp.n; i++) G.splats.alpha[i] = D[i * SF + 3];
+        applyTidy(G.splats);
         startSorter(G.splats);
         updateCard(); describe(); draw();
       })
@@ -495,6 +505,18 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
       })
       .finally(() => { if (splatting === job) splatting = null; });
     updateCard(); describe();
+  }
+  /**
+   * The Edges setting on splats Z: the ones tidySplats leaves out drawn with no opacity (the view
+   * skips them), the rest as they were.
+   */
+  function applyTidy(Z) {
+    if (!Z?.S || Z.tidied === tidy) return;
+    const hide = tidy ? (Z.masks[tidy] ||= tidySplats(Z.S, Z.n, tidy)) : null;
+    let k = 0;
+    for (let i = 0; i < Z.n; i++) { const h = hide ? hide[i] : 0; Z.D[i * SF + 3] = h ? 0 : Z.alpha[i]; k += h; }
+    Z.hidden = k; Z.tidied = tidy;
+    dev.queue.writeBuffer(Z.sb, 0, Z.D.buffer, Z.D.byteOffset, Z.n * SF * 4);
   }
   /** Going to Photoreal: where the quality chosen is not made but another is, that one. */
   function preferMade() {
@@ -564,6 +586,7 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
     else if (view.show === 'points' || !m) what = P ? `${fmt(P.n)} ${model.scan?.file ? 'splat middles' : model.kind === 'scan' ? 'LiDAR points' : P.full ? '3D points' : P.dense ? 'dense points' : 'tie points'}` : '';
     else if (model.kind === 'file') what = `${getProject().splatFile?.name || '3D model'}: ${fmt(m.nt)} triangles`;
     else what = model.kind === 'full' ? `Full 3D: ${fmt(m.nt)} triangles` : `Height map${quickInstead ? ' (quick)' : model.fromModel ? ' from the full 3D model' : ''}: ${fmt(m.nt)} triangles, ${fmt(m.step * 100)} cm grid`;
+    if (Z?.hidden) what += ` · ${fmt(Z.hidden)} tidied away`;
     if (making && $('v3Make').hidden) what += ` · making the ${making.label}: ${Math.round(making.f * 100)}%`;
     setStatus(what);
   }
@@ -613,8 +636,9 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
     }
   }
 
-  function eye() {
-    const { target: t, dist: d, yaw, pitch } = view, c = Math.cos(pitch);
+  /** Where the camera is for a view V ({ target, dist, yaw, pitch }; the view now by default). */
+  function eye(V = view) {
+    const { target: t, dist: d, yaw, pitch } = V, c = Math.cos(pitch);
     return [t[0] - d * Math.sin(yaw) * c, t[1] - d * Math.cos(yaw) * c, t[2] + d * Math.sin(pitch)];
   }
 
@@ -642,6 +666,8 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
     w.postMessage({ xyz, n: Z.n }, [xyz.buffer]);
     w.onmessage = ({ data }) => {
       if (G?.splats !== Z || !dev) return;
+      // (a video being made sorts its own frames: this order is for a view no longer shown)
+      if (videoBusy) { Z.spare = data.ord; Z.busy = false; Z.next = null; Z.key = ''; return; }
       dev.queue.writeBuffer(Z.ob, 0, data.ord.buffer, 0, Z.n * 4);
       Z.spare = data.ord; Z.busy = false;
       if (Z.next && Z.next.key !== Z.key) sortSplats(Z, Z.next);
@@ -658,22 +684,24 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
   }
 
   function draw() {
-    if (!open) return;
+    if (!open || videoBusy) return;
     els.root.dataset.drawing = 1; // until the picture is on screen (for tests)
     if (pending) return;
     pending = true;
     requestAnimationFrame(frame);
   }
 
-  function frame() {
-    pending = false;
-    if (!dev || !G || !open) return;
-    if (copying) { again = true; return; } // the last picture is still being copied
-    resize();
-    const [w, h] = size, e = eye(), span = model.span;
-    const near = Math.max(0.05, view.dist * 0.02), far = view.dist * 4 + span * 3 * view.exag;
-    const vp = mul(perspective(FOV, w / h, near, far), lookAt(e, view.target, [0, 0, 1]));
-    const focal = h / 2 / Math.tan(FOV / 2), dpr = Math.min(2, window.devicePixelRatio || 1);
+  /**
+   * The picture of view V ({ target, dist, yaw, pitch }; what shows and its colours are the view's
+   * own) into texture view tgt (w × h; ms, dp: its multisampled and depth textures), in encoder enc.
+   * px: how many pixels a point of the screen is (the points' size). sync: the splats sorted here
+   * for this picture (a video's frames), else in their worker as the eye moves.
+   */
+  function paint(enc, tgt, ms, dp, w, h, V, px, sync) {
+    const e = eye(V), span = model.span;
+    const near = Math.max(0.05, V.dist * 0.02), far = V.dist * 4 + span * 3 * view.exag;
+    const vp = mul(perspective(FOV, w / h, near, far), lookAt(e, V.target, [0, 0, 1]));
+    const focal = h / 2 / Math.tan(FOV / 2);
     const colour = view.colour === 'photo' ? 0 : view.colour === 'plain' ? 1 : 2;
     const u = new Float32Array(36);
     u.set(vp, 0);
@@ -682,23 +710,30 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
     u.set([model.zBase, model.zLo, 1 / (model.zHi - model.zLo), colour], 28);
     // points: as wide as their spacing (and at least a pixel or two) for the dense cloud; tie points 3 px
     const P = model.points, dense = P?.dense;
-    u.set([dense ? P.cell * 1.4 * focal : 0, (dense ? 1.5 : 3) * dpr, w, h], 32);
+    u.set([dense ? P.cell * 1.4 * focal : 0, (dense ? 1.5 : 3) * px, w, h], 32);
     dev.queue.writeBuffer(ubuf, 0, u);
-    const enc = dev.createCommandEncoder(), bgc = { r: 0.09, g: 0.11, b: 0.12, a: 1 };
-    const target = copyMode ? out.createView() : ctx.getCurrentTexture().createView(), Z = view.show === 'splats' ? G.splats : null;
+    const bgc = { r: 0.09, g: 0.11, b: 0.12, a: 1 }, Z = view.show === 'splats' ? G.splats : null;
     // (a scan's splats still training: its points meanwhile, below)
     // (splats: one sample a pixel and no depth; the rest multisampled)
-    const pass = Z ? enc.beginRenderPass({ colorAttachments: [{ view: target, clearValue: bgc, loadOp: 'clear', storeOp: 'store' }] }) : enc.beginRenderPass({
-      colorAttachments: [{ view: msaa.createView(), resolveTarget: target, clearValue: bgc, loadOp: 'clear', storeOp: 'discard' }],
-      depthStencilAttachment: { view: depth.createView(), depthClearValue: 1, depthLoadOp: 'clear', depthStoreOp: 'discard' },
+    const pass = Z ? enc.beginRenderPass({ colorAttachments: [{ view: tgt, clearValue: bgc, loadOp: 'clear', storeOp: 'store' }] }) : enc.beginRenderPass({
+      colorAttachments: [{ view: ms, resolveTarget: tgt, clearValue: bgc, loadOp: 'clear', storeOp: 'discard' }],
+      depthStencilAttachment: { view: dp, depthClearValue: 1, depthLoadOp: 'clear', depthStoreOp: 'discard' },
     });
     if (Z) {
       // furthest first, sorted again when the eye has moved (in the sort's worker: drawn meanwhile
       // in the last order)
-      const v = viewKey();
-      if (v.key !== Z.key) sortSplats(Z, v);
+      const fwd = norm(sub(V.target, e));
+      if (sync) {
+        Z.vord ||= new Uint32Array(Math.max(4, Z.n));
+        depthOrder(Z.D, Z.n, e, fwd, Z.vord, SF, Z.scratch);
+        dev.queue.writeBuffer(Z.ob, 0, Z.vord.buffer, 0, Z.n * 4);
+        Z.key = '';
+      } else {
+        const v = viewKey();
+        if (v.key !== Z.key) sortSplats(Z, v);
+      }
       const su = new Float32Array(36);
-      su.set(vp, 0); su.set(lookAt(e, view.target, [0, 0, 1]), 16); su.set([focal, w, h, Z.sh ? 1 : 0], 32);
+      su.set(vp, 0); su.set(lookAt(e, V.target, [0, 0, 1]), 16); su.set([focal, w, h, Z.sh ? 1 : 0], 32);
       dev.queue.writeBuffer(sbuf, 0, su);
       pass.setPipeline(pipes.splats);
       pass.setBindGroup(0, Z.bind);
@@ -716,6 +751,17 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
       }
     }
     pass.end();
+  }
+
+  function frame() {
+    pending = false;
+    if (!dev || !G || !open || videoBusy) return;
+    if (copying) { again = true; return; } // the last picture is still being copied
+    resize();
+    const [w, h] = size;
+    const enc = dev.createCommandEncoder();
+    const target = copyMode ? out.createView() : ctx.getCurrentTexture().createView();
+    paint(enc, target, msaa.createView(), depth.createView(), w, h, view, Math.min(2, window.devicePixelRatio || 1), false);
     if (copyMode) enc.copyTextureToBuffer({ texture: out }, { buffer: rb, bytesPerRow: bpr }, [w, h]);
     dev.queue.submit([enc.finish()]);
     $('v3Compass').style.transform = `rotate(${-view.yaw}rad)`;
@@ -807,7 +853,7 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
   });
   canvas.addEventListener('pointermove', (ev) => {
     const p = ptrs.get(ev.pointerId);
-    if (!p) return;
+    if (!p || videoBusy) return;
     const dx = ev.offsetX - p.x, dy = ev.offsetY - p.y;
     if (ptrs.size === 1) {
       const panning = ev.pointerType === 'mouse' && (ev.buttons & 6 || ev.shiftKey || ev.ctrlKey);
@@ -831,8 +877,16 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
   canvas.addEventListener('pointercancel', up);
   canvas.addEventListener('contextmenu', (ev) => ev.preventDefault());
   canvas.addEventListener('dblclick', (ev) => { centreOn(ev.offsetX, ev.offsetY); });
-  canvas.addEventListener('wheel', (ev) => { ev.preventDefault(); zoom(Math.exp(ev.deltaY * (ev.deltaMode === 1 ? 0.05 : 0.0015))); clampView(); draw(); }, { passive: false });
-  window.addEventListener('keydown', (ev) => { if (open && ev.key === 'Escape') { if (!$('v3Opts').hidden) $('v3Opts').hidden = true; else close(); } });
+  canvas.addEventListener('wheel', (ev) => { ev.preventDefault(); if (videoBusy) return; zoom(Math.exp(ev.deltaY * (ev.deltaMode === 1 ? 0.05 : 0.0015))); clampView(); draw(); }, { passive: false });
+  window.addEventListener('keydown', (ev) => {
+    if (!open || ev.key !== 'Escape') return;
+    if (videoBusy) vid.cancel = true;
+    else if (vid.timer) stopRec();
+    else if (vid.preview) stopPreview();
+    else if (!$('v3Video').hidden) showVideo(false);
+    else if (!$('v3Opts').hidden) showOpts(false);
+    else close();
+  });
   new ResizeObserver(() => draw()).observe(canvas);
 
   // ---------------- the controls ----------------
@@ -911,6 +965,228 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
   $('v3Save')?.addEventListener('click', () => onSave?.((t) => setStatus(t)));
   $('v3Close').addEventListener('click', () => close());
 
+  // ---------------- the Edges setting ----------------
+  $('v3Tidy').value = String(tidy);
+  $('v3Tidy').addEventListener('change', (e) => {
+    tidy = +e.target.value;
+    try { localStorage.setItem(TIDY, String(tidy)); } catch { /* ignore */ }
+    if (G?.splats) { applyTidy(G.splats); describe(); draw(); }
+  });
+
+  // ---------------- videos ----------------
+  // A move (an orbit, a flyby, …, or the viewer's own moves recorded) drawn frame by frame off the
+  // screen at 30 a second, made into an MP4 (video.js), then shared or saved.
+  const FPS = 30, REC_MAX = 120;
+  const vid = { panel: $('v3Video'), btn: $('v3VideoBtn'), timer: 0, samples: null, path: null, preview: 0, back: null, cancel: false, blob: null, name: '', url: '' };
+  const snap = (V = view) => ({ target: V.target.slice(), dist: V.dist, yaw: V.yaw, pitch: V.pitch });
+  const setView = (V) => { view.target = V.target.slice(); view.dist = V.dist; view.yaw = V.yaw; view.pitch = V.pitch; };
+  function showVideo(on) {
+    vid.panel.hidden = !on;
+    vid.btn.setAttribute('aria-expanded', String(on)); vid.btn.classList.toggle('on', on);
+    els.root.classList.toggle('v3-video-open', on);
+    if (on) { showOpts(false); videoNote(); }
+  }
+  vid.btn.addEventListener('click', () => showVideo(vid.panel.hidden));
+  optsBtn.addEventListener('click', () => { if (!opts.hidden) showVideo(false); });
+  $('vidClose').addEventListener('click', () => showVideo(false));
+  /** The panel's note: what the move chosen does, and from where. */
+  function videoNote() {
+    const k = $('vidMove').value, mine = k === 'mine';
+    $('vidDirRow').hidden = mine; $('vidSecsRow').hidden = mine;
+    $('vidNote').textContent = mine
+      ? (vid.path ? `Your moves, ${vid.path.secs.toFixed(1)} s, smoothed. Record again to replace them.` : 'Press Record, move round the model as you like, then Stop.')
+      : 'It starts from the view now: move the model to where it should start first.';
+  }
+  $('vidMove').addEventListener('change', () => {
+    const k = $('vidMove').value;
+    if (MOVES[k]?.secs) $('vidSecs').value = String(MOVES[k].secs);
+    videoNote();
+  });
+  /** The move chosen: { secs, at(s) → a view, loop (an orbit: the last frame not the first again) }. */
+  function videoPath() {
+    const k = $('vidMove').value;
+    if (k === 'mine') {
+      if (!vid.path) throw new Error('Record your moves first (the Record button).');
+      return { secs: vid.path.secs, at: (s) => vid.path.at(s), loop: false };
+    }
+    const secs = +$('vidSecs').value, f = cameraPath(k, snap(), +$('vidDir').value);
+    return { secs, at: (s) => f(Math.min(1, s / secs)), loop: k === 'orbit' };
+  }
+
+  // a preview: the move played on the screen (a touch stops it), then back to where it started
+  function stopPreview() {
+    if (!vid.preview) return;
+    vid.preview = 0; setView(vid.back); $('vidPreview').textContent = 'Preview'; draw();
+  }
+  $('vidPreview').addEventListener('click', () => {
+    if (vid.preview) { stopPreview(); return; }
+    let P;
+    try { P = videoPath(); } catch (e) { setStatus(e.message); return; }
+    vid.back = snap();
+    const id = (vid.seq = (vid.seq || 0) + 1), t0 = performance.now();
+    vid.preview = id;
+    $('vidPreview').textContent = 'Stop preview';
+    const step = () => {
+      if (vid.preview !== id || !open) return;
+      const s = (performance.now() - t0) / 1000;
+      if (s >= P.secs) { stopPreview(); return; }
+      setView(P.at(s)); draw();
+      requestAnimationFrame(step);
+    };
+    requestAnimationFrame(step);
+  });
+  canvas.addEventListener('pointerdown', () => stopPreview());
+
+  // recording the viewer's own moves (sampled 30 times a second, up to two minutes)
+  function stopRec(keep = true) {
+    if (!vid.timer) return;
+    clearInterval(vid.timer); vid.timer = 0;
+    $('vidRecBar').hidden = true;
+    els.root.classList.remove('v3-recording');
+    const S = vid.samples;
+    vid.samples = null;
+    if (!keep) return;
+    if (S.length < 2 || S.at(-1).t < 1) { setStatus('Nothing recorded: move round the model while it records'); showVideo(true); return; }
+    vid.path = recordedPath(S);
+    $('vidMine').disabled = false;
+    $('vidMove').value = 'mine';
+    showVideo(true);
+  }
+  $('vidRec').addEventListener('click', () => {
+    stopPreview();
+    const t0 = performance.now();
+    vid.samples = [];
+    const take = () => {
+      const t = (performance.now() - t0) / 1000;
+      vid.samples.push({ t, ...snap() });
+      $('vidRecT').textContent = `${Math.floor(t / 60)}:${String(Math.floor(t % 60)).padStart(2, '0')}`;
+      if (t >= REC_MAX) stopRec();
+    };
+    take();
+    vid.timer = setInterval(take, 1000 / FPS);
+    showVideo(false);
+    $('vidRecBar').hidden = false;
+    els.root.classList.add('v3-recording');
+  });
+  $('vidRecStop').addEventListener('click', () => stopRec());
+
+  /** Off-screen textures for w × h frames (and a buffer to read them back). */
+  function videoTargets(w, h) {
+    const bpr = Math.ceil((w * 4) / 256) * 256;
+    const T = {
+      w, h, bpr,
+      tex: dev.createTexture({ size: [w, h], format, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC }),
+      ms: dev.createTexture({ size: [w, h], format, sampleCount: SAMPLES, usage: GPUTextureUsage.RENDER_ATTACHMENT }),
+      dp: dev.createTexture({ size: [w, h], format: 'depth24plus', sampleCount: SAMPLES, usage: GPUTextureUsage.RENDER_ATTACHMENT }),
+      rb: dev.createBuffer({ size: bpr * h, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ }),
+      px: new Uint8Array(w * h * 4),
+    };
+    T.destroy = () => { T.tex.destroy(); T.ms.destroy(); T.dp.destroy(); T.rb.destroy(); };
+    return T;
+  }
+  /** The picture of view V, w × h, as packed pixels (in the order of `format`: BGRA or RGBA). */
+  async function renderFrame(T, V) {
+    const { w, h, bpr } = T, enc = dev.createCommandEncoder();
+    const px = Math.min(4, Math.max(1, h / Math.max(1, canvas.clientHeight)));
+    paint(enc, T.tex.createView(), T.ms.createView(), T.dp.createView(), w, h, V, px, true);
+    enc.copyTextureToBuffer({ texture: T.tex }, { buffer: T.rb, bytesPerRow: bpr }, [w, h]);
+    dev.queue.submit([enc.finish()]);
+    await T.rb.mapAsync(GPUMapMode.READ);
+    const src = new Uint8Array(T.rb.getMappedRange());
+    if (bpr === w * 4) T.px.set(src.subarray(0, w * h * 4));
+    else for (let y = 0; y < h; y++) T.px.set(src.subarray(y * bpr, y * bpr + w * 4), y * w * 4);
+    T.rb.unmap();
+    return T.px;
+  }
+  const bgra = () => format.startsWith('bgra');
+  /** Pixels in RGBA order (for a 2D canvas), in place. */
+  function toRGBA(px) {
+    if (!bgra()) return px;
+    for (let i = 0; i < px.length; i += 4) { const b = px[i]; px[i] = px[i + 2]; px[i + 2] = b; }
+    return px;
+  }
+  let frameCanvas = null;
+  /** A VideoFrame of the pixels (from the bytes where the browser takes them, else through a canvas). */
+  function toVideoFrame(px, w, h, timestamp) {
+    try { return new VideoFrame(px, { format: bgra() ? 'BGRA' : 'RGBA', codedWidth: w, codedHeight: h, timestamp }); } catch { /* below */ }
+    if (!frameCanvas || frameCanvas.width !== w || frameCanvas.height !== h) frameCanvas = new OffscreenCanvas(w, h);
+    frameCanvas.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(toRGBA(px).buffer, 0, w * h * 4), w, h), 0, 0);
+    return new VideoFrame(frameCanvas, { timestamp });
+  }
+
+  function videoUI(stage) {
+    $('vidSetup').hidden = stage !== 'setup';
+    $('vidProg').hidden = stage !== 'making';
+    $('vidDone').hidden = stage !== 'done';
+  }
+  function setVideoProgress(f) {
+    $('vidFill').style.width = `${Math.round(f * 100)}%`;
+    $('vidPct').textContent = `${Math.round(f * 100)}%`;
+  }
+  $('vidCancel').addEventListener('click', () => { vid.cancel = true; });
+  $('vidMake').addEventListener('click', async () => {
+    if (videoBusy || !dev || !G || !model) return;
+    stopPreview();
+    let P;
+    try { P = videoPath(); } catch (e) { setStatus(e.message); return; }
+    const count = Math.max(2, Math.round(P.secs * FPS));
+    const aspect = canvas.clientWidth / Math.max(1, canvas.clientHeight);
+    const [w, h] = videoSize($('vidShape').value, +$('vidSize').value, aspect, Math.min(4096, dev.limits.maxTextureDimension2D));
+    const timeAt = (i) => (P.loop ? i / FPS : (i / (count - 1)) * P.secs);
+    const kind = $('vidMove').value;
+    videoBusy = true; vid.cancel = false;
+    videoUI('making'); setVideoProgress(0);
+    $('vidStage').textContent = `Making ${w}×${h}, ${P.secs.toFixed(0)} s…`;
+    els.root.classList.add('v3-video-making');
+    const T = videoTargets(w, h);
+    const t0 = performance.now();
+    try {
+      const cfg = await pickEncoder(w, h, FPS);
+      const common = { count, fps: FPS, onProgress: setVideoProgress, isCancelled: () => vid.cancel || !open };
+      let blob;
+      if (cfg) {
+        blob = await encodeMP4(cfg, { ...common, frame: async (i) => toVideoFrame(await renderFrame(T, P.at(timeAt(i))), w, h, Math.round((i * 1e6) / FPS)) });
+      } else {
+        $('vidStage').textContent = `Recording ${w}×${h} (this browser has no video encoder: it plays the move as it records)…`;
+        blob = await recordFrames({ ...common, width: w, height: h, draw: async (i, g) => {
+          const px = toRGBA(await renderFrame(T, P.at(timeAt(i))));
+          g.putImageData(new ImageData(new Uint8ClampedArray(px.buffer, 0, w * h * 4), w, h), 0, 0);
+        } });
+      }
+      const ext = blob.type.includes('mp4') ? 'mp4' : 'webm', d = new Date();
+      const stamp = `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}_${String(d.getHours()).padStart(2, '0')}${String(d.getMinutes()).padStart(2, '0')}`;
+      vid.blob = blob; vid.name = `orthomap_${stamp}_${kind === 'mine' ? 'moves' : kind}.${ext}`;
+      if (vid.url) URL.revokeObjectURL(vid.url);
+      vid.url = URL.createObjectURL(blob);
+      $('vidInfo').textContent = `${w}×${h}, ${P.secs.toFixed(1)} s, ${(blob.size / 1e6).toFixed(1)} MB ${ext.toUpperCase()} (made in ${Math.round((performance.now() - t0) / 1000)} s)`;
+      $('vidPlay').src = vid.url;
+      const f = new File([blob], vid.name, { type: blob.type });
+      $('vidShare').hidden = !(navigator.canShare?.({ files: [f] }));
+      els.root.dataset.video = `${w}x${h}:${blob.size}:${ext}`; // (for tests)
+      videoUI('done');
+    } catch (e) {
+      videoUI('setup');
+      if (!e?.cancelled) setStatus(`The video could not be made: ${e?.message || e}`);
+    } finally {
+      T.destroy();
+      videoBusy = false;
+      els.root.classList.remove('v3-video-making');
+      if (G?.splats) G.splats.key = ''; // (sorted for the video's frames: for the view again)
+      draw();
+    }
+  });
+  $('vidShare').addEventListener('click', async () => {
+    if (!vid.blob) return;
+    try { await navigator.share({ files: [new File([vid.blob], vid.name, { type: vid.blob.type })], title: 'OrthoMapper video' }); }
+    catch (e) { if (e?.name !== 'AbortError') setStatus(`Could not share: ${e?.message || e}`); }
+  });
+  $('vidSave').addEventListener('click', () => {
+    if (!vid.url) return;
+    const a = document.createElement('a');
+    a.href = vid.url; a.download = vid.name; document.body.append(a); a.click(); a.remove();
+  });
+  $('vidAgain').addEventListener('click', () => { videoUI('setup'); $('vidPlay').removeAttribute('src'); });
+
   /** How the view is set up (kept in a project file): what shows, the colours, and where it looks from. */
   function state() {
     const o = model?.origin || [0, 0];
@@ -967,6 +1243,7 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
   function close() {
     if (!open) return;
     showOpts(false); $('v3Make').hidden = true;
+    stopPreview(); stopRec(false); vid.cancel = true; showVideo(false);
     open = false; loading++;
     els.root.hidden = true;
     document.body.classList.remove('v3-open');

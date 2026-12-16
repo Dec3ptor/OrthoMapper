@@ -222,8 +222,8 @@ The bar along the bottom chooses *Surface*, *Points* (the dense point cloud, or 
 coloured by height, without one) or *Photoreal*; ⚙ *Options* opens the settings for what is shown
 (only those): *Colour* switches between the photo, plain grey and height colours (plain and height
 are shaded, to show the shape), *Height* exaggerates the relief up to five times, *Model* and
-*Detail* (below), the splats' *Quality*, *View from above* and *Save project*. ⟲ goes back to the
-start view, ⬇ downloads what is shown, and the N button turns north back up. On a phone the buttons
+*Detail* (below), the splats' *Quality* and *Edges*, *View from above* and *Save project*. ⟲ goes back to the
+start view, 🎬 makes a video (below), ⬇ downloads what is shown, and the N button turns north back up. On a phone the buttons
 show only their icons.
 
 Nothing slow starts by itself. Opening the 3D view shows what has been made already; Gaussian
@@ -232,6 +232,29 @@ says what they are and roughly how long they take, and *Cancel* stops them (✕ 
 lets them carry on; the status line keeps the progress). Until the full 3D model is made, the view
 shows the quick height-map model; until splats are made, the surface or the points. Choosing
 another quality shows the splats you have until the new ones are made.
+
+**Tidy edges.** Splats are trained only where the photos look, so round the edge of the site, and
+here and there in the sky, they come out as smears: huge or stretched blobs and a thin haze where
+only one or two photos saw anything. *Edges* in ⚙ *Options* (Photoreal) hides them: *Tidy* (the
+default) hides splats more than seven times the usual size, needles (much longer than they are wide),
+splats far above or below the rest, and the thin spread of splats outside the area most of them
+cover; *Tidy more* is stricter on each; *Show all* shows every one. The status line says how many are
+hidden. They are only hidden from the view (and its videos): the download and the project keep them.
+
+**Videos.** 🎬 *Video* in the 3D view makes a video of what is shown (the surface, the points or the
+splats) to share. Choose a move: *Orbit* (a full turn round), *Arc* (a quarter turn), *Flyby* (a
+straight pass, the camera turning to keep the middle in view), *Rise* (from low down, up and back),
+*Push in* (closer), *From above* (a slow spin looking down), or *Your moves*: press *Record*, move
+round the model as you like (up to two minutes), then *Stop*; the shake of a hand is smoothed out.
+The moves start from the view as it is, so set that up first; *Way round* turns them either way and
+*Length* sets how long they last. *Preview* plays the move on the screen (a touch stops it). *Shape*
+is *Wide 16:9*, *Tall 9:16* (for phone screens and stories), *Square* or *As the screen*; *Size* is
+720p or 1080p. *Make video* draws every frame off the screen at a steady 30 a second, however slow
+the device, so the video is smooth even where moving the view by hand is not (a phone takes a
+while; *Cancel* stops it). The video is an MP4 (H.264), made by the browser's own video encoder
+(Chrome, Edge, Safari 16.4 and later); a browser without one records the frames as they are played
+instead (WebM in Firefox). When it is done, *Share…* opens the phone's share sheet (on an iPhone,
+*Save Video* puts it in Photos), and *Download* saves the file.
 
 The surface is the dense surface when the map has one, else the tie-point surface. It is made into a
 mesh of right-angled triangles that are only split where the surface bends, so flat ground takes few

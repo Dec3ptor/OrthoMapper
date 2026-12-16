@@ -1007,3 +1007,58 @@ export function timingText(T) {
   if (T.depth?.guided) parts.push(`depth guide: targets in ${(100 * (T.depth.share || 0)).toFixed(0)}% of the photos' blocks, ${((100 * T.depth.pulled) / T.depth.guided).toFixed(0)}% of those off the points' surface`);
   return parts.join('; ');
 }
+
+/**
+ * The splats to leave out for a tidy look (the 3D view's Edges setting): the ones that are plainly
+ * off, mostly round the edge of what the photos saw well, where few photos pinned them down. Level 1
+ * (tidy) or 2 (tidy more). A splat is left out when it is
+ * - huge: its longest axis many times the usual (a haze or smear over the edge);
+ * - a needle: long and thin, and long for its kind (streaks pointing away from the photos);
+ * - in the thin fringe: where the splats on the ground plan are few for the site (opacity counted);
+ * - a floater: far above or below nearly all the others.
+ * Returns a Uint8Array, 1 for each splat to hide. S: SF floats a splat (log sizes at 4…6).
+ */
+export function tidySplats(S, n, level = 1) {
+  const hide = new Uint8Array(n);
+  if (!(level > 0) || n < 64) return hide;
+  const more = level >= 2;
+  // the usual size and the site's extent, from a sample
+  const step = Math.max(1, Math.floor(n / 60000)), big = [], xs = [], ys = [], zs = [];
+  for (let i = 0; i < n; i += step) {
+    const o = i * SF;
+    big.push(Math.max(S[o + 4], S[o + 5], S[o + 6])); xs.push(S[o]); ys.push(S[o + 1]); zs.push(S[o + 2]);
+  }
+  const q = (a, t) => { const s = Float64Array.from(a).sort(); return s[Math.min(s.length - 1, Math.max(0, Math.floor(t * (s.length - 1))))]; };
+  const usual = Math.exp(q(big, 0.5));
+  const kBig = more ? 4 : 7, kThin = more ? 5 : 8, kLong = more ? 1.5 : 2.5;
+  const x0 = q(xs, 0.01), x1 = q(xs, 0.99), y0 = q(ys, 0.01), y1 = q(ys, 0.99), z0 = q(zs, 0.005), z1 = q(zs, 0.995);
+  const zm = (more ? 0.15 : 0.3) * Math.max(z1 - z0, 1e-6);
+  // the ground plan: a grid over the middle 98% (and a margin), the splats' opacity summed in each cell
+  const pad = (more ? 0.04 : 0.1) * Math.max(x1 - x0, y1 - y0, 1e-6);
+  const gx0 = x0 - pad, gy0 = y0 - pad, side = Math.max(x1 - x0, y1 - y0) + 2 * pad, G = 96, cell = side / G;
+  const sum = new Float32Array(G * G);
+  const at = (o) => {
+    const i = Math.floor((S[o] - gx0) / cell), j = Math.floor((S[o + 1] - gy0) / cell);
+    return i >= 0 && j >= 0 && i < G && j < G ? j * G + i : -1;
+  };
+  for (let i = 0; i < n; i++) { const o = i * SF, c = at(o); if (c >= 0) sum[c] += sigmoid(S[o + 3]); }
+  const near = new Float32Array(G * G); // (each cell with its eight neighbours)
+  for (let j = 0; j < G; j++) for (let i = 0; i < G; i++) {
+    let s = 0;
+    for (let b = Math.max(0, j - 1); b <= Math.min(G - 1, j + 1); b++) for (let a = Math.max(0, i - 1); a <= Math.min(G - 1, i + 1); a++) s += sum[b * G + a];
+    near[j * G + i] = s;
+  }
+  const filled = [];
+  for (let c = 0; c < G * G; c++) if (near[c] > 0) filled.push(near[c]);
+  const thin = (more ? 0.3 : 0.12) * (filled.length ? q(filled, 0.5) : 0);
+  for (let i = 0; i < n; i++) {
+    const o = i * SF, z = S[o + 2];
+    let a = S[o + 4], b = S[o + 5], c = S[o + 6];
+    if (a < b) [a, b] = [b, a];
+    if (b < c) [b, c] = [c, b];
+    if (a < b) [a, b] = [b, a];
+    const L = Math.exp(a), M = Math.exp(b), cl = at(o);
+    if (L > kBig * usual || (L > kThin * M && L > kLong * usual) || z > z1 + zm || z < z0 - zm || cl < 0 || near[cl] < thin) hide[i] = 1;
+  }
+  return hide;
+}

@@ -554,14 +554,36 @@
     <label data-for="mesh points" data-map>Model <select id="v3Method"><option value="auto">Auto</option><option value="height">Height map (quick)</option><option value="full">Full 3D (walls; slow the first time)</option></select></label>
     <label data-for="mesh points" data-map>Detail <select id="v3Detail"><option value="low">Low</option><option value="medium">Medium</option><option value="high">High</option></select></label>
     <label data-for="splats" title="Photoreal: Gaussian splats' quality (finer: sharper close up, but slower to make). One not made yet is offered to make, never made by itself.">Quality <select id="v3Splat"><option value="speedy">Speedy</option><option value="standard">Standard</option><option value="fastfine">Fast fine</option><option value="fine">Fine</option><option value="finest">Finest</option></select></label>
+    <label data-for="splats" title="Hide the splats that are plainly wrong: the huge or stretched ones and the thin haze round the edge of the site (only hidden: the file keeps them)">Edges <select id="v3Tidy"><option value="0">Show all</option><option value="1">Tidy</option><option value="2">Tidy more</option></select></label>
     <label data-for="splats" title="Photoreal: shorten needle-like splats while training (a test: a little clearer from low angles and close up, a little softer from where the photos were taken). Kept apart from the others: changing it offers to make that kind if it is not made yet."><input type="checkbox" id="v3Shorten"> Shorten needles</label>
     <div class="row wrap" data-for="mesh points splats"><button id="v3Top" class="btn small">View from above</button><button id="v3Save" class="btn small" title="The whole project, with the 3D models, splats and this view, to open again later">Save project</button></div>
   </div>
+  <!-- making a video of a move round the model (js/video.js) -->
+  <div id="v3Video" class="v3-opts v3-video" hidden role="region" aria-label="Make a video">
+    <div class="v3-make-head"><b>Make a video</b><button id="vidClose" class="v3-make-x" aria-label="Close" title="Close">✕</button></div>
+    <div id="vidSetup">
+      <label>Move <select id="vidMove"><option value="orbit">Orbit: a full turn round</option><option value="arc">Arc: a quarter turn</option><option value="flyby">Flyby: a straight pass</option><option value="rise">Rise: up and back from low down</option><option value="push">Push in: closer</option><option value="top">From above: a slow spin</option><option value="mine" id="vidMine" disabled>Your moves (recorded)</option></select></label>
+      <label id="vidDirRow">Way round <select id="vidDir"><option value="1">Clockwise</option><option value="-1">Anticlockwise</option></select></label>
+      <label id="vidSecsRow">Length <select id="vidSecs"><option value="5">5 s</option><option value="8">8 s</option><option value="12" selected>12 s</option><option value="20">20 s</option><option value="30">30 s</option></select></label>
+      <label>Shape <select id="vidShape"><option value="16:9">Wide 16:9</option><option value="9:16">Tall 9:16 (phone, stories)</option><option value="1:1">Square</option><option value="screen">As the screen</option></select></label>
+      <label>Size <select id="vidSize"><option value="720">720p</option><option value="1080" selected>1080p</option></select></label>
+      <p id="vidNote" class="small muted"></p>
+      <div class="row wrap"><button id="vidPreview" class="btn small">Preview</button><button id="vidRec" class="btn small" title="Record your own moves round the model, then make them into a video">⏺ Record</button><button id="vidMake" class="btn small primary">Make video</button></div>
+    </div>
+    <div id="vidProg" class="v3-make-prog" hidden><p id="vidStage" class="small"></p><div class="v3-make-bar"><i id="vidFill"></i></div><span id="vidPct" class="small"></span> <button id="vidCancel" class="btn small">Cancel</button></div>
+    <div id="vidDone" hidden>
+      <video id="vidPlay" class="vid-play" controls playsinline loop muted></video>
+      <p id="vidInfo" class="small muted"></p>
+      <div class="row wrap"><button id="vidShare" class="btn small primary">Share…</button><button id="vidSave" class="btn small">Download</button><button id="vidAgain" class="btn small">Another</button></div>
+    </div>
+  </div>
+  <div id="vidRecBar" class="vid-rec" hidden role="status"><i class="vid-dot" aria-hidden="true"></i> Recording <span id="vidRecT">0:00</span> <button id="vidRecStop" class="btn small">Stop</button></div>
   <div class="v3-bar">
     <div class="seg" role="group" aria-label="Show"><button data-v3show="mesh" class="on">Surface</button><button data-v3show="points">Points</button><button data-v3show="splats" title="Gaussian splats: how the photos saw it (made when you ask: minutes)">Photoreal</button></div>
     <button id="v3OptsBtn" class="btn small v3-ic" aria-expanded="false" aria-controls="v3Opts" title="Options"><span aria-hidden="true">⚙</span><span class="tx">Options</span></button>
     <button id="v3Reset" class="btn small v3-ic" title="Back to the whole model" aria-label="Reset the view"><span aria-hidden="true">⟲</span><span class="tx">Reset view</span></button>
     <span class="v3-gap"></span>
+    <button id="v3VideoBtn" class="btn small v3-ic" aria-expanded="false" aria-controls="v3Video" title="Make a video: an orbit, a flyby or your own moves"><span aria-hidden="true">🎬</span><span class="tx">Video</span></button>
     <button id="v3Flight" class="btn small v3-ic" title="Replay the flight that took the photos, over this model"><span aria-hidden="true">✈</span><span class="tx">Flight</span></button>
     <button id="v3Download" class="btn small v3-ic" title="Download"><span aria-hidden="true">⬇</span><span class="tx" id="v3DownloadText">Download</span></button>
   </div>
