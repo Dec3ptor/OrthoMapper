@@ -241,7 +241,7 @@ export class Project {
     return this.analysis;
   }
 
-  async prepList(todo, P) {
+  async prepList(todo, P, onEach = null) {
     this.event('prepStart', { ids: todo.map((im) => im.id) });
     let done = 0;
     await Promise.all(todo.map(async (im) => {
@@ -258,6 +258,7 @@ export class Project {
       this.prep.set(im.id, { ...r, s: mw / W, matchSize: P.matchSize, thumbURL: URL.createObjectURL(r.thumb) });
       done++;
       this.progress({ stage: 'prep', f: done / todo.length, done, total: todo.length, id: im.id });
+      onEach?.(done, todo.length);
       this.event('prepDone', { id: im.id });
     }));
     this.checkCancel();
@@ -490,7 +491,7 @@ export class Project {
    * until they are added again): their files, and unless grey is false their grey copies (made
    * again here, at the size they were made for the alignment).
    */
-  async readyPhotos(ims, what = 'This', { grey = true } = {}) {
+  async readyPhotos(ims, what = 'This', { grey = true, onProgress = null } = {}) {
     const miss = ims.filter((im) => !this.files.get(im.id));
     if (miss.length) {
       throw Object.assign(new Error(`${what} needs the photos, and this project was opened from a project file, which keeps the results but not the photos (${miss.length} of ${ims.length} missing). Add the photo folder again (Choose folder, or drop it here), then try again`), { needPhotos: true });
@@ -502,7 +503,12 @@ export class Project {
     const size = this.prep.get(todo[0].id)?.size;
     this.spill = !!this.scratch && this.mobile;
     this.cancelled = false;
-    await this.prepList(todo, size ? { ...P0, matchSize: size } : P0);
+    // (a project opened from a file keeps no working copies of the photos: they are read again, a
+    // minute or more for many large photos; the caller's progress says so)
+    this.log(`${what}: reading ${todo.length} photo(s) again first (a project file keeps the results, not the photos' working copies).`);
+    const tell = (k, n) => onProgress?.(`Reading the photos: ${k} of ${n}`, k / n);
+    tell(0, todo.length);
+    await this.prepList(todo, size ? { ...P0, matchSize: size } : P0, tell);
     this.pool.recycle();
   }
 

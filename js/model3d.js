@@ -124,9 +124,9 @@ export async function model3D(project, { detail = 'medium', method = 'auto', for
 }
 
 /** The photos full 3D uses: aligned, with their grey copies (made again when the project was opened from a file). */
-async function photos3D(project, what, grey = true) {
+async function photos3D(project, what, grey = true, onProgress = null) {
   const ims = enabledImages(project.ds).filter((im) => im.aligned);
-  if (project.readyPhotos) await project.readyPhotos(ims, what, { grey });
+  if (project.readyPhotos) await project.readyPhotos(ims, what, { grey, onProgress });
   return grey ? ims.filter((im) => (project.hasGrey ? project.hasGrey(im.id) : project.prep.has(im.id))) : ims;
 }
 
@@ -142,7 +142,7 @@ export async function fullCloud(project, detail = 'medium', onProgress = () => {
   const target = Math.min((DETAIL[detail] || DETAIL.medium).depth, small ? 720 : Infinity);
   const key = target + '|' + areaKey(area), c = project.cache3d?.cloud;
   if (c && c.r === r && c.key === key) return c.cloud;
-  const ims = await photos3D(project, 'Full 3D');
+  const ims = await photos3D(project, 'Full 3D', true, onProgress);
   if (ims.length < 2) throw new Error('full 3D needs at least two aligned photos');
   const cams = ims.map((im) => ({ K: ds.cameras[im.cam].K, R: im.R, C: im.C }));
   const plan = planViews(cams, r.points.xyz, r.points.n, { maxN: small ? 4 : 5 });

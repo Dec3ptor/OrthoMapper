@@ -359,7 +359,7 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
       // (full 3D takes minutes the first time: made only when asked, the quick height map meanwhile)
       const slow = !mf && resolveMethod(project, method.get()) === 'full' && !fullMade(project, detail.get());
       quickInstead = slow && !fullWanted;
-      if (slow && fullWanted) { making = { what: 'full', key: 'full', label: 'full 3D model', text: 'Starting', f: 0 }; progressHidden = false; }
+      if (slow && fullWanted) { making = { what: 'full', key: 'full', label: 'full 3D model', text: 'Starting', f: 0, t0: performance.now() }; progressHidden = false; }
       updateCard();
       setStatus('Making the 3D model…');
       const M = mf ? { kind: 'file', mesh: mf.placed.mesh, tex: { canvas: mf.placed.tex || plainTex() }, cloud: null } : await model3D(project, { detail: detail.get(), method: quickInstead ? 'height' : method.get() }, (what, p) => {
@@ -469,7 +469,7 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
     if (!made) {
       progressHidden = false;
       const other = run && !running ? splatKeyName(splatKey(run.quality, run.short)) : null;
-      making = { what: 'splats', key, label: splatKeyName(key).toLowerCase(), text: other ? `Waiting for the ${other.toLowerCase()} to finish` : 'Starting', f: 0 };
+      making = { what: 'splats', key, label: splatKeyName(key).toLowerCase(), text: other ? `Waiting for the ${other.toLowerCase()} to finish` : 'Starting', f: 0, t0: performance.now() };
     }
     splatting = job;
     job.p = splatModel(project, quality, (what, p) => { if (making?.key === key) { making.text = what.replace(/ \(.*\)$/, ''); making.f = p; updateCard(); } })
@@ -515,6 +515,7 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
     fine: 'Fine is sharper close up, and takes several times as long as Standard',
     finest: 'Finest is the sharpest and the slowest: it can take an hour or more',
   };
+  setInterval(() => { if (open && making && !$('v3Make').hidden && $('v3Make').dataset.mode === 'progress') updateCard(); }, 1000);
   let progressHidden = false; // (the card's ✕ while something is made: the status line says how far)
   function updateCard() {
     const card = $('v3Make');
@@ -531,7 +532,9 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
     card.dataset.mode = mode;
     if (mode === 'progress') {
       $('v3MakeTitle').textContent = `Making the ${making.label}`;
-      $('v3MakeText').textContent = `${making.text}… Look around meanwhile; it goes on if you close this.`;
+      // (how long so far: a slow step still shows it is going)
+      const sec = Math.round((performance.now() - (making.t0 || performance.now())) / 1000), took = sec < 60 ? `${sec} s` : `${Math.floor(sec / 60)} min ${sec % 60} s`;
+      $('v3MakeText').textContent = `${making.text}… (${took} so far) Look around meanwhile; it goes on if you close this.`;
       $('v3MakeFill').style.width = `${Math.round(making.f * 100)}%`;
       $('v3MakePct').textContent = `${Math.round(making.f * 100)}%`;
       return;
