@@ -307,6 +307,15 @@ so the view and the textured files show only what the photos support. Bridged ga
 from the photos like the rest. Gaps up to about 32 voxels across (8 m at 25 cm voxels) are
 bridged; any small hole left after that, up to about 1.5 m across, is closed flat.
 
+*Ground seen at a slant.* A photo that looks across the ground (the far side of an orbit, the
+ground beyond a building) gives rows of points that are close together along each row but far
+apart from one row to the next. Each point remembers how much ground its pixel covered, the long
+way, and where that is more than the mesh's spacing it reaches that much further along the surface
+(a flat disc, no thicker than the others), so the rows join into one surface. Before this, each row
+could become a thin tube of its own and an orbit's photos a criss-cross lattice of them over the
+outer ground. A full 3D model saved in a project before this change is made again from the photos
+the next time it is asked for (the photos need adding back).
+
 *STL.* For 3D printing, full 3D's STL is a closed solid of its own, with no holes at all: the same
 surface, the rough surface wherever there are no points, and flat sides and a flat base where the
 solid meets the edge of its box (its sides cut straight down at the edge of the area the photos

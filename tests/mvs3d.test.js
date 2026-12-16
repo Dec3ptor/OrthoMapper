@@ -284,3 +284,42 @@ test('makeManifold: two solids touching along an edge are parted, a fin is remov
     assert.ok(gap > 0.02 && gap < 0.1, `gap ${gap}`);
   }
 });
+
+test('rows of points far apart (ground seen at a slant) join into one surface, not a tube per row', () => {
+  // flat ground: rows 0.9 m apart, points 5 cm apart along each row, a little noise; voxel 15 cm
+  const xs = [], ns = [], sz = [];
+  let seed = 3;
+  const rnd = () => { seed = (seed * 1103515245 + 12345) >>> 0; return seed / 4294967296 - 0.5; };
+  for (let r = 0; r <= 12; r++) for (let x = 0; x <= 10; x += 0.05) { xs.push(x, r * 0.9, 0.02 * rnd()); ns.push(0, 0, 127); sz.push(0.9); }
+  const P = { xyz: Float32Array.from(xs), nrm: Int8Array.from(ns), n: xs.length / 3 };
+  const cover = (M) => {
+    // the share of the ground between the first and last rows that the mesh covers, on a 10 cm grid
+    const hit = new Uint8Array(100 * 108);
+    for (let t = 0; t < M.nt; t++) {
+      const v = [0, 1, 2].map((k) => { const i = M.idx[3 * t + k]; return [M.pos[3 * i] + M.origin[0], M.pos[3 * i + 1] + M.origin[1]]; });
+      for (let gy = 0; gy < 108; gy++) for (let gx = 0; gx < 100; gx++) {
+        const x = gx * 0.1 + 0.05, y = gy * 0.1 + 0.05;
+        const s = (a, b) => (b[0] - a[0]) * (y - a[1]) - (b[1] - a[1]) * (x - a[0]);
+        const d1 = s(v[0], v[1]), d2 = s(v[1], v[2]), d3 = s(v[2], v[0]);
+        if (!((d1 < 0 || d2 < 0 || d3 < 0) && (d1 > 0 || d2 > 0 || d3 > 0))) hit[gy * 100 + gx] = 1;
+      }
+    }
+    return hit.reduce((a, b) => a + b, 0) / hit.length;
+  };
+  const plain = pointsMesh(P, { voxel: 0.15, maxTris: 1e5, bridge: false });
+  const sized = pointsMesh({ ...P, size: Float32Array.from(sz) }, { voxel: 0.15, maxTris: 1e5, bridge: false });
+  const a = cover(plain), b = cover(sized);
+  assert.ok(a < 0.6, `without sizes the rows stay apart: ${a.toFixed(2)} covered`);
+  assert.ok(b > 0.95, `with sizes the rows join: ${b.toFixed(2)} covered`);
+  let off = 0;
+  for (let v = 0; v < sized.nv; v++) if (Math.abs(sized.pos[3 * v + 2]) > 0.05) off++;
+  assert.ok(off < 0.01 * sized.nv, `${off} of ${sized.nv} corners off the ground`);
+});
+
+test('fused points carry the ground their pixel covers, larger where the photo looks across the surface', () => {
+  assert.ok(cloud.size && cloud.size.length === cloud.n);
+  let lo = Infinity, hi = 0;
+  for (let i = 0; i < cloud.n; i++) { lo = Math.min(lo, cloud.size[i]); hi = Math.max(hi, cloud.size[i]); }
+  assert.ok(lo > 0 && lo < 2 * cloud.spacing, `smallest ${lo} against spacing ${cloud.spacing}`);
+  assert.ok(hi > 2 * lo, `largest ${hi}`);
+});

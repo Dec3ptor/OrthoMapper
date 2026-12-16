@@ -141,7 +141,8 @@ export async function fullCloud(project, detail = 'medium', onProgress = () => {
   const small = project.mobile || project.lowMem;
   const target = Math.min((DETAIL[detail] || DETAIL.medium).depth, small ? 720 : Infinity);
   const key = target + '|' + areaKey(area), c = project.cache3d?.cloud;
-  if (c && c.r === r && c.key === key) return c.cloud;
+  // (points made before they carried their sizes are made again: their mesh could be a lattice)
+  if (c && c.r === r && c.key === key && c.cloud.size) return c.cloud;
   const ims = await photos3D(project, 'Full 3D', true, onProgress);
   if (ims.length < 2) throw new Error('full 3D needs at least two aligned photos');
   const cams = ims.map((im) => ({ K: ds.cameras[im.cam].K, R: im.R, C: im.C }));
@@ -194,10 +195,14 @@ export async function fullCloud(project, detail = 'medium', onProgress = () => {
 
 /** An even share of the cloud's points, at most `most` (the mesh needs only a few per voxel face). */
 function shareOf(cloud, most) {
-  if (cloud.n <= most) return { xyz: cloud.xyz, nrm: cloud.nrm, n: cloud.n };
-  const keep = Math.floor(most), xyz = new Float32Array(3 * keep), nrm = new Int8Array(3 * keep);
-  for (let k = 0; k < keep; k++) { const i = Math.floor((k * cloud.n) / keep); xyz.set(cloud.xyz.subarray(3 * i, 3 * i + 3), 3 * k); nrm.set(cloud.nrm.subarray(3 * i, 3 * i + 3), 3 * k); }
-  return { xyz, nrm, n: keep };
+  if (cloud.n <= most) return { xyz: cloud.xyz, nrm: cloud.nrm, size: cloud.size || null, n: cloud.n };
+  const keep = Math.floor(most), xyz = new Float32Array(3 * keep), nrm = new Int8Array(3 * keep), size = cloud.size ? new Float32Array(keep) : null;
+  for (let k = 0; k < keep; k++) {
+    const i = Math.floor((k * cloud.n) / keep);
+    xyz.set(cloud.xyz.subarray(3 * i, 3 * i + 3), 3 * k); nrm.set(cloud.nrm.subarray(3 * i, 3 * i + 3), 3 * k);
+    if (size) size[k] = cloud.size[i];
+  }
+  return { xyz, nrm, size, n: keep };
 }
 
 /**
@@ -434,7 +439,7 @@ export function splatTraining(project) {
 export function fullMade(project, detail = 'medium') {
   const c = project.cache3d, D = DETAIL[detail] || DETAIL.medium, small = project.mobile || project.lowMem;
   const key = Math.min(D.depth, small ? 720 : Infinity) + '|' + areaKey(project.areaENU?.() || null);
-  if (!c?.cloud || c.cloud.r !== project.recon || c.cloud.key !== key) return false;
+  if (!c?.cloud || c.cloud.r !== project.recon || c.cloud.key !== key || !c.cloud.cloud?.size) return false;
   const m = c.fullMesh;
   return !!(m && m.cloud === c.cloud.cloud && m.maxTris === D.tris && c.fullTex?.mesh === m.mesh);
 }

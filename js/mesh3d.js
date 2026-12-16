@@ -44,14 +44,24 @@ class Grow {
 }
 
 /**
- * The implicit surface on a voxel grid. P: { xyz, nrm (Int8 ×127), n }; voxel: grid step (m).
+ * The implicit surface on a voxel grid. P: { xyz, nrm (Int8 ×127), n, size (optional: the ground
+ * each point's pixel covers, m) }; voxel: grid step (m). A point reaches `support` voxels, or, where
+ * its pixel covered more ground than about two thirds of a voxel (a photo looking across the
+ * surface), as far as that in proportion along the surface (a disc, support voxels thick), up to
+ * maxReach: then only a share of those points is used, so the work stays about the same. Without
+ * that the rows of points an
+ * angled photo makes of far ground, close along a row but far apart between rows, each became a
+ * thin tube of their own, and photos from all round an orbit a lattice of them.
  * Returns { blocks: { map (key → index), bx, by, bz, f (512 per block, NaN = not defined) }, g0 (grid origin), voxel }.
  */
-export function implicitGrid(P, voxel, { support = 2, minWeight = null } = {}) {
-  const { xyz, nrm, n } = P, R = support, R2 = R * R;
+export function implicitGrid(P, voxel, { support = 2, minWeight = null, maxReach = 6 } = {}) {
+  const { xyz, nrm, n } = P, size = P.size || null, sk = 1.5 / voxel;
+  const S2 = support * support;
+  let R = support, R2 = S2, wk = 1;
   let x0 = Infinity, y0 = Infinity, z0 = Infinity;
   for (let i = 0; i < n; i++) { x0 = Math.min(x0, xyz[3 * i]); y0 = Math.min(y0, xyz[3 * i + 1]); z0 = Math.min(z0, xyz[3 * i + 2]); }
-  const g0 = [(Math.floor(x0 / voxel) - R - 2) * voxel, (Math.floor(y0 / voxel) - R - 2) * voxel, (Math.floor(z0 / voxel) - R - 2) * voxel];
+  const m0 = Math.ceil(size ? Math.max(support, maxReach) : support) + 2;
+  const g0 = [(Math.floor(x0 / voxel) - m0) * voxel, (Math.floor(y0 / voxel) - m0) * voxel, (Math.floor(z0 / voxel) - m0) * voxel];
   const map = new NumMap(1 << 12), bx = new Grow(Int32Array, 1024), by = new Grow(Int32Array, 1024), bz = new Grow(Int32Array, 1024);
   let sw = new Float32Array(512 * 1024), sf = new Float32Array(512 * 1024), nb = 0;
   const KEY = 1 << 16;
@@ -66,8 +76,17 @@ export function implicitGrid(P, voxel, { support = 2, minWeight = null } = {}) {
   };
   let lastK = -1, lastB = -1;
   for (let i = 0; i < n; i++) {
+    if (size) {
+      R = Math.min(maxReach, Math.max(support, size[i] * sk)); R2 = R * R;
+      // (a share of support / R of these points, each counting R / support times: an even spread,
+      // from a hash of the index)
+      if (R > support && ((Math.imul(i, 2654435761) >>> 0) / 4294967296) * R >= support) continue;
+      wk = R / support;
+    }
+    const disc = R > support;
     const ux = (xyz[3 * i] - g0[0]) / voxel, uy = (xyz[3 * i + 1] - g0[1]) / voxel, uz = (xyz[3 * i + 2] - g0[2]) / voxel;
-    const nx = nrm[3 * i] / 127, ny = nrm[3 * i + 1] / 127, nz = nrm[3 * i + 2] / 127;
+    let nx = nrm[3 * i] / 127, ny = nrm[3 * i + 1] / 127, nz = nrm[3 * i + 2] / 127;
+    if (disc) { const L = Math.hypot(nx, ny, nz) || 1; nx /= L; ny /= L; nz /= L; }
     const ia = Math.ceil(ux - R), ib = Math.floor(ux + R), ja = Math.ceil(uy - R), jb = Math.floor(uy + R), ka = Math.ceil(uz - R), kb = Math.floor(uz + R);
     for (let k = ka; k <= kb; k++) {
       const dz = k - uz;
@@ -77,10 +96,14 @@ export function implicitGrid(P, voxel, { support = 2, minWeight = null } = {}) {
         for (let ii = ia; ii <= ib; ii++) {
           const dx = ii - ux, d2 = dx * dx + dyz;
           if (d2 >= R2) continue;
+          // (reaching further: along the surface only, a disc support voxels thick)
+          const dn = dx * nx + dy * ny + dz * nz;
+          let t;
+          if (disc) { const dn2 = dn * dn; if (dn2 >= S2) continue; t = 1 - (d2 - dn2) / R2 - dn2 / S2; if (t <= 0) continue; } else t = 1 - d2 / R2;
           const X = ii >> 3, Y = j >> 3, Z = k >> 3, key = X + KEY * (Y + KEY * Z);
           if (key !== lastK) { lastK = key; lastB = block(X, Y, Z); }
-          const t = 1 - d2 / R2, w = t * t, s = lastB * 512 + ((k & 7) * 8 + (j & 7)) * 8 + (ii & 7);
-          sw[s] += w; sf[s] += w * (dx * nx + dy * ny + dz * nz);
+          const w = wk * t * t, s = lastB * 512 + ((k & 7) * 8 + (j & 7)) * 8 + (ii & 7);
+          sw[s] += w; sf[s] += w * dn;
         }
       }
     }

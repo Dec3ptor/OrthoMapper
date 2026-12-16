@@ -358,6 +358,7 @@ export class Fusion {
     this.fused = new Uint8Array(m); this.dropped = new Uint8Array(m);
     Object.assign(this, { minViews, tol, inside, cap: 1 << 16, n: 0, foot: [] });
     this.xyz = new Float32Array(3 * this.cap); this.rgb = new Uint8Array(3 * this.cap); this.nrm = new Int8Array(3 * this.cap); this.views = new Uint8Array(this.cap);
+    this.size = new Float32Array(this.cap);
   }
   add(i, M) { this.maps[i] = M; this.used[i] = new Uint8Array(M.w * M.h); this.rays[i] = pixelRays(M.K, M.R, M.w, M.h); }
   /** Maps that are in and whose neighbours are all in, not yet fused. */
@@ -377,6 +378,7 @@ export class Fusion {
     const b = new Uint8Array(3 * this.cap); b.set(this.rgb); this.rgb = b;
     const c = new Int8Array(3 * this.cap); c.set(this.nrm); this.nrm = c;
     const d = new Uint8Array(this.cap); d.set(this.views); this.views = d;
+    const e = new Float32Array(this.cap); e.set(this.size); this.size = e;
   }
   /** Fuse map i (its neighbours' maps must be in, or dropped). */
   fuse(i) {
@@ -435,23 +437,30 @@ export class Fusion {
       U[p] = 1;
       const m = 1 + hit.length / 2, n = this.n;
       if (n === this.cap) this.grow();
-      const { xyz, rgb, nrm, views } = this;
+      const { xyz, rgb, nrm, views, size } = this;
       xyz[3 * n] = sx / m; xyz[3 * n + 1] = sy / m; xyz[3 * n + 2] = sz / m;
       if (nc) { rgb[3 * n] = Math.round(cr / nc); rgb[3 * n + 1] = Math.round(cg / nc); rgb[3 * n + 2] = Math.round(cb / nc); }
       let L = Math.hypot(nx, ny, nz);
       if (!(L > 0)) { nx = -Ri.rx[p]; ny = -Ri.ry[p]; nz = -Ri.rz[p]; L = Math.hypot(nx, ny, nz); }
       nrm[3 * n] = Math.round((127 * nx) / L); nrm[3 * n + 1] = Math.round((127 * ny) / L); nrm[3 * n + 2] = Math.round((127 * nz) / L);
       views[n] = Math.min(255, agree + 1);
+      // the ground the pixel covers, the long way: wider where the photo looks across the surface
+      // (an angled photo's far ground: its rows of points lie far apart, its points along a row close)
+      const rl = Math.hypot(Ri.rx[p], Ri.ry[p], Ri.rz[p]), cos = Math.abs(nx * Ri.rx[p] + ny * Ri.ry[p] + nz * Ri.rz[p]) / (L * rl);
+      size[n] = (M.depth[p] * rl * fpx) / Math.max(0.2, cos);
       // the spacing of the points (a pixel's size there), sampled
       if ((n & 63) === 0) this.foot.push(M.depth[p] * fpx);
       this.n++;
     }
     this.fused[i] = 1;
   }
-  /** The points: { xyz (Float32), rgb (Uint8), nrm (Int8, ×127, towards the cameras), views (Uint8), n, spacing (median, m) }. */
+  /**
+   * The points: { xyz (Float32), rgb (Uint8), nrm (Int8, ×127, towards the cameras), views (Uint8),
+   * size (Float32: the ground its pixel covers, the long way, m), n, spacing (median pixel size, m) }.
+   */
   result() {
     const n = this.n, f = this.foot.slice().sort((a, b) => a - b);
-    return { xyz: this.xyz.slice(0, 3 * n), rgb: this.rgb.slice(0, 3 * n), nrm: this.nrm.slice(0, 3 * n), views: this.views.slice(0, n), n, spacing: f.length ? f[f.length >> 1] : 0 };
+    return { xyz: this.xyz.slice(0, 3 * n), rgb: this.rgb.slice(0, 3 * n), nrm: this.nrm.slice(0, 3 * n), views: this.views.slice(0, n), size: this.size.slice(0, n), n, spacing: f.length ? f[f.length >> 1] : 0 };
   }
 }
 
