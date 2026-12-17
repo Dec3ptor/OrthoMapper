@@ -36,8 +36,8 @@
         <div id="drop">
           <p><b>Add your drone photos</b><br>Choose JPEGs and optional flight logs (MRK, CSV, GPX, KML, SRT), or drag them here on desktop.</p>
           <div class="row wrap">
-            <label class="btn folder-pick">Choose folder<input type="file" id="pickDir" webkitdirectory directory multiple hidden></label>
-            <label class="btn primary">Choose files<input type="file" id="pickFiles" multiple accept=".jpg,.jpeg,.JPG,.mrk,.csv,.gpx,.kml,.srt,.txt" hidden></label>
+            <label class="btn primary">Choose files<input type="file" id="pickFiles" multiple accept=".jpg,.jpeg,.JPG,.mrk,.csv,.gpx,.kml,.srt,.txt"></label>
+            <label class="btn folder-pick">Choose folder<input type="file" id="pickDir" webkitdirectory directory multiple></label>
           </div>
         </div>
         <div id="inputSummary" class="muted" aria-live="polite"></div>
@@ -135,9 +135,9 @@
         <h2>Area</h2>
         <p class="muted small">Tap or click the map to outline your area (at least 3 points). Drag a point to adjust it; tap a point to remove it.</p>
         <div class="row wrap">
-          <button id="mDraw" class="btn primary">Draw area</button>
+          <button id="mDraw" class="btn primary" aria-pressed="false">Draw area</button>
           <button id="mClear" class="btn">Clear</button>
-          <label class="btn">Import KML/KMZ<input type="file" id="mImport" accept=".kml,.kmz" hidden></label>
+          <label class="btn">Import KML/KMZ<input type="file" id="mImport" accept=".kml,.kmz"></label>
           <button id="mLocate" class="btn" title="Go to my location">My location</button>
         </div>
       </div>
@@ -181,7 +181,7 @@
         <h2>Export</h2>
         <div id="mExportFly">
           <p class="small"><b>DJI Fly (Mini 5 Pro, Mini 4 Pro, Air 3…)</b>: DJI Fly can't import files directly. Make a placeholder waypoint mission in DJI Fly first, then replace its file with this one.</p>
-          <label class="btn">Optional: load your placeholder KMZ<input type="file" id="mPlaceholder" accept=".kmz" hidden></label>
+          <label class="btn">Optional: load your placeholder KMZ<input type="file" id="mPlaceholder" accept=".kmz"></label>
           <p id="mPlaceholderInfo" class="muted small"></p>
         </div>
         <div class="row wrap">
