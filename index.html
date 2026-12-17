@@ -15,27 +15,32 @@
 <body>
 <header id="bar">
   <div class="brand"><img src="icons/icon.svg" alt="" width="28" height="28"><span>OrthoMapper</span></div>
-  <nav class="tabs" role="tablist">
-    <button role="tab" id="tabProcess" class="on" aria-selected="true" data-tab="process">Make a map</button>
-    <button role="tab" id="tabPlan" aria-selected="false" data-tab="plan">Plan a mission</button>
+  <nav class="tabs" role="tablist" aria-label="Mode">
+    <button role="tab" id="tabProcess" class="on" aria-selected="true" data-tab="process" aria-controls="process">Make a map</button>
+    <button role="tab" id="tabPlan" aria-selected="false" data-tab="plan" aria-controls="plan">Plan a mission</button>
   </nav>
-  <button id="sheetToggle" class="iconbtn" aria-label="Show or hide the panel" title="Panel">☰</button>
+  <div class="view-switch" role="group" aria-label="Workspace view"><button type="button" data-view="tools" aria-pressed="false">Tools</button><button type="button" data-view="split" aria-pressed="true">Split</button><button type="button" data-view="map" aria-pressed="false">Map</button></div>
 </header>
-
-<main>
-  <aside id="side">
+<div id="workProgress" hidden><div id="prog" hidden aria-live="polite">
+          <div class="progline"><span id="progLabel">…</span><span id="progPct"></span></div>
+          <div class="progbar"><div id="progFill"></div></div>
+        </div></div>
+<main data-view="split">
+  <aside id="side" aria-label="Workspace tools">
     <!-- ================= PROCESS ================= -->
-    <section id="process" class="tabpane">
+    <section id="process" class="tabpane" role="tabpanel" aria-labelledby="tabProcess">
+<div class="workspace-intro"><span class="eyebrow">ORTHOMOSAIC WORKSPACE</span><h1>Make a map</h1><p>Turn overlapping drone photos into a georeferenced map. Your files stay on this device.</p></div>
+<nav class="step-nav" aria-label="Make a map workflow"><button type="button" data-step="cardInput"><span>1</span>Import</button><button type="button" data-step="cardQuality" disabled><span>2</span>Check</button><button type="button" data-step="cardBuild" disabled><span>3</span>Build</button><button type="button" data-step="cardResult" disabled><span>4</span>Export</button></nav>
       <div class="card" id="cardInput">
         <h2><span class="num">1</span> Photos and flight logs</h2>
-        <div id="drop" tabindex="0">
-          <p><b>Drop a folder of DJI photos here</b><br>JPEG photos plus any flight logs (MRK, CSV, GPX, KML, SRT).</p>
+        <div id="drop">
+          <p><b>Add your drone photos</b><br>Choose JPEGs and optional flight logs (MRK, CSV, GPX, KML, SRT), or drag them here on desktop.</p>
           <div class="row wrap">
-            <label class="btn primary">Choose folder<input type="file" id="pickDir" webkitdirectory directory multiple hidden></label>
-            <label class="btn">Choose files<input type="file" id="pickFiles" multiple accept=".jpg,.jpeg,.JPG,.mrk,.csv,.gpx,.kml,.srt,.txt" hidden></label>
+            <label class="btn folder-pick">Choose folder<input type="file" id="pickDir" webkitdirectory directory multiple hidden></label>
+            <label class="btn primary">Choose files<input type="file" id="pickFiles" multiple accept=".jpg,.jpeg,.JPG,.mrk,.csv,.gpx,.kml,.srt,.txt" hidden></label>
           </div>
         </div>
-        <div id="inputSummary" class="muted"></div>
+        <div id="inputSummary" class="muted" aria-live="polite"></div>
         <div class="row wrap" id="inputActions" hidden>
           <button id="btnAnalyse" class="btn primary">Check photos</button>
           <button id="btnClear" class="btn">Start over</button>
@@ -43,7 +48,7 @@
       </div>
 
       <div class="card" id="cardQuality" hidden>
-        <h2><span class="num">2</span> Capture quality</h2>
+        <h2><span class="num">2</span> Capture quality</h2><p class="section-help">Review overlap, resolution and flagged photos before building.</p>
         <div id="qualityStats" class="stats"></div>
         <ul id="advice" class="advice"></ul>
         <details id="photoDetails">
@@ -54,8 +59,8 @@
       </div>
 
       <div class="card" id="cardBuild" hidden>
-        <h2><span class="num">3</span> Make the map</h2>
-        <div class="seg" id="presetSeg" role="radiogroup" aria-label="Quality">
+        <h2><span class="num">3</span> Build orthomosaic</h2><p class="section-help">Choose a balance between speed and detail. Draft is a useful first pass on phones.</p>
+        <div class="seg" id="presetSeg" role="group" aria-label="Quality preset">
           <button data-p="draft">Draft</button><button data-p="standard">Standard</button><button data-p="high" class="on">High</button><button data-p="max">Max</button>
         </div>
         <p id="presetNote" class="muted"></p>
@@ -88,16 +93,13 @@
           <button id="btnBuild" class="btn primary">Build map</button>
           <button id="btnCancel" class="btn danger" hidden>Cancel</button>
         </div>
-        <div id="prog" hidden>
-          <div class="progline"><span id="progLabel">…</span><span id="progPct"></span></div>
-          <div class="progbar"><div id="progFill"></div></div>
-        </div>
+
       </div>
 
       <div class="card" id="cardResult" hidden>
-        <h2><span class="num">4</span> Result and export</h2>
+        <h2><span class="num">4</span> Results and downloads</h2><p class="section-help">Inspect the map, adjust visible layers or save a GIS-ready file.</p>
         <div id="resultStats" class="stats"></div>
-        <div class="layers">
+        <details class="layer-settings" open><summary>Map layers and display</summary><div class="layers">
           <label class="check"><input type="checkbox" id="lyrOrtho" checked> Orthomosaic</label>
           <label class="check"><input type="checkbox" id="lyrFoot"> Photo footprints</label>
           <label class="check"><input type="checkbox" id="lyrCams" checked> Camera positions</label>
@@ -106,7 +108,7 @@
           <label class="check"><input type="checkbox" id="optPixel"> Show pixels when zoomed in (no smoothing)</label>
           <label class="field">Opacity <input type="range" id="orthoOpacity" min="0" max="1" step="0.05" value="1"></label>
         </div>
-        <h3>Download</h3>
+        </details><h3>Download format</h3>
         <div class="exports">
           <button class="btn" data-export="geotiff">GeoTIFF <small>full resolution, for GIS</small></button>
           <button class="btn" data-export="png">PNG + world file</button>
@@ -126,10 +128,12 @@
     </section>
 
     <!-- ================= MISSION PLANNER ================= -->
-    <section id="plan" class="tabpane" hidden>
-      <div class="card">
+    <section id="plan" class="tabpane" role="tabpanel" aria-labelledby="tabPlan" hidden>
+<div class="workspace-intro"><span class="eyebrow">FLIGHT WORKSPACE</span><h1>Plan a mission</h1><p>Outline your site, configure the flight and export a route for your drone.</p></div>
+<nav class="step-nav" aria-label="Plan a mission workflow"><button type="button" data-step="missionArea"><span>1</span>Area</button><button type="button" data-step="missionDrone"><span>2</span>Drone</button><button type="button" data-step="missionFlight"><span>3</span>Flight</button><button type="button" data-step="missionPreview"><span>4</span>Preview</button><button type="button" data-step="missionExport"><span>5</span>Export</button></nav>
+      <div class="card" id="missionArea">
         <h2>Area</h2>
-        <p class="muted small">Click the map to outline the area (at least 3 points). Drag points to adjust; click a point to remove it.</p>
+        <p class="muted small">Tap or click the map to outline your area (at least 3 points). Drag a point to adjust it; tap a point to remove it.</p>
         <div class="row wrap">
           <button id="mDraw" class="btn primary">Draw area</button>
           <button id="mClear" class="btn">Clear</button>
@@ -137,14 +141,14 @@
           <button id="mLocate" class="btn" title="Go to my location">My location</button>
         </div>
       </div>
-      <div class="card">
+      <div class="card" id="missionDrone">
         <h2>Drone and camera</h2>
         <label class="field">Drone
           <select id="mDrone"></select>
         </label>
         <p id="mDroneNote" class="muted small"></p>
       </div>
-      <div class="card">
+      <div class="card" id="missionFlight">
         <h2>Flight</h2>
         <div class="grid2">
           <label class="field">Height above take-off (m)<input type="number" id="mAlt" min="10" max="500" step="1" value="80"></label>
@@ -167,13 +171,13 @@
         <label class="field">Max waypoints per mission<input type="number" id="mMaxWp" min="20" max="65535" step="1"></label>
         <label class="field">Usable flight time per battery (min)<input type="number" id="mBattery" min="5" max="60" step="1"></label>
       </div>
-      <div class="card">
+      <div class="card" id="missionPreview">
         <h2>Plan</h2>
         <div id="mStats" class="stats"></div>
         <ul id="mAdvice" class="advice"></ul>
         <div id="mMissions"></div>
       </div>
-      <div class="card">
+      <div class="card" id="missionExport">
         <h2>Export</h2>
         <div id="mExportFly">
           <p class="small"><b>DJI Fly (Mini 5 Pro, Mini 4 Pro, Air 3…)</b>: DJI Fly can't import files directly. Make a placeholder waypoint mission in DJI Fly first, then replace its file with this one.</p>
@@ -206,7 +210,7 @@
     </section>
   </aside>
 
-  <div id="map" role="application" aria-label="Map"></div>
+  <div class="map-workspace"><div id="map" role="application" aria-label="Map"></div><div id="drawTools" hidden><span>Tap the map to add boundary points.</span><button type="button" class="btn primary" id="finishDrawing">Finish drawing</button></div></div>
 </main>
 
 <div id="toast" role="status" aria-live="polite" hidden></div>
