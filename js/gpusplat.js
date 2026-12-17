@@ -1877,7 +1877,7 @@ export const PRUNE = { soft: 0.3, softAt: [0.2, 0.3, 0.4], hard: 0.3, hardAt: [0
  * shFrom of the way; returned as H, HF floats a splat).
  * Returns { S, H, n, loss, backward, note, timing } (note: how it went on after a try failed, or '').
  */
-export async function trainSplats(views, S0, n0, { steps = 3000, extent = 10, maxN = 1e6, box = null, onProgress = () => {}, rnd = Math.random, bg = 0, waits = [1000, 3000, 6000, 10000], careful = false, backward = null, raster = 'shared', sort = 'gpu', ssim = true, absgs = false, coarse = true, coarseMin = 320, exposure = true, prune = null, errGrow = false, mip3 = true, stretch = 10, depth = null, sh = false, shFrom = 0.3, adaptive = false, shorten = null } = {}) {
+export async function trainSplats(views, S0, n0, { steps = 3000, extent = 10, maxN = 1e6, box = null, onProgress = () => {}, rnd = Math.random, bg = 0, waits = [1000, 3000, 6000, 10000], careful = false, backward = null, raster = 'shared', sort = 'gpu', ssim = true, absgs = false, coarse = true, coarseMin = 320, exposure = true, prune = null, errGrow = false, mip3 = true, stretch = 10, depth = null, sh = false, shFrom = 0.3, adaptive = false, surface = null, shorten = null } = {}) {
   const lr0 = learningRates(extent), lr = Float32Array.from(lr0), until = Math.floor(0.6 * steps);
   // Speedy-Splat's pruning (prune: PRUNE, or null for none): at each step of the schedule (a
   // fraction of the steps, to the nearest 100th step), each splat scored over the views (48 at most,
@@ -1945,7 +1945,10 @@ export async function trainSplats(views, S0, n0, { steps = 3000, extent = 10, ma
           // (kept to go on from when the GPU stops: at each growth, else every 100 steps once 20 s
           // have gone by since the last; a read-back of all the splats is slow on a big run)
           const checkpoint = t % 100 === 0 && performance.now() - savedAt > 20000;
-          if (grow && g.n >= maxN && !reset && !cut && !short && !checkpoint &&
+          // Reuse two growth checkpoints. Leave the final 40% for fitting
+          // the photos after the geometry correction.
+          const refine = surface && grow && (t === at100(0.4) || t === Math.floor(until / 100) * 100);
+          if (!refine && grow && g.n >= maxN && !reset && !cut && !short && !checkpoint &&
               await g.unchangedAtCap(box, 0.1 * extent)) {
             g.clearGrowth();
             timing.resident = (timing.resident || 0) + 1;
@@ -1966,12 +1969,19 @@ export async function trainSplats(views, S0, n0, { steps = 3000, extent = 10, ma
             timing.back[0] += performance.now() - c0; timing.back[1]++;
             if (grow || cut) {
               c0 = performance.now();
-              const mean = grow && (n < maxN || drop) ? new Float32Array(n) : null;
+              const mean = grow && (n < maxN || drop || refine) ? new Float32Array(n) : null;
               // Regularise the mean for rarely observed candidates. Counts
               // are observations, not necessarily distinct cameras.
               if (mean) for (let i = 0; i < n; i++) {
                 const hits = s.st[2 * i + 1];
                 mean[i] = hits ? s.st[2 * i] / (hits + (adaptive && views.length > 1 ? 2 : 0)) : 0;
+              }
+              if (refine) {
+                const patch = surface.refine(S, n, mean, A);
+                timing.removed = (timing.removed || 0) + patch.removed;
+                timing.flattened = (timing.flattened || 0) + patch.flattened;
+                if (!drop) drop = patch.drop;
+                else for (let i = 0; i < n; i++) drop[i] |= patch.drop[i];
               }
               let gone = 0;
               if (drop) for (let i = 0; i < n; i++) gone += drop[i];
@@ -1985,7 +1995,7 @@ export async function trainSplats(views, S0, n0, { steps = 3000, extent = 10, ma
             }
             if (reset) { const lo = logit(0.01); for (let i = 0; i < n; i++) if (S[i * SF + 3] > lo) S[i * SF + 3] = lo; }
             if (short) { c0 = performance.now(); timing.shorten = { ...shortenSplats(S, n, views.map((w) => w.cam), shorten), of: n, at: t, ms: performance.now() - c0 }; }
-            if (reset || short || S !== s.S) { c0 = performance.now(); g.setSplats(S, n, A, H, HA); timing.send[0] += performance.now() - c0; timing.send[1]++; }
+            if (refine || reset || short || S !== s.S) { c0 = performance.now(); g.setSplats(S, n, A, H, HA); timing.send[0] += performance.now() - c0; timing.send[1]++; }
             else if (grow || cut) g.clearGrowth();
             saved = { S, A, n, t, H, HA };
             savedAt = performance.now();

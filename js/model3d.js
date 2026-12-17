@@ -380,6 +380,7 @@ export const SPLATS = {
   standard: { label: 'Standard', side: 1280, steps: 3000, maxN: 7.5e5, phone: { side: 960, steps: 3000, maxN: 3e5 } },
   fine: { label: 'Fine', side: 2000, steps: 7000, maxN: 2e6, phone: { side: 1440, steps: 6000, maxN: 5e5 } },
   // Adaptive retains Fast fine's image dimensions and splat budget.
+  surface: { label: 'Surface refined', adaptive: true, surface: true, side: 2000, steps: 4200, maxN: 1.5e6, init: 0.6, errGrow: true, phone: { side: 1440, steps: 3600, maxN: 3.75e5 } },
   adaptive: { label: 'Adaptive', adaptive: true, side: 2000, steps: 4200, maxN: 1.5e6, init: 0.6, errGrow: true, phone: { side: 1440, steps: 3600, maxN: 3.75e5 } },
   fastfine: { label: 'Fast fine', side: 2000, steps: 4900, maxN: 1.5e6, init: 0.6, errGrow: true, phone: { side: 1440, steps: 4200, maxN: 3.75e5 } },
   finest: { label: 'Finest', side: 2800, steps: 12000, maxN: 3.5e6, phone: { side: 1800, steps: 10000, maxN: 8e5 } },
@@ -488,9 +489,13 @@ async function trainModel(project, quality, onProgress) {
   const awake = stayAwake();
   let res;
   try {
-    res = await project.pool.run('splat', { views, pts: init, init, side, steps, maxN, extent, box, budget, adaptive: !!Q.adaptive, prune: !!Q.prune, errGrow: !!Q.errGrow, depth: project.splatDepth ?? (scan && Q.adaptive ? 0.25 : Q.depth ?? 0), sh: !!(project.splatSH ?? Q.sh), crop: project.splatCrop !== false, shorten: project.splatShorten === true ? SHORTEN : project.splatShorten || null }, [], frac((p) => onProgress(`Training the Gaussian splats (${Q.label.toLowerCase()})`, p)), mem);
+    res = await project.pool.run('splat', { views, pts: init, init, side, steps, maxN, extent, box, budget, adaptive: !!Q.adaptive, surface: !!Q.surface, prune: !!Q.prune, errGrow: !!Q.errGrow, depth: project.splatDepth ?? (scan && Q.adaptive ? 0.25 : Q.depth ?? 0), sh: !!(project.splatSH ?? Q.sh), crop: project.splatCrop !== false, shorten: project.splatShorten === true ? SHORTEN : project.splatShorten || null }, [], frac((p) => onProgress(`Training the Gaussian splats (${Q.label.toLowerCase()})`, p)), mem);
   } finally { awake(); }
   project.log?.(`Gaussian splats (${Q.label.toLowerCase()}): ${res.n.toLocaleString('en-GB')} from ${ims.length} photos at ${res.side || side} px${res.cropGain > 1.05 ? ` (cropped to the area: ${res.cropGain.toFixed(1)} times the detail of whole photos)` : ''}, ${steps} steps, mean difference ${(res.loss * 100).toFixed(1)}%, in ${((performance.now() - t0) / 1000).toFixed(0)} s${res.note ? ` (${res.note})` : res.backward === 'reduce' ? ' (by the slower way: this GPU refused the quicker one)' : ''}.`);
+  if (res.surface) {
+    const { removed, flattened, fill } = res.surface;
+    project.log?.(`Surface refinement: ${removed} weak splats removed, ${flattened} thickness adjustments, ${fill.length / 16} optional gap fills. Confidence estimates use the sampled camera views.`);
+  }
   const tt = timingText(res.timing);
   if (tt) project.log?.(`Gaussian splats' timings: ${tt}.`);
   return res;

@@ -169,8 +169,8 @@ struct SO { @builtin(position) p: vec4f, @location(0) c: vec4f, @location(1) q: 
 `;
 
 /** Splats as the view draws them (SF floats each): centre less origin, opacity, Σ, ν (or 0), colour. */
-function splatData(S, n, origin) {
-  const D = new Float32Array(SF * n), Rq = new Float64Array(9);
+function splatData(S, n, origin, capacity = n) {
+  const D = new Float32Array(SF * capacity), Rq = new Float64Array(9);
   for (let i = 0; i < n; i++) {
     const o = i * SF;
     quatRot(S[o + 8], S[o + 9], S[o + 10], S[o + 11], Rq);
@@ -483,17 +483,25 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
         if (making?.key === key) making = null;
         // (another kind chosen meanwhile, or a new model: these are kept, shown when chosen)
         if (!dev || G !== g || model?.origin !== origin || wantKey() !== key) { updateCard(); describe(); return; }
-        const D = splatData(sp.S, sp.n, origin), ord = new Uint32Array(Math.max(4, sp.n)), scratch = {}, v = viewKey();
+        // Optional interpolated samples live only in viewer buffers. The
+        // trained array, PLY export and planning geometry keep their own count.
+        const fill = sp.surface?.fill;
+        const n = sp.n + (fill ? fill.length / SF : 0);
+        const D = splatData(sp.S, sp.n, origin, n), ord = new Uint32Array(Math.max(4, n)), scratch = {}, v = viewKey();
+        if (n > sp.n) D.set(splatData(fill, n - sp.n, origin), sp.n * SF);
         // (the first order made here, so the first picture is right; the worker's after)
-        depthOrder(D, sp.n, v.e, v.fwd, ord, SF, scratch);
+        depthOrder(D, n, v.e, v.fwd, ord, SF, scratch);
         const sb = buffer(D, GPUBufferUsage.STORAGE), ob = buffer(ord, GPUBufferUsage.STORAGE);
         // (the angle term, where the splats have one: else a stand-in, unread)
-        const hb = buffer(sp.H ? sp.H.subarray(0, HF * sp.n) : new Float32Array(4), GPUBufferUsage.STORAGE);
+        let angles = sp.H ? sp.H.subarray(0, HF * sp.n) : new Float32Array(4);
+        if (sp.H && n > sp.n) { angles = new Float32Array(HF * n); angles.set(sp.H); }
+        const hb = buffer(angles, GPUBufferUsage.STORAGE);
         if (G.splats) dropSplats(G.splats);
-        G.splats = { skey: key, sb, ob, hb, sh: !!sp.H, n: sp.n, D, ord, scratch, key: v.key, loss: sp.loss, sorter: null, busy: false, next: null, spare: null, bind: dev.createBindGroup({ layout: pipes.sLayout, entries: [{ binding: 0, resource: { buffer: sbuf } }, { binding: 1, resource: { buffer: sb } }, { binding: 2, resource: { buffer: ob } }, { binding: 3, resource: { buffer: hb } }] }) };
+        G.splats = { skey: key, sb, ob, hb, sh: !!sp.H, n, trained: sp.n, surface: sp.surface, D, ord, scratch, key: v.key, loss: sp.loss, sorter: null, busy: false, next: null, spare: null, bind: dev.createBindGroup({ layout: pipes.sLayout, entries: [{ binding: 0, resource: { buffer: sbuf } }, { binding: 1, resource: { buffer: sb } }, { binding: 2, resource: { buffer: ob } }, { binding: 3, resource: { buffer: hb } }] }) };
         G.splats.S = sp.S; G.splats.masks = {};
-        G.splats.alpha = new Float32Array(sp.n);
-        for (let i = 0; i < sp.n; i++) G.splats.alpha[i] = D[i * SF + 3];
+        G.splats.alpha = new Float32Array(n);
+        $('surfaceMode').value = 'accurate';
+        for (let i = 0; i < n; i++) G.splats.alpha[i] = D[i * SF + 3];
         applyTidy(G.splats);
         startSorter(G.splats);
         updateCard(); describe(); draw();
@@ -511,10 +519,31 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
    * skips them), the rest as they were.
    */
   function applyTidy(Z) {
-    if (!Z?.S || Z.tidied === tidy) return;
-    const hide = tidy ? (Z.masks[tidy] ||= tidySplats(Z.S, Z.n, tidy)) : null;
+    if (!Z?.S) return;
+    const mode = Z.surface ? $('surfaceMode').value : 'accurate';
+    if (Z.tidied === tidy && Z.mode === mode) return;
+    Z.mode = mode;
+    const hide = tidy ? (Z.masks[tidy] ||= tidySplats(Z.S, Z.trained, tidy)) : null;
     let k = 0;
-    for (let i = 0; i < Z.n; i++) { const h = hide ? hide[i] : 0; Z.D[i * SF + 3] = h ? 0 : Z.alpha[i]; k += h; }
+    for (let i = 0; i < Z.trained; i++) {
+      const o = i * SF, h = hide ? hide[i] : 0;
+      Z.D[o+3] = h ? 0 : Z.alpha[i]; k += h;
+      if (!Z.surface) continue;
+      if (mode === 'confidence') {
+        const f = Z.surface.confidence[i] / 255;
+        Z.D[o+12] = 1-f; Z.D[o+13] = 0.17+0.72*f; Z.D[o+14] = 0.08+0.88*f;
+      } else {
+        for (let j=12; j<=14; j++) Z.D[o+j] = Z.S[o+j];
+      }
+    }
+    for (let i=Z.trained; i<Z.n; i++) Z.D[i*SF+3] = mode === 'completion' ? Z.alpha[i] : 0;
+    if (Z.surface) {
+      const inferred = Z.n - Z.trained;
+      $('surfaceNote').textContent = mode === 'confidence' ? 'Orange = weak or unknown support. Cyan = stronger agreement across views. This is an estimate.'
+        : mode === 'completion' ? (inferred ? fmt(inferred) + ' inferred gap fills for viewing only. Excluded from PLY and flight planning.' : 'No small gaps met the fill checks.')
+        : 'Trained splats only. Choose Confidence to check coverage.';
+      $('surfaceMode').querySelector('[value="completion"]').disabled = !inferred;
+    }
     Z.hidden = k; Z.tidied = tidy;
     dev.queue.writeBuffer(Z.sb, 0, Z.D.buffer, Z.D.byteOffset, Z.n * SF * 4);
   }
@@ -533,6 +562,7 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
   const QHINT = {
     speedy: 'Speedy is the quickest: a few minutes on a computer',
     standard: 'Standard takes a few minutes on a computer',
+    surface: 'Surface refined uses Adaptive with extra checks for walls, roofs and haze. After training, use settings to see confidence and optional gap fills',
     adaptive: 'Adaptive adjusts splat size near edges and uses fewer steps than Fast fine. Phone scans also use LiDAR depth.',
     fastfine: 'Fast fine is sharper close up, and takes about twice as long as Standard',
     fine: 'Fine is sharper close up, and takes several times as long as Standard',
@@ -581,9 +611,12 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
   function describe() {
     if (!model) return;
     const m = model.mesh, P = model.points, Z = view.show === 'splats' ? G?.splats : null;
+    $('surfaceViews').hidden = !Z?.surface;
     let what;
     if (Z && model.scan?.file) what = `${model.scan.name}: ${fmt(Z.n)} splats`;
-    else if (Z) what = `${splatKeyName(Z.skey)}: ${fmt(Z.n)}`;
+    else if (Z) what = Z.mode === 'confidence' ? 'Confidence · orange low / cyan high'
+      : Z.mode === 'completion' ? `Visual completion · ${fmt(Z.n-Z.trained)} inferred`
+      : `${splatKeyName(Z.skey)}: ${fmt(Z.trained)}`;
     else if (view.show === 'points' || !m) what = P ? `${fmt(P.n)} ${model.scan?.file ? 'splat middles' : model.kind === 'scan' ? 'LiDAR points' : P.full ? '3D points' : P.dense ? 'dense points' : 'tie points'}` : '';
     else if (model.kind === 'file') what = `${getProject().splatFile?.name || '3D model'}: ${fmt(m.nt)} triangles`;
     else what = model.kind === 'full' ? `Full 3D: ${fmt(m.nt)} triangles` : `Height map${quickInstead ? ' (quick)' : model.fromModel ? ' from the full 3D model' : ''}: ${fmt(m.nt)} triangles, ${fmt(m.step * 100)} cm grid`;
@@ -734,7 +767,7 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
         if (v.key !== Z.key) sortSplats(Z, v);
       }
       const su = new Float32Array(36);
-      su.set(vp, 0); su.set(lookAt(e, V.target, [0, 0, 1]), 16); su.set([focal, w, h, Z.sh ? 1 : 0], 32);
+      su.set(vp, 0); su.set(lookAt(e, V.target, [0, 0, 1]), 16); su.set([focal, w, h, Z.sh && Z.mode !== 'confidence' ? 1 : 0], 32);
       dev.queue.writeBuffer(sbuf, 0, su);
       pass.setPipeline(pipes.splats);
       pass.setBindGroup(0, Z.bind);
@@ -967,6 +1000,9 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
   $('v3Close').addEventListener('click', () => close());
 
   // ---------------- the Edges setting ----------------
+  $('surfaceMode').addEventListener('change', () => {
+    if (G?.splats?.surface) { applyTidy(G.splats); describe(); draw(); }
+  });
   $('v3Tidy').value = String(tidy);
   $('v3Tidy').addEventListener('change', (e) => {
     tidy = +e.target.value;

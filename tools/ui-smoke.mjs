@@ -31,6 +31,7 @@ try {
     await page.waitForFunction(()=>!!window.__om);
     for (const id of ['splatQuality','v3MakeQuality','v3Splat']) {
       assert.equal(await page.locator('#'+id+' option[value="adaptive"]').count(),1);
+      assert.equal(await page.locator('#'+id+' option[value="surface"]').count(),1);
     }
     assert.equal(await page.locator('#splatQuality').inputValue(),'standard');
     assert.equal(await page.locator('#cardInput').isVisible(),true);

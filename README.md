@@ -402,6 +402,21 @@ not a surface, and nothing new is seen (the side no photo saw stays empty or blu
   photos, +0.5 dB in the photos' own views) and made no real difference on an even one. The test ran
   on a software GPU, where the work for each pixel is a large share of a step; on a real GPU the
   splats' share is bigger, so the time saved is likely more.
+- *Surface refined* is an experimental preset. Select Photoreal, open the settings,
+  choose this quality, close the settings and press Make splats. The source photos
+  or scan frames are required. Adaptive and Surface refined are saved separately.
+  The new preset fits local planes to the original cloud, checks up to 20 camera
+  views and adjusts thickness and position near supported planes twice during growth.
+  Each pass can recycle up to 2% of splats when faint points in front of a surface
+  conflict with three or more views spanning different directions. A missing or
+  occluded view alone never triggers this removal.
+  After training, use the View menu to compare Accurate (trained splats),
+  Confidence (orange for weak or unknown support, cyan for stronger agreement),
+  and Visual completion (small interpolated gaps, when available). Confidence
+  estimates agreement with the point cloud, not survey accuracy. The viewer can
+  show inferred samples between similar neighbours on a plane, up to 25 cm apart.
+  They are stored separately in the project and never used for planning or PLY export.
+  Check windows, vegetation and thin objects against the original images.
 - *Adaptive* is an optional preset in the 3D view and download options. It keeps the image
   resolution and splat limit of Fast fine, with 4,200 steps on desktop and 3,600 on a phone.
   For thinned point clouds it expands the two surface axes according to the sampling ratio,
