@@ -25,15 +25,13 @@ try {
   for (const viewport of [{width:390,height:844},{width:844,height:390},{width:1440,height:900}]) {
     const page = await browser.newPage({viewport, serviceWorkers:'block'});
     const errors=[];
+    await page.addInitScript(()=>localStorage.setItem('om.splatShorten','1'));
     page.on('pageerror',e=>errors.push(String(e)));
     await page.route(/arcgisonline|openstreetmap/,r=>r.abort());
     await page.goto('http://127.0.0.1:'+server.address().port);
     await page.waitForFunction(()=>!!window.__om);
-    for (const id of ['splatQuality','v3MakeQuality','v3Splat']) {
-      assert.equal(await page.locator('#'+id+' option[value="adaptive"]').count(),1);
-      assert.equal(await page.locator('#'+id+' option[value="surface"]').count(),1);
-    }
-    assert.equal(await page.locator('#splatQuality').inputValue(),'standard');
+    assert.equal(await page.locator('#splatQuality,#v3Splat,#v3MakeQuality,#splatShorten,#v3Shorten').count(),0);
+    assert.equal(await page.evaluate(()=>window.__om.project.splatShorten),false);
     assert.equal(await page.locator('#cardInput').isVisible(),true);
     assert.equal(await page.locator('[data-step="cardBuild"]').isDisabled(),true);
     for (const view of ['tools','map','split']) {

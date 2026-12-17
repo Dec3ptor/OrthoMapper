@@ -36,7 +36,7 @@ L.control.scale({ imperial: false, maxWidth: 160 }).addTo(map);
 
 // ---------------- state ----------------
 const logLines = [];
-const CRUMB = 'om.buildRunning', LOWMEM = 'om.lowMem', PROC = 'om.processing', PHOTOCAP = 'om.photoCap', SHORTEN = 'om.splatShorten'; // see crumbCheck
+const CRUMB = 'om.buildRunning', LOWMEM = 'om.lowMem', PROC = 'om.processing', PHOTOCAP = 'om.photoCap'; // see crumbCheck
 // shown in each build's log and in the report after a crash, to tell which version of the app ran
 const APP_VERSION = '2026-12-17-surface';
 let project = newProject();
@@ -55,7 +55,7 @@ function newProject() {
   if (localStorage.getItem(LOWMEM) === '1') p.setLowMemory(true);
   p.processing = localStorage.getItem(PROC) || 'auto';
   p.photoCap = +(localStorage.getItem(PHOTOCAP) || 0) || 0;
-  p.splatShorten = localStorage.getItem(SHORTEN) === '1';
+  p.splatShorten = false;
   $('workerCount').textContent = p.poolSize;
   return p;
 }
@@ -514,7 +514,7 @@ $('btnScan3d').addEventListener('click', () => { if (!busy && project.scan) view
 $('btnScanPly').addEventListener('click', async () => {
   if (busy || !project.scan) return;
   // (not made yet: the 3D view, where Photoreal offers to make them)
-  if (!splatMade(project, $('splatQuality').value)) { toast('Make the splats first: the 3D view opens on Photoreal, with Make splats.'); viewer3d.open(); return; }
+  if (!splatMade(project, activeQuality())) { toast('Make the splats first: the 3D view opens on Photoreal, with Make splats.'); viewer3d.open(); return; }
   setBusy(true);
   const st = $('scanStatus');
   try { st.textContent = await exportScanSplats((t) => { st.textContent = t; }); } catch (e) { report(e); st.textContent = ''; } finally { setBusy(false); }
@@ -525,7 +525,7 @@ $('scanFrames').addEventListener('change', (e) => {
 });
 /** The scan's splats as a .ply (metres, z up, from where the recording started). */
 async function exportScanSplats(say) {
-  const { S, n, H } = await splatModel(project, $('splatQuality').value, (what, f) => say(`${what}… ${Math.round(f * 100)}%`));
+  const { S, n, H } = await splatModel(project, activeQuality(), (what, f) => say(`${what}… ${Math.round(f * 100)}%`));
   const blob = writeSplatPLY(S, n, { H: H || null, comments: ['Gaussian splats from OrthoMapper (phone scan)', 'axes: metres, x and y level, z up, from where the scan started'] });
   X.download(blob, `${project.scan.name.replace(/[^\w.-]+/g, '_')}_gaussian_splats.ply`);
   return `Gaussian splats (.ply): ${fmt(n)} splats, ${fmt(blob.size / 1048576, 1)} MB. Metres, z up, from where the scan started.`;
@@ -1706,7 +1706,7 @@ async function runExport(kind, say) {
     msg = `3D model (${FORMAT3D[r.format]}${r.format === 'obj' ? ', zip' : ''}, ${r.kind === 'full' ? 'full 3D' : 'height map'}): ${fmt(r.nt)} triangles ${r.kind === 'full' ? 'from' : 'on'} a ${fmt(r.step * 100)} cm ${r.kind === 'full' ? 'voxel grid' : 'grid'}, ${fmt(r.size / 1048576, 1)} MB${r.tex ? `, texture ${fmt(r.tex[0])} × ${fmt(r.tex[1])} px` : ''}${r.base != null ? `, a closed solid on a base at ${fmt(r.base, 1)} m` : ''}. Coordinates: UTM zone ${r.zone}${r.south ? 'S' : 'N'} (EPSG:${r.epsg}) less ${r.offset[0]} E, ${r.offset[1]} N, noted in the file; ${r.abs ? 'heights in the height system of your control points' : 'heights relative to take-off'}.`;
   }
   if (kind === 'splats') {
-    const r = await X.exportSplats(project, { quality: $('splatQuality').value }, (what, f) => say(`${what}… ${Math.round(f * 100)}%`));
+    const r = await X.exportSplats(project, { quality: activeQuality() }, (what, f) => say(`${what}… ${Math.round(f * 100)}%`));
     msg = `Gaussian splats (.ply, for splat viewers and editors): ${fmt(r.n)} splats, ${fmt(r.size / 1048576, 1)} MB. Coordinates: UTM zone ${r.zone}${r.south ? 'S' : 'N'} (EPSG:${r.epsg}) less ${r.offset[0]} E, ${r.offset[1]} N, noted in the file, z up.`;
   }
   if (kind === 'tiles') { const r = await X.exportTiles(project); msg = `${fmt(r.count)} tiles, ${fmt(r.size / 1048576, 1)} MB.`; }
@@ -1727,38 +1727,36 @@ document.querySelectorAll('[data-export]').forEach((btn) => btn.addEventListener
 
 // the 3D model and point cloud choices, kept between visits
 const EXPORT3D = 'om.export3d';
-const KEPT3D = ['meshFormat', 'meshMethod', 'meshDetail', 'splatQuality', 'cloudFormat'];
+const KEPT3D = ['meshFormat', 'meshMethod', 'meshDetail', 'cloudFormat'];
 try { const o = JSON.parse(localStorage.getItem(EXPORT3D) || '{}'); for (const id of KEPT3D) if (o[id] && [...$(id).options].some((op) => op.value === o[id])) $(id).value = o[id]; } catch {}
 const save3d = () => { try { localStorage.setItem(EXPORT3D, JSON.stringify(Object.fromEntries(KEPT3D.map((id) => [id, $(id).value])))); } catch {} };
 for (const id of KEPT3D) $(id).addEventListener('change', save3d);
-// (needle-like splats shortened: a test, off unless chosen; see shortenSplats in splat.js)
-// (here by the downloads and in the 3D view, the same setting)
-const setShorten = (on) => {
-  project.splatShorten = on; $('splatShorten').checked = on;
-  try { localStorage.setItem(SHORTEN, on ? '1' : '0'); } catch { /* ignore */ }
-};
-$('splatShorten').checked = !!project.splatShorten;
-$('splatShorten').addEventListener('change', (e) => setShorten(e.target.checked));
+// Only reuse a legacy preset while its saved result is valid. Never train it.
+function activeQuality() {
+  if (project.savedQuality && splatMade(project, project.savedQuality, !!project.splatShorten)) return project.savedQuality;
+  project.splatShorten = false;
+  return 'adaptive';
+}
 
 // ---------------- 3D view ----------------
 viewer3d = initViewer3d({
   els: { root: $('view3d') }, getProject: () => project, fmt, report,
   detail: { get: () => $('meshDetail').value, set: (v) => { $('meshDetail').value = v; save3d(); } },
   method: { get: () => $('meshMethod').value, set: (v) => { $('meshMethod').value = v; save3d(); } },
-  splatQuality: { get: () => $('splatQuality').value, set: (v) => { $('splatQuality').value = v; save3d(); } },
-  splatShorten: { get: () => !!project.splatShorten, set: setShorten },
+  splatQuality: { get: activeQuality },
+  splatShorten: { get: () => !!project.splatShorten },
   onDownload: async (say, show) => {
     if (busy) return;
     if (project.splatFile?.kind === 'mesh') { X.download(project.splatFile.file, project.splatFile.name); return; }
     setBusy(true);
     // (Photoreal shown: its splats, the .ply with their place)
     if (show === 'splats' && !project.scan && !project.splatFile) {
-      if (!splatMade(project, $('splatQuality').value)) { setBusy(false); say('Make the splats first: Make splats in the card.'); return; }
+      if (!splatMade(project, activeQuality())) { setBusy(false); say('Make the splats first: Make splats in the card.'); return; }
       try { say(await runExport('splats', say)); } catch (e) { report(e); say(''); } finally { setBusy(false); }
       return;
     }
     // (a scan's splats only once made: making them is asked for in Photoreal, never by a download)
-    if (project.scan && !splatMade(project, $('splatQuality').value)) { setBusy(false); say('Make the splats first: Photoreal, then Make splats.'); return; }
+    if (project.scan && !splatMade(project, activeQuality())) { setBusy(false); say('Make the splats first: Photoreal, then Make splats.'); return; }
     if (project.splatFile) { try { const r = await X.exportSplats(project); say(`Splats as placed (.ply): ${fmt(r.n)}, ${fmt(r.size / 1048576, 1)} MB.`); } catch (e) { report(e); say(''); } finally { setBusy(false); } return; }
     try { say(project.scan ? await exportScanSplats(say) : await runExport('mesh', say)); } catch (e) { report(e); say(''); } finally { setBusy(false); }
   },
@@ -1769,7 +1767,7 @@ $('btn3d').addEventListener('click', () => { if (busy) return; if (!project.map)
 async function replayFlight(mine = 'model') {
   const { replayProject } = await import('./mission/replayproject.js');
   const { splatKey } = await import('./model3d.js');
-  await replayProject(project, { toast, mine, splat: splatKey($('splatQuality').value, project.splatShorten ? 1 : 0) });
+  await replayProject(project, { toast, mine, splat: splatKeyOf(activeQuality(), project.splatShorten ? 1 : 0) });
 }
 $('btnFlight').addEventListener('click', () => { if (!project.ds) { toast('Load photos first.'); return; } replayFlight('model'); });
 $('v3Flight').addEventListener('click', () => {
@@ -1797,7 +1795,7 @@ function photosHere(what) {
 function projectUI() {
   return {
     app: APP_VERSION, preset, mapOpts: mapOpts(), zoom: $('zoomSel').value,
-    export3d: Object.fromEntries(KEPT3D.map((id) => [id, $(id).value])), shorten: !!project.splatShorten,
+    export3d: { ...Object.fromEntries(KEPT3D.map((id) => [id, $(id).value])), splatQuality: activeQuality() }, shorten: !!project.splatShorten,
     view3d: viewer3d?.state() || null,
   };
 }
@@ -1814,7 +1812,11 @@ function applyProjectUI(ui) {
   }
   for (const id of KEPT3D) { const v = ui.export3d?.[id]; if (v && [...$(id).options].some((op) => op.value === v)) $(id).value = v; }
   save3d();
-  if (typeof ui.shorten === 'boolean') setShorten(ui.shorten);
+  const saved = project.cache3d?.splats || {};
+  const preferred = splatKeyOf(ui.export3d?.splatQuality, ui.shorten);
+  const key = saved.adaptive ? 'adaptive' : saved[preferred] ? preferred : Object.keys(saved)[0];
+  project.savedQuality = key?.split('+')[0];
+  project.splatShorten = !!key?.endsWith('+short');
 }
 /** Ask where to save first (while the click still counts), then make the file. */
 async function pickSaveTarget(name) {
@@ -1994,7 +1996,7 @@ function setTab(tab) {
     if (workspace.dataset.view === 'tools') setView('split');
     areaDraw?.close();
     map.removeLayer(procLayers);
-    if (!planner) planner = initPlanner(map, L, { toast, getProject: () => project, log: addLog, splatKey: () => { const c = project?.cache3d?.splats; if (!c) return null; const k = splatKeyOf($('splatQuality').value, project.splatShorten ? 1 : 0); return c[k] ? k : null; } });
+    if (!planner) planner = initPlanner(map, L, { toast, getProject: () => project, log: addLog, splatKey: () => { const c = project?.cache3d?.splats; if (!c) return null; const k = splatKeyOf(activeQuality(), project.splatShorten ? 1 : 0); return c[k] ? k : null; } });
     planner.show();
   } else {
     planner?.hide();

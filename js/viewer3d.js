@@ -207,7 +207,7 @@ function mul(a, b) {
  * project; detail: { get(), set(v) } the shared mesh detail setting; onDownload(): the 3D model
  * download (the panel's format and detail).
  */
-export function initViewer3d({ els, getProject, detail, method, splatQuality = { get: () => 'standard', set() {} }, splatShorten = { get: () => false, set() {} }, onDownload, onSave, report, fmt }) {
+export function initViewer3d({ els, getProject, detail, method, splatQuality = { get: () => 'adaptive', set() {} }, splatShorten = { get: () => false, set() {} }, onDownload, onSave, report, fmt }) {
   const $ = (id) => els.root.querySelector('#' + id);
   const canvas = $('v3Canvas'), status = $('v3Status'), msg = $('v3Msg');
   // the copy-mode canvas, under the WebGPU one (which still takes the touches)
@@ -547,33 +547,12 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
     Z.hidden = k; Z.tidied = tidy;
     dev.queue.writeBuffer(Z.sb, 0, Z.D.buffer, Z.D.byteOffset, Z.n * SF * 4);
   }
-  /** Going to Photoreal: where the quality chosen is not made but another is, that one. */
-  function preferMade() {
-    const project = getProject(), short = splatShorten.get(), q = splatQuality.get();
-    const run = splatTraining(project);
-    if (splatMade(project, q, short) || (run && run.quality === q)) return;
-    for (const [k, sh] of [...Object.keys(SPLATS).map((k) => [k, short]), ...Object.keys(SPLATS).map((k) => [k, !short])]) {
-      if (splatMade(project, k, sh)) { splatQuality.set(k); splatShorten.set(sh); syncSplatInputs(); return; }
-    }
-  }
-  function syncSplatInputs() { $('v3Splat').value = splatQuality.get(); $('v3MakeQuality').value = splatQuality.get(); $('v3Shorten').checked = splatShorten.get(); }
-
-  // ---------------- the card: what is not made yet, or how far it has got ----------------
-  const QHINT = {
-    speedy: 'Speedy is the quickest: a few minutes on a computer',
-    standard: 'Standard takes a few minutes on a computer',
-    surface: 'Surface refined uses Adaptive with extra checks for walls, roofs and haze. After training, use settings to see confidence and optional gap fills',
-    adaptive: 'Adaptive adjusts splat size near edges and uses fewer steps than Fast fine. Phone scans also use LiDAR depth.',
-    fastfine: 'Fast fine is sharper close up, and takes about twice as long as Standard',
-    fine: 'Fine is sharper close up, and takes several times as long as Standard',
-    finest: 'Finest is the sharpest and the slowest: it can take an hour or more',
-  };
   setInterval(() => { if (open && making && !$('v3Make').hidden && $('v3Make').dataset.mode === 'progress') updateCard(); }, 1000);
   let progressHidden = false; // (the card's ✕ while something is made: the status line says how far)
   function updateCard() {
     const card = $('v3Make');
     if (!open || !model) { card.hidden = true; return; }
-    const project = getProject(), q = splatQuality.get(), short = splatShorten.get(), shown = G?.splats, isS = view.show === 'splats', scan = model.kind === 'scan';
+    const project = getProject(), shown = G?.splats, isS = view.show === 'splats', scan = model.kind === 'scan';
     let mode = null;
     if (making && (making.what === 'full' ? !isS : isS)) mode = progressHidden ? null : 'progress';
     else if (isS && shown?.skey !== wantKey() && !splatDismissed) mode = 'splats';
@@ -581,7 +560,7 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
     card.hidden = !mode;
     describe();
     if (!mode) return;
-    for (const [id, on] of [['v3MakeProg', mode === 'progress'], ['v3MakeCancel', mode === 'progress'], ['v3MakeGo', mode !== 'progress'], ['v3MakeAlt', mode !== 'progress'], ['v3MakeQ', mode === 'splats']]) $(id).hidden = !on;
+    for (const [id, on] of [['v3MakeProg', mode === 'progress'], ['v3MakeCancel', mode === 'progress'], ['v3MakeGo', mode !== 'progress'], ['v3MakeAlt', mode !== 'progress']]) $(id).hidden = !on;
     card.dataset.mode = mode;
     if (mode === 'progress') {
       $('v3MakeTitle').textContent = `Making the ${making.label}`;
@@ -594,10 +573,9 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
     }
     if (mode === 'splats') {
       const other = shown ? splatKeyName(shown.skey) : null;
-      $('v3MakeTitle').textContent = `Photoreal: ${splatKeyName(wantKey()).toLowerCase()}`;
-      $('v3MakeQuality').value = q;
-      $('v3MakeText').textContent = `Not made yet. ${QHINT[q] || ''}${project.mobile ? ', much longer on a phone (keep the screen on)' : ''}. ${other ? `Showing the ${other.toLowerCase()} until then.` : `Showing the ${scan ? 'LiDAR points' : 'surface'} until then.`}`;
-      $('v3MakeGo').textContent = shown ? 'Make ' + SPLATS[q].label + ' splats' : 'Make splats';
+      $('v3MakeTitle').textContent = 'Photoreal';
+      $('v3MakeText').textContent = 'Make splats from your ' + (scan ? 'scan' : 'photos') + ' using Adaptive.' + (project.mobile ? ' Keep the app open while it runs.' : '');
+      $('v3MakeGo').textContent = 'Make splats';
       $('v3MakeAlt').textContent = other ? `Keep ${other.replace(/ splats/, '').toLowerCase()}` : 'Not now';
       return;
     }
@@ -956,10 +934,7 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
     const mode = $('v3Make').dataset.mode, shown = G?.splats;
     if (mode === 'progress') progressHidden = true;
     else if (mode === 'full') fullDismissed = true;
-    else if (mode === 'splats' && shown) {
-      // (keep the ones shown: the settings back to them)
-      const [q, sh] = shown.skey.split('+');
-      splatQuality.set(q); splatShorten.set(!!sh); syncSplatInputs();
+    else if (mode === 'splats' && shown) { splatDismissed = true;
     } else if (mode === 'splats') { splatDismissed = true; setShow(base()); if (view.show === 'points') loadPoints(); }
     updateCard(); describe(); draw();
   };
@@ -973,22 +948,9 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
     if (what === 'full') { fullWanted = false; fullDismissed = true; if (open && dev) load(); }
     updateCard(); describe();
   });
-  $('v3MakeQuality').addEventListener('change', (e) => { splatQuality.set(e.target.value); syncSplatInputs(); loadSplats(); updateCard(); draw(); });
   $('v3Colour').addEventListener('change', (e) => { view.colour = e.target.value; draw(); });
   $('v3Exag').addEventListener('input', (e) => { view.exag = +e.target.value; $('v3ExagVal').textContent = `×${view.exag}`; draw(); });
   $('v3Detail').addEventListener('change', (e) => { detail.set(e.target.value); fullWanted = false; fullDismissed = false; if (open && dev) load(); });
-  // (another quality, or needles shortened or not: the ones made for it at once; else the card
-  // offers to make them, the ones shown staying meanwhile)
-  const splatsAgain = () => {
-    syncSplatInputs(); splatDismissed = false;
-    // The settings panel hides the Make card. Reveal it immediately for
-    // a new preset while keeping the last completed model on screen.
-    if (!splatMade(getProject(), splatQuality.get(), splatShorten.get())) showOpts(false);
-    if (open && dev && view.show === 'splats' && model && G) loadSplats();
-    updateCard(); describe(); draw();
-  };
-  $('v3Splat').addEventListener('change', (e) => { splatQuality.set(e.target.value); splatsAgain(); });
-  $('v3Shorten').addEventListener('change', (e) => { splatShorten.set(e.target.checked); splatsAgain(); });
   $('v3Method').addEventListener('change', (e) => {
     method.set(e.target.value); fullWanted = false; fullDismissed = false;
     const p = getProject(), many = !!p?.recon?.dense || resolveMethod(p, e.target.value) === 'full';
@@ -1259,7 +1221,6 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
       const any = Object.keys(SPLATS).some((q) => splatMade(project, q, false) || splatMade(project, q, true));
       if (!any && !splatTraining(project)) setShow('mesh');
     }
-    if (view.show === 'splats' && st) preferMade();
     setShow(view.show);
     splatDismissed = false;
     showOpts(false);
@@ -1270,7 +1231,6 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
     $('v3Close').focus({ preventScroll: true });
     showMsg('');
     $('v3Detail').value = detail.get();
-    syncSplatInputs();
     const sp = scan || view.show === 'splats';
     $('v3DownloadText').textContent = sp ? 'Download splats' : meshFile ? 'Download file' : 'Download 3D model';
     $('v3Download').title = sp ? 'Download the splats (.ply)' : meshFile ? 'The model file as it was opened' : 'Download the 3D model (the format chosen with the downloads)';

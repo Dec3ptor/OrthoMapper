@@ -91,7 +91,7 @@
           <button id="btnScanPly" class="btn" title="The splats as a .ply file, for splat viewers and editors (trained first if need be)">Download splats <small>.ply</small></button>
         </div>
         <label class="field" title="How many of the video's frames the splats learn from: more is slower, and sharper where the camera went close">Frames to use <select id="scanFrames"><option value="80">80 (quicker)</option><option value="150" selected>150</option><option value="250">250</option><option value="400">400 (slow)</option></select></label>
-        <p class="muted small">The quality is chosen in the 3D view (Splats). Changing the frames reads the scan again. The phone's own camera positions are used as they are, and the splats start from its LiDAR points.</p>
+        <p class="muted small">Choose Photoreal in the 3D view to make splats. Changing the frames reads the scan again. The phone's own camera positions are used as they are, and the splats start from its LiDAR points.</p>
         <p id="scanStatus" class="small" role="status"></p>
       </div>
 
@@ -266,18 +266,6 @@
               <option value="high">High (3 million)</option>
             </select>
           </label>
-          <label class="field">Gaussian splats quality
-            <select id="splatQuality">
-              <option value="speedy">Speedy: far fewer splats, quickest, less fine detail</option>
-              <option value="standard" selected>Standard: soft close up</option>
-              <option value="surface">Surface refined: reduce haze on flat surfaces</option>
-              <option value="adaptive">Adaptive: edge-aware detail, fewer training steps</option>
-              <option value="fastfine">Fast fine: as sharp as Fine in about two thirds of the time, lighter to view</option>
-              <option value="fine">Fine: sharper close up, about 5 times as long</option>
-              <option value="finest">Finest: sharpest, 10 to 20 times as long</option>
-            </select>
-          </label>
-          <label class="check"><input type="checkbox" id="splatShorten"> Shorten needle-like splats (a test: a little clearer from low angles and close up, a little softer from where the photos were taken)</label>
           <label class="field">Point cloud format
             <select id="cloudFormat">
               <option value="las">LAS: GIS, CloudCompare</option>
@@ -550,7 +538,6 @@
   <div id="v3Make" class="v3-make" hidden role="region" aria-live="polite">
     <div class="v3-make-head"><b id="v3MakeTitle"></b><button id="v3MakeClose" class="v3-make-x" aria-label="Not now" title="Not now">✕</button></div>
     <p id="v3MakeText" class="small"></p>
-    <label id="v3MakeQ" class="v3-make-q">Quality <select id="v3MakeQuality"><option value="speedy">Speedy: quickest</option><option value="standard">Standard</option><option value="adaptive">Adaptive</option><option value="surface">Surface refined</option><option value="fastfine">Fast fine: sharper</option><option value="fine">Fine: sharper, slow</option><option value="finest">Finest: slowest</option></select></label>
     <div id="v3MakeProg" class="v3-make-prog" hidden><div class="v3-make-bar"><i id="v3MakeFill"></i></div><span id="v3MakePct" class="small"></span></div>
     <div class="v3-make-btns"><button id="v3MakeGo" class="btn primary"></button><button id="v3MakeAlt" class="btn"></button><button id="v3MakeCancel" class="btn" hidden>Cancel</button></div>
   </div>
@@ -560,7 +547,6 @@
     <label data-for="mesh">Height <input type="range" id="v3Exag" min="1" max="5" step="0.5" value="1"> <span id="v3ExagVal">×1</span></label>
     <label data-for="mesh points" data-map>Model <select id="v3Method"><option value="auto">Auto</option><option value="height">Height map (quick)</option><option value="full">Full 3D (walls; slow the first time)</option></select></label>
     <label data-for="mesh points" data-map>Detail <select id="v3Detail"><option value="low">Low</option><option value="medium">Medium</option><option value="high">High</option></select></label>
-    <label data-for="splats" title="Photoreal: Gaussian splats' quality (finer: sharper close up, but slower to make). One not made yet is offered to make, never made by itself.">Quality <select id="v3Splat"><option value="speedy">Speedy</option><option value="standard">Standard</option><option value="adaptive">Adaptive</option><option value="surface">Surface refined</option><option value="fastfine">Fast fine</option><option value="fine">Fine</option><option value="finest">Finest</option></select></label>
     <div data-for="splats" id="surfaceViews" hidden>
       <label>View <select id="surfaceMode">
         <option value="accurate">Accurate</option>
@@ -570,7 +556,6 @@
       <span id="surfaceNote" aria-live="polite"></span>
     </div>
     <label data-for="splats" title="Hide the splats that are plainly wrong: the huge or stretched ones and the thin haze round the edge of the site (only hidden: the file keeps them)">Edges <select id="v3Tidy"><option value="0">Show all</option><option value="1">Tidy</option><option value="2">Tidy more</option></select></label>
-    <label data-for="splats" title="Photoreal: shorten needle-like splats while training (a test: a little clearer from low angles and close up, a little softer from where the photos were taken). Kept apart from the others: changing it offers to make that kind if it is not made yet."><input type="checkbox" id="v3Shorten"> Shorten needles</label>
     <div class="row wrap" data-for="mesh points splats"><button id="v3Top" class="btn small">View from above</button><button id="v3Save" class="btn small" title="The whole project, with the 3D models, splats and this view, to open again later">Save project</button></div>
   </div>
   <!-- making a video of a move round the model (js/video.js) -->
