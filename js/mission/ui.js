@@ -69,6 +69,7 @@ export function initPlanner(map, L, { toast }) {
   map.on('click', onMapClick);
   $('mDraw').addEventListener('click', () => {
     drawing = !drawing;
+    $('mDraw').setAttribute('aria-pressed', String(drawing));
     $('mDraw').textContent = drawing ? 'Finish drawing' : 'Draw area';
     $('mDraw').classList.toggle('primary', !drawing);
     map.getContainer().style.cursor = drawing ? 'crosshair' : '';
