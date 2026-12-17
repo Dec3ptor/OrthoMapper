@@ -153,11 +153,11 @@ h2 { font-size:17px; letter-spacing:-.015em; gap:9px; }
 .btn.primary:hover { background:#05685f; }
 .btn:disabled { opacity:.55; }
 label.btn { position:relative; }
-label.btn input[type=file][hidden] { display:block !important; position:absolute; width:1px; height:1px; opacity:0; overflow:hidden; clip-path:inset(50%); }
+label.btn input[type=file] { display:block !important; position:absolute; width:1px; height:1px; opacity:0; overflow:hidden; clip-path:inset(50%); }
 #drop { background:#f6faf9; border-color:#b0c9c5; padding:18px 12px; }
 #drop p { font-size:13px; color:var(--ink2); }
 #drop b { display:inline-block; font-size:16px; color:var(--ink); margin-bottom:5px; }
-#drop .row { flex-direction:row-reverse; }
+#drop .row { flex-direction:row; }
 #inputActions .primary, #btnBuild { flex:1; }
 .seg { border:0; gap:4px; background:var(--panel); padding:4px; border-radius:12px; }
 .seg button { min-height:44px; border:0!important; border-radius:8px; font-size:13px; }
@@ -197,9 +197,9 @@ details > summary { min-height:44px; padding:10px 0; margin:0; }
   .brand { font-size:16px; gap:6px; }
   .brand img { width:24px; height:24px; }
   .tabs { grid-column:1/-1; grid-row:2; width:100%; }
-  .tabs button { flex:1; min-height:40px; font-size:14px; padding:6px; }
+  .tabs button { flex:1; min-height:44px; font-size:14px; padding:6px; }
   .view-switch { grid-row:1; grid-column:2; gap:2px; }
-  .view-switch button { min-height:36px; padding:5px 9px; font-size:12px; }
+  .view-switch button { min-height:44px; padding:5px 9px; font-size:12px; }
   main { flex-direction:column-reverse; }
   #side { width:100%; flex:1 1 58%; border:0; border-top:1px solid var(--line); padding:12px max(12px,env(safe-area-inset-right)) calc(16px + env(safe-area-inset-bottom)) max(12px,env(safe-area-inset-left)); scrollbar-gutter:auto; }
   .map-workspace { flex:1 1 42%; }
@@ -232,3 +232,5 @@ details > summary { min-height:44px; padding:10px 0; margin:0; }
 
 .photo-focus { display:block; width:100%; min-height:32px; background:transparent; border:0; padding:0; font-size:11px; text-align:left; white-space:normal; overflow-wrap:anywhere; }
 .photo-flags { font-size:11px; line-height:1.35; color:var(--ink2); padding:0 6px 7px; overflow-wrap:anywhere; }
+
+main[data-view="split"] .map-workspace { display:flex; }
