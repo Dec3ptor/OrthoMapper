@@ -379,6 +379,8 @@ export const SPLATS = {
   speedy: { label: 'Speedy', side: 1280, steps: 3000, maxN: 7.5e5, prune: true, phone: { side: 960, steps: 3000, maxN: 3e5 } },
   standard: { label: 'Standard', side: 1280, steps: 3000, maxN: 7.5e5, phone: { side: 960, steps: 3000, maxN: 3e5 } },
   fine: { label: 'Fine', side: 2000, steps: 7000, maxN: 2e6, phone: { side: 1440, steps: 6000, maxN: 5e5 } },
+  // Adaptive retains Fast fine's image dimensions and splat budget.
+  adaptive: { label: 'Adaptive', adaptive: true, side: 2000, steps: 4200, maxN: 1.5e6, init: 0.6, errGrow: true, phone: { side: 1440, steps: 3600, maxN: 3.75e5 } },
   fastfine: { label: 'Fast fine', side: 2000, steps: 4900, maxN: 1.5e6, init: 0.6, errGrow: true, phone: { side: 1440, steps: 4200, maxN: 3.75e5 } },
   finest: { label: 'Finest', side: 2800, steps: 12000, maxN: 3.5e6, phone: { side: 1800, steps: 10000, maxN: 8e5 } },
 };
@@ -470,8 +472,13 @@ async function trainModel(project, quality, onProgress) {
   // the first splats: an even share of the points (a third of the most; Fast fine starts denser,
   // as EDGS: most of the scene in place from the first step, less left to grow)
   const first = Math.min(cloud.n, Math.floor(maxN * (Q.init || 1 / 3))), init = shareOf(cloud, first);
-  const step = cloud.n / init.n, rgb = new Uint8Array(3 * init.n);
-  for (let k = 0; k < init.n; k++) rgb.set(cloud.rgb.subarray(3 * Math.floor(k * step), 3 * Math.floor(k * step) + 3), 3 * k);
+  const rgb = new Uint8Array(3 * init.n);
+  for (let k = 0; k < init.n; k++) {
+    // Match shareOf's exact index, including rounding at integer boundaries.
+    const i = Math.floor((k * cloud.n) / init.n);
+    rgb.set(cloud.rgb.subarray(3 * i, 3 * i + 3), 3 * k);
+  }
+  init.sampleRatio = cloud.n / init.n;
   init.rgb = rgb; init.spacing = cloud.spacing;
   onProgress('Training the Gaussian splats', 0);
   const t0 = performance.now();
@@ -481,7 +488,7 @@ async function trainModel(project, quality, onProgress) {
   const awake = stayAwake();
   let res;
   try {
-    res = await project.pool.run('splat', { views, pts: init, init, side, steps, maxN, extent, box, budget, prune: !!Q.prune, errGrow: !!Q.errGrow, depth: project.splatDepth ?? Q.depth ?? 0, sh: !!(project.splatSH ?? Q.sh), crop: project.splatCrop !== false, shorten: project.splatShorten === true ? SHORTEN : project.splatShorten || null }, [], frac((p) => onProgress(`Training the Gaussian splats (${Q.label.toLowerCase()})`, p)), mem);
+    res = await project.pool.run('splat', { views, pts: init, init, side, steps, maxN, extent, box, budget, adaptive: !!Q.adaptive, prune: !!Q.prune, errGrow: !!Q.errGrow, depth: project.splatDepth ?? (scan && Q.adaptive ? 0.25 : Q.depth ?? 0), sh: !!(project.splatSH ?? Q.sh), crop: project.splatCrop !== false, shorten: project.splatShorten === true ? SHORTEN : project.splatShorten || null }, [], frac((p) => onProgress(`Training the Gaussian splats (${Q.label.toLowerCase()})`, p)), mem);
   } finally { awake(); }
   project.log?.(`Gaussian splats (${Q.label.toLowerCase()}): ${res.n.toLocaleString('en-GB')} from ${ims.length} photos at ${res.side || side} px${res.cropGain > 1.05 ? ` (cropped to the area: ${res.cropGain.toFixed(1)} times the detail of whole photos)` : ''}, ${steps} steps, mean difference ${(res.loss * 100).toFixed(1)}%, in ${((performance.now() - t0) / 1000).toFixed(0)} s${res.note ? ` (${res.note})` : res.backward === 'reduce' ? ' (by the slower way: this GPU refused the quicker one)' : ''}.`);
   const tt = timingText(res.timing);

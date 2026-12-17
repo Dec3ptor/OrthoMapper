@@ -29,6 +29,10 @@ try {
     await page.route(/arcgisonline|openstreetmap/,r=>r.abort());
     await page.goto('http://127.0.0.1:'+server.address().port);
     await page.waitForFunction(()=>!!window.__om);
+    for (const id of ['splatQuality','v3MakeQuality','v3Splat']) {
+      assert.equal(await page.locator('#'+id+' option[value="adaptive"]').count(),1);
+    }
+    assert.equal(await page.locator('#splatQuality').inputValue(),'standard');
     assert.equal(await page.locator('#cardInput').isVisible(),true);
     assert.equal(await page.locator('[data-step="cardBuild"]').isDisabled(),true);
     for (const view of ['tools','map','split']) {

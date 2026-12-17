@@ -402,6 +402,19 @@ not a surface, and nothing new is seen (the side no photo saw stays empty or blu
   photos, +0.5 dB in the photos' own views) and made no real difference on an even one. The test ran
   on a software GPU, where the work for each pixel is a large share of a step; on a real GPU the
   splats' share is bigger, so the time saved is likely more.
+- *Adaptive* is an optional preset in the 3D view and download options. It keeps the image
+  resolution and splat limit of Fast fine, with 4,200 steps on desktop and 3,600 on a phone.
+  For thinned point clouds it expands the two surface axes according to the sampling ratio,
+  limiting expansion across sharp changes in colour or depth. It gives less weight to errors
+  seen only a few times, and adjusts both copies' opacity when cloning a small splat.
+  The first 35% of training uses progressively tighter limits on which faint contributions
+  can be omitted from the tile lists. The rest uses the full footprint. A strong edge or a
+  sparse scan can still need more steps. Compare with Fast fine from a viewpoint between
+  the source photos. Each preset is cached separately.
+- All presets select the growth cutoff without sorting the whole array. At the splat limit
+  the GPU checks for possible deletions before copying the model to the CPU. Unchanged
+  passes can stay on the GPU between recovery checkpoints. The processing log counts these
+  passes. Large models can still take considerable memory when points grow or are removed.
 - Coarse to fine (as DashGaussian): for the first tenth of the steps the photos are used 4 times
   smaller, then twice smaller till 35% of the way, then whole (never under 320 px across; the GPU
   makes the smaller photo). The early steps learn the broad shapes and colours, which need no fine
@@ -428,13 +441,14 @@ not a surface, and nothing new is seen (the side no photo saw stays empty or blu
   0.9 dB in views like the photos'). It needs each splat's sampling, which the app keeps with the
   splats it trains (and in saved projects and scenes) but a `.ply` has no place for: splats opened
   from a `.ply` are drawn as trained.
-- Tried and left off (in the code, not used by any quality yet): a depth guide and colour by angle.
+- Adaptive uses a depth guide only for phone scans with suitable LiDAR points.
+  Photo-only projects leave it off. Colour by angle remains off for training.
   The depth guide compares, block by block of each photo, the splats' depth with the surface the
   points show (only where the points are sure of one, and only fading splats, never moving them).
   On the test scenes it changed views between the photos by −0.17 to +0.11 dB, a little better
   where the points lay on plain ground and a little worse where they lay in busy, bumpy detail
-  (there the points' mean depth is not what the photos see first), so it does not earn its place;
-  a check that the points lie on a plane (keeping it off grass and hedges) is in but not yet
+  (there the points' mean depth is not what the photos see first), so the guide is limited to phone scans.
+  A check that the points lie on a plane (keeping it off grass and hedges) is in but not yet
   measured. Colour by angle (degree-1 spherical harmonics, as the original paper's first band) made
   a scene with shiny surfaces 0.3 dB better between the photos, but a plain scene 0.6 dB worse
   from a much lower angle: a drone's photos all look down at about the same angle, so that part of

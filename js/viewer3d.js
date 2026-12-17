@@ -533,6 +533,7 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
   const QHINT = {
     speedy: 'Speedy is the quickest: a few minutes on a computer',
     standard: 'Standard takes a few minutes on a computer',
+    adaptive: 'Adaptive adjusts splat size near edges and uses fewer steps than Fast fine. Phone scans also use LiDAR depth.',
     fastfine: 'Fast fine is sharper close up, and takes about twice as long as Standard',
     fine: 'Fine is sharper close up, and takes several times as long as Standard',
     finest: 'Finest is the sharpest and the slowest: it can take an hour or more',

@@ -610,6 +610,68 @@ export function initSplats(cloud, maxN) {
   return { S, n };
 }
 
+// After thinning a surface, the typical distance between samples grows roughly
+// with the square root of the area per retained point. Expand tangent axes only.
+// Limit expansion across colour edges, creases and layers at different heights.
+// Bounded hash chains keep memory linear even for very dense or repeated points.
+export function adaptFootprints(S, n, spacing, ratio) {
+  if (!(spacing > 0 && ratio > 1 && n > 1)) return;
+  const radius = spacing * Math.min(3, Math.sqrt(ratio)), cell = 1.5 * radius;
+  const mask = (1 << Math.ceil(Math.log2(n))) - 1;
+  const head = new Int32Array(mask + 1), next = new Int32Array(n);
+  const hash = (x, y, z) => (Math.imul(x, 73856093) ^ Math.imul(y, 19349663) ^ Math.imul(z, 83492791)) & mask;
+  const grid = (x) => Math.floor(x / cell);
+  for (let i = 0; i < n; i++) {
+    const o = i * SF, h = hash(grid(S[o]), grid(S[o + 1]), grid(S[o + 2]));
+    next[i] = head[h]; head[h] = i + 1;
+  }
+  const R = new Float64Array(9);
+  for (let i = 0; i < n; i++) {
+    const o = i * SF, x = S[o], y = S[o + 1], z = S[o + 2];
+    const a = grid(x), b = grid(y), c = grid(z);
+    quatRot(S[o+8], S[o+9], S[o+10], S[o+11], R);
+    let sx = radius, sy = radius;
+    for (let u = a-1; u <= a+1; u++) for (let v = b-1; v <= b+1; v++) for (let w = c-1; w <= c+1; w++) {
+      let budget = 16;
+      for (let j = head[hash(u,v,w)]-1; j >= 0 && budget--; j = next[j]-1) {
+        if (j === i) continue;
+        const p = j * SF, dx = S[p]-x, dy = S[p+1]-y, dz = S[p+2]-z;
+        const d2 = dx*dx + dy*dy + dz*dz;
+        if (d2 > cell*cell || d2 < 1e-16) continue;
+        const normal = dx*R[2] + dy*R[5] + dz*R[8];
+        const contrast = Math.max(Math.abs(S[p+12]-S[o+12]), Math.abs(S[p+13]-S[o+13]), Math.abs(S[p+14]-S[o+14]));
+        if (contrast < 0.18 && normal*normal < 0.12*d2) continue;
+        const tx = dx*R[0] + dy*R[3] + dz*R[6], ty = dx*R[1] + dy*R[4] + dz*R[7];
+        const limit = Math.max(spacing, 0.42*Math.sqrt(d2));
+        if (tx*tx >= 0.25*d2) sx = Math.min(sx, limit);
+        if (ty*ty >= 0.25*d2) sy = Math.min(sy, limit);
+      }
+    }
+    S[o+4] = Math.log(sx); S[o+5] = Math.log(sy);
+  }
+}
+
+// Only the cutoff is needed. Partition equal values together so tied scores
+// use the same threshold as a full sort. Bound work on adversarial inputs.
+function rankValue(a, k) {
+  let lo = 0, hi = a.length - 1;
+  for (let round = 0; lo < hi; round++) {
+    if (round === 32 || hi - lo < 32) { a.subarray(lo, hi + 1).sort(); break; }
+    const pivot = a[(lo + hi) >>> 1];
+    let l = lo, r = hi, i = lo;
+    while (i <= r) {
+      const x = a[i];
+      if (x < pivot) { a[i++] = a[l]; a[l++] = x; }
+      else if (x > pivot) { a[i] = a[r]; a[r--] = x; }
+      else i++;
+    }
+    if (k < l) hi = l - 1;
+    else if (k > r) lo = r + 1;
+    else return pivot;
+  }
+  return a[k];
+}
+
 /**
  * Speedy-Splat's pruning: which splats go (a Uint8Array, 1 for each), the `frac` of the n with the
  * lowest scores (ties broken by index).
@@ -617,7 +679,7 @@ export function initSplats(cloud, maxN) {
 export function pruneLowest(score, n, frac) {
   const drop = new Uint8Array(n), k = Math.min(n, Math.max(0, Math.floor(frac * n)));
   if (!k) return drop;
-  const sorted = Float64Array.from(score.subarray(0, n)).sort(), thr = sorted[k - 1];
+  const thr = rankValue(Float64Array.from(score.subarray(0, n)), k - 1);
   let left = k;
   for (let i = 0; i < n && left; i++) if (score[i] < thr) { drop[i] = 1; left--; }
   for (let i = 0; i < n && left; i++) if (score[i] === thr) { drop[i] = 1; left--; }
@@ -632,17 +694,17 @@ export function pruneLowest(score, n, frac) {
  * or marked in drop (pruneLowest's) go. A is the Adam state (SF·2 per splat: means and squares),
  * kept with each splat (new ones start at 0). Returns { S, A, n, cloned, split, pruned }.
  */
-export function densify(S, A, n, grad, { grow, small, big, minOpacity = 0.005, minGrad = 0, box = null, maxN = Infinity, rnd = Math.random, drop = null, H = null, HA = null } = {}) {
-  // (typed arrays throughout: a million splats grow in a fraction of a second)
-  let cnt = 0;
-  for (let i = 0; i < n; i++) if (grad[i] > minGrad) cnt++;
-  const g = new Float64Array(cnt);
-  for (let i = 0, k = 0; i < n; i++) if (grad[i] > minGrad) g[k++] = grad[i];
-  g.sort();
-  // the `room` most pulled at (over minGrad; room left by those dropped counted)
+export function densify(S, A, n, grad, { grow, small, big, minOpacity = 0.005, minGrad = 0, box = null, maxN = Infinity, rnd = Math.random, correctOpacity = false, drop = null, H = null, HA = null } = {}) {
   let dropped = 0;
   if (drop) for (let i = 0; i < n; i++) dropped += drop[i];
-  const room = Math.max(0, Math.min(grow, maxN - n + dropped)), thr = !room ? Infinity : room >= cnt ? minGrad : g[cnt - 1 - room];
+  const room = Math.max(0, Math.min(grow, maxN - n + dropped));
+  let thr = Infinity;
+  if (room) {
+    const scores = grad instanceof Float32Array ? new Float32Array(n) : new Float64Array(n);
+    let count = 0;
+    for (let i = 0; i < n; i++) if (grad[i] > minGrad) scores[count++] = grad[i];
+    thr = room >= count ? minGrad : rankValue(scores.subarray(0, count), count - 1 - room);
+  }
   let cloned = 0, split = 0, pruned = 0;
   const keep = (i) => {
     if (drop && drop[i]) return false;
@@ -657,22 +719,44 @@ export function densify(S, A, n, grad, { grow, small, big, minOpacity = 0.005, m
   for (let i = 0; i < n; i++) {
     const o = i * SF;
     if (!keep(i)) { pruned++; continue; }
-    if (!(grad[i] > thr)) { act[i] = 1; m++; continue; }
+    if (!room || !(grad[i] > thr)) { act[i] = 1; m++; continue; }
     const mx = Math.exp(Math.max(S[o + 4], S[o + 5], S[o + 6]));
     if (mx <= small) { act[i] = 2; cloned++; } else { act[i] = 3; split++; }
     m += 2;
   }
+  // Callers own the read-back buffers. No change means no copy or upload.
+  if (!pruned && !cloned && !split) return { S, A, n, cloned, split, pruned, H, HA };
   const S2 = new Float32Array(SF * m), A2 = new Float32Array(2 * SF * m), Rq = new Float64Array(9), z = [0, 0, 0], l16 = Math.log(1.6);
   // (the angle term, H, and its Adam state, HA, go with each: the copies' and halves' state from nothing)
   const H2 = H ? new Float32Array(HF * m) : null, HA2 = H && HA ? new Float32Array(2 * HF * m) : null;
   for (let i = 0, j = 0; i < n; i++) {
     const a = act[i], o = i * SF;
     if (!a) continue;
-    if (H2) { H2.set(H.subarray(HF * i, HF * i + HF), HF * j); if (a !== 1) H2.set(H.subarray(HF * i, HF * i + HF), HF * (j + 1)); }
+    if (a === 1) {
+      let end = i + 1;
+      while (end < n && act[end] === 1) end++;
+      S2.set(S.subarray(o, SF * end), SF * j);
+      A2.set(A.subarray(2 * o, 2 * SF * end), 2 * SF * j);
+      if (H2) H2.set(H.subarray(HF * i, HF * end), HF * j);
+      if (HA2) HA2.set(HA.subarray(2 * HF * i, 2 * HF * end), 2 * HF * j);
+      j += end - i; i = end - 1; continue;
+    }
+    if (H2) { H2.set(H.subarray(HF * i, HF * i + HF), HF * j); H2.set(H.subarray(HF * i, HF * i + HF), HF * (j + 1)); }
     if (HA2 && a !== 3) HA2.set(HA.subarray(2 * HF * i, 2 * HF * (i + 1)), 2 * HF * j);
     S2.set(S.subarray(o, o + SF), SF * j);
-    if (a === 1) { A2.set(A.subarray(2 * o, 2 * o + 2 * SF), 2 * SF * j); j++; continue; }
-    if (a === 2) { A2.set(A.subarray(2 * o, 2 * o + 2 * SF), 2 * SF * j); S2.set(S.subarray(o, o + SF), SF * (j + 1)); j += 2; continue; }
+    if (a === 2) {
+      A2.set(A.subarray(2 * o, 2 * o + 2 * SF), 2 * SF * j);
+      S2.set(S.subarray(o, o + SF), SF * (j + 1));
+      if (correctOpacity) {
+        // Two coincident copies preserve central transmittance. Work in
+        // log space so even saturated logits stay finite.
+        const x = S[o + 3], half = 0.5 * (Math.max(0, x) + Math.log1p(Math.exp(-Math.abs(x))));
+        S2[SF*j+3] = S2[SF*(j+1)+3] = half + Math.log(-Math.expm1(-half));
+        // The GPU packs each vec4 of means beside its four variances.
+        A2[2*SF*j+3] = A2[2*SF*j+7] = 0;
+      }
+      j += 2; continue;
+    }
     // split: two, at random points of this one, 1.6 times smaller (Adam's state from nothing)
     quatRot(S[o + 8], S[o + 9], S[o + 10], S[o + 11], Rq);
     S2.set(S.subarray(o, o + SF), SF * (j + 1));
@@ -1000,6 +1084,7 @@ export function timingText(T) {
   }
   parts.push(`waiting for photos ${ms(T.photo / T.steps)} ms a step`);
   const every = [['splats read back', T.back], ['growing', T.grow], ['sent back', T.send], ['scored for pruning', T.prune]].filter(([, v]) => v?.[1]).map(([k, v]) => `${k} ${ms(v[0] / v[1])} ms × ${v[1]}`);
+  if (T.resident) parts.push('kept on GPU for ' + T.resident + ' growth checks');
   if (T.pruned) every.push(`${T.pruned.toLocaleString('en-GB')} splats pruned by their scores`);
   if (every.length) parts.push(every.join(', '));
   if (T.over) parts.push(`${T.over} steps' lists past their room (their farthest splats left out)`);

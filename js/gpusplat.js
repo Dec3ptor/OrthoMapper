@@ -89,11 +89,15 @@ const CUT = ${1 / 255};
 const EPS = 0.01; // (a hundredth of a pixel to spare: never a tile short by rounding)
 struct Ell { u: f32, v: f32, A: f32, B: f32, C: f32, D: f32, t: f32, hx: f32, hy: f32 };
 // from its projection: (u, v, A, B) and (C, opacity): the exponent −½(A dx² + 2B dx dy + C dy²)
-fn ellOf(pa: vec4<f32>, pb: vec4<f32>) -> Ell {
+// Count and emit must always use the same threshold. Keep faint splats
+// eligible even in the coarse phase so they can recover after opacity resets.
+fn ellOf(pa: vec4<f32>, pb: vec4<f32>, flags: u32) -> Ell {
   var e: Ell;
   e.u = pa.x; e.v = pa.y; e.A = pa.z; e.B = pa.w; e.C = pb.x;
   e.D = e.A * e.C - e.B * e.B;
-  e.t = 2.0 * log(max(pb.y, CUT) / CUT);
+  let factor = 1.0 + f32((flags >> 8u) & 3u);
+  let cut = max(CUT, min(CUT * factor, 0.25 * pb.y));
+  e.t = 2.0 * log(max(pb.y, cut) / cut);
   e.hx = sqrt(max(0.0, e.t * e.C / e.D)); e.hy = sqrt(max(0.0, e.t * e.A / e.D));
   return e;
 }
@@ -171,7 +175,7 @@ fn project(@builtin(global_invocation_id) gid: vec3<u32>) {
   if (!(finite(uu) && finite(vv) && finite(det) && finite(a) && finite(cc) && finite(p.w)) || op < CUT) { return; }
   // its tiles (ELLIPSE): counted here row by row, listed the same way (emit) from the same numbers
   let pa = vec4<f32>(uu, vv, cc / det, -b / det); let pb = vec4<f32>(a / det, op, Z, 0.0);
-  let e = ellOf(pa, pb);
+  let e = ellOf(pa, pb, u.cnt.z);
   if (!(finite(e.hx) && finite(e.hy))) { return; }
   let rows = ellRows(e, u.dim.w);
   var n = 0u;
@@ -219,7 +223,7 @@ fn emit(@builtin(global_invocation_id) gid: vec3<u32>) {
   if (j >= u.cnt.x) { return; }
   let s = DV[j]; let t = TL[s];
   if (t.y == 0u) { return; }
-  let e = ellOf(PJ[3u * s], PJ[3u * s + 1u]);
+  let e = ellOf(PJ[3u * s], PJ[3u * s + 1u], u.cnt.z);
   var o = OFF[j]; let end = min(o + t.y, u.cnt.y);
   for (var y = t.z; y < t.w; y++) {
     let sp = ellSpan(e, y, u.dim.z);
@@ -1249,7 +1253,26 @@ fn update(@builtin(global_invocation_id) gid: vec3<u32>) {
 `;
 
 /** The shaders (for checking them with other compilers). */
-export const WGSL = { PROJECT, LIST, RADIX, SCAN, RANGES, SHRINK, RASTER, RASTER1, RASTER2, RASTER3, RASTER4, SSIM, EXPO, DEPTH, UPDATE };
+// At the cap there can only be deletions. A conservative four-byte
+// test avoids downloading and re-uploading the entire optimiser when none
+// qualify. The CPU makes the final decision for all borderline cases.
+const CHECK_KEEP = /* wgsl */ `
+struct Limits { lo: vec4<f32>, hi: vec4<f32>, n: u32 };
+@group(0) @binding(0) var<uniform> lim: Limits;
+@group(0) @binding(1) var<storage, read> items: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read_write> changed: atomic<u32>;
+@compute @workgroup_size(256)
+fn checkKeep(@builtin(global_invocation_id) id: vec3<u32>) {
+  let i = id.x + id.y * 65535u * 256u;
+  if (i >= lim.n) { return; }
+  let p = items[4u * i];
+  let size = items[4u * i + 1u].xyz;
+  if (!(all(p > lim.lo) && all(p.xyz < lim.hi.xyz) && all(size < vec3<f32>(lim.hi.w)))) {
+    atomicStore(&changed, 1u);
+  }
+}
+`;
+export const WGSL = { CHECK_KEEP, PROJECT, LIST, RADIX, SCAN, RANGES, SHRINK, RASTER, RASTER1, RASTER2, RASTER3, RASTER4, SSIM, EXPO, DEPTH, UPDATE };
 
 const STOR = () => GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC;
 
@@ -1489,7 +1512,7 @@ export class SplatGPU {
     f.set([R[0], R[1], R[2], cam.f, R[3], R[4], R[5], cam.cx, R[6], R[7], R[8], cam.cy, cam.C[0], cam.C[1], cam.C[2], this.bg]);
     // (the depth guide this step: training, a weight, and targets for this photo)
     const grid = this.depth && mode <= 1 && dw > 0 ? this.depth.grids[v] : null;
-    u.set([cam.w, cam.h, Math.ceil(cam.w / TILE), Math.ceil(cam.h / TILE), this.n, this.cap, (this.absgs ? 1 : 0) | (this.exposure ? 2 : 0) | (this.errGrow ? 4 : 0) | (this.mip3 ? 8 : 0) | (grid ? 16 : 0) | (this.shOn ? 32 : 0) | (this.viewFit ? 64 : 0) | (this.sh ? 128 : 0), v], 16);
+    u.set([cam.w, cam.h, Math.ceil(cam.w / TILE), Math.ceil(cam.h / TILE), this.n, this.cap, (this.absgs ? 1 : 0) | (this.exposure ? 2 : 0) | (this.errGrow ? 4 : 0) | (this.mip3 ? 8 : 0) | (grid ? 16 : 0) | (this.shOn ? 32 : 0) | (this.viewFit ? 64 : 0) | (this.sh ? 128 : 0) | ((this.coarseTiles || 0) << 8), v], 16);
     const L = lr || new Float32Array(SF);
     f.set([L[0], L[3], L[4], L[8], L[12], 1 - 0.9 ** t, 1 - 0.999 ** t, mode], 24);
     f.set([k, this.stretch > 1 ? Math.log(this.stretch) : 0, grid ? dw : 0, grid ? this.depth.tau ?? 0.01 : 0], 32);
@@ -1758,19 +1781,53 @@ export class SplatGPU {
     return s;
   }
 
+  clearGrowth() {
+    const enc = this.device.createCommandEncoder();
+    enc.clearBuffer(this.ST);
+    this.device.queue.submit([enc.finish()]);
+  }
+
+  async unchangedAtCap(box, big) {
+    const d = this.device;
+    if (this.keepPipeline === false) return false;
+    if (!this.keepPipeline) {
+      try { this.keepPipeline = await pipelineChecked(d, CHECK_KEEP, 'checkKeep'); }
+      catch { this.keepPipeline = false; return false; }
+      this.keepLimits = d.createBuffer({ size: 48, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+      this.keepFlag = d.createBuffer({ size: 4, usage: STOR() });
+    }
+    const bounds = box || [-3e38, -3e38, -3e38, 3e38, 3e38, 3e38];
+    const data = new Float32Array(12);
+    data.set([bounds[0], bounds[1], bounds[2], logit(0.005) + 1e-5,
+      bounds[3], bounds[4], bounds[5], Math.log(big) - 1e-5]);
+    new Uint32Array(data.buffer)[8] = this.n;
+    d.queue.writeBuffer(this.keepLimits, 0, data);
+    const enc = d.createCommandEncoder();
+    enc.clearBuffer(this.keepFlag);
+    const pass = enc.beginComputePass();
+    pass.setPipeline(this.keepPipeline);
+    pass.setBindGroup(0, d.createBindGroup({ layout: this.keepPipeline.getBindGroupLayout(0),
+      entries: [this.keepLimits, this.S, this.keepFlag].map((buffer, binding) => ({ binding, resource: { buffer } })) }));
+    pass.dispatchWorkgroups(...groups(this.n));
+    pass.end();
+    d.queue.submit([enc.finish()]);
+    const flag = await readBack(d, this.keepFlag, 4, this.rb ||= new MiniCache(d), 'keep');
+    return new Uint32Array(flag)[0] === 0;
+  }
+
   /** The splats, their Adam state and growth statistics (sum of 2D gradient sizes, views) back. */
-  async splats() {
+  async splats(final = false) {
     const n = this.n, d = this.device;
     return {
-      S: new Float32Array(await readBack(d, this.S, n * SF * 4, this.rb, 's')), A: new Float32Array(await readBack(d, this.M, n * SF * 8, this.rb, 'm')),
-      st: new Float32Array(await readBack(d, this.ST, n * 8, this.rb, 'st')), n,
-      ...(this.sh ? { H: new Float32Array(await readBack(d, this.SHB, n * HF * 4, this.rb, 'h')), HA: new Float32Array(await readBack(d, this.SHM, n * HF * 8, this.rb, 'ha')) } : {}),
+      S: new Float32Array(await readBack(d, this.S, n * SF * 4, this.rb, 's')), A: final ? null : new Float32Array(await readBack(d, this.M, n * SF * 8, this.rb, 'm')),
+      st: final ? null : new Float32Array(await readBack(d, this.ST, n * 8, this.rb, 'st')), n,
+      ...(this.sh ? { H: new Float32Array(await readBack(d, this.SHB, n * HF * 4, this.rb, 'h')), HA: final ? null : new Float32Array(await readBack(d, this.SHM, n * HF * 8, this.rb, 'ha')) } : {}),
     };
   }
 
   destroy() {
     for (const b of [this.S, this.M, this.PJ, this.TL, this.G, this.ST, this.GR, this.noGR, this.DK, this.DV, this.DK2, this.DV2, this.OFF, this.shU,
-      this.K, this.V, this.K2, this.V2, this.H, this.P, this.img, this.px, this.sm, this.ex, this.eg, this.rg, this.prior, this.dz, this.dg, this.SHB, this.SHM, this.noSH, this.noSHM, this.cnt, this.info, this.ind, this.u, this.qsBuf, ...(this.rp || [])]) b?.destroy();
+      this.K, this.V, this.K2, this.V2, this.H, this.P, this.img, this.px, this.sm, this.ex, this.eg, this.rg, this.prior, this.dz, this.dg, this.SHB, this.SHM, this.noSH, this.noSHM, this.keepLimits, this.keepFlag, this.cnt, this.info, this.ind, this.u, this.qsBuf, ...(this.rp || [])]) b?.destroy();
     this.qs?.destroy();
     this.rb?.clear();
   }
@@ -1820,7 +1877,7 @@ export const PRUNE = { soft: 0.3, softAt: [0.2, 0.3, 0.4], hard: 0.3, hardAt: [0
  * shFrom of the way; returned as H, HF floats a splat).
  * Returns { S, H, n, loss, backward, note, timing } (note: how it went on after a try failed, or '').
  */
-export async function trainSplats(views, S0, n0, { steps = 3000, extent = 10, maxN = 1e6, box = null, onProgress = () => {}, rnd = Math.random, bg = 0, waits = [1000, 3000, 6000, 10000], careful = false, backward = null, raster = 'shared', sort = 'gpu', ssim = true, absgs = false, coarse = true, coarseMin = 320, exposure = true, prune = null, errGrow = false, mip3 = true, stretch = 10, depth = null, sh = false, shFrom = 0.3, shorten = null } = {}) {
+export async function trainSplats(views, S0, n0, { steps = 3000, extent = 10, maxN = 1e6, box = null, onProgress = () => {}, rnd = Math.random, bg = 0, waits = [1000, 3000, 6000, 10000], careful = false, backward = null, raster = 'shared', sort = 'gpu', ssim = true, absgs = false, coarse = true, coarseMin = 320, exposure = true, prune = null, errGrow = false, mip3 = true, stretch = 10, depth = null, sh = false, shFrom = 0.3, adaptive = false, shorten = null } = {}) {
   const lr0 = learningRates(extent), lr = Float32Array.from(lr0), until = Math.floor(0.6 * steps);
   // Speedy-Splat's pruning (prune: PRUNE, or null for none): at each step of the schedule (a
   // fraction of the steps, to the nearest 100th step), each splat scored over the views (48 at most,
@@ -1873,6 +1930,9 @@ export async function trainSplats(views, S0, n0, { steps = 3000, extent = 10, ma
           const timed = !(g.watch > 0) && t % (g.qs ? 20 : 50) === 7;
           if (timed) { timing.sampled++; timing.how = g.qs ? 'timestamps' : 'waits'; }
           // (the angle term from shFrom of the way: the broad colours first)
+          // Approximate only early tile bounds. Use the exact footprint
+          // from 35% onward, including the entire final refinement.
+          g.coarseTiles = adaptive && t <= 0.35 * steps ? (t <= 0.1 * steps ? 3 : 1) : 0;
           g.shOn = sh && t > shFrom * steps;
           await g.step(v, { t, lr, time: timed ? timing : null, scale: scaleAt(t), dw: depthAt(t) });
           if (t % 25 === 0 || t === steps) {
@@ -1884,7 +1944,12 @@ export async function trainSplats(views, S0, n0, { steps = 3000, extent = 10, ma
           const grow = t >= 300 && t <= until && t % 100 === 0, reset = t % (steps >= 6000 ? 3000 : 1000) === 0 && t <= until, cut = cuts.get(t) || 0, short = t === shortAt;
           // (kept to go on from when the GPU stops: at each growth, else every 100 steps once 20 s
           // have gone by since the last; a read-back of all the splats is slow on a big run)
-          if (grow || reset || cut || short || (t % 100 === 0 && performance.now() - savedAt > 20000)) {
+          const checkpoint = t % 100 === 0 && performance.now() - savedAt > 20000;
+          if (grow && g.n >= maxN && !reset && !cut && !short && !checkpoint &&
+              await g.unchangedAtCap(box, 0.1 * extent)) {
+            g.clearGrowth();
+            timing.resident = (timing.resident || 0) + 1;
+          } else if (grow || reset || cut || short || checkpoint) {
             // (the GPU's steps sent so far finished first: the read-back's own time counted)
             await g.idle();
             let drop = null;
@@ -1901,21 +1966,27 @@ export async function trainSplats(views, S0, n0, { steps = 3000, extent = 10, ma
             timing.back[0] += performance.now() - c0; timing.back[1]++;
             if (grow || cut) {
               c0 = performance.now();
-              const mean = new Float32Array(n);
-              for (let i = 0; i < n; i++) mean[i] = s.st[2 * i + 1] ? s.st[2 * i] / s.st[2 * i + 1] : 0;
+              const mean = grow && (n < maxN || drop) ? new Float32Array(n) : null;
+              // Regularise the mean for rarely observed candidates. Counts
+              // are observations, not necessarily distinct cameras.
+              if (mean) for (let i = 0; i < n; i++) {
+                const hits = s.st[2 * i + 1];
+                mean[i] = hits ? s.st[2 * i] / (hits + (adaptive && views.length > 1 ? 2 : 0)) : 0;
+              }
               let gone = 0;
               if (drop) for (let i = 0; i < n; i++) gone += drop[i];
               // (while growing, as many again grown as were pruned: the weakest swapped for new ones
               // where the photos pull, as the paper's growth, which grows wherever they pull, would)
               const more = grow ? Math.max(1000, Math.floor(0.15 * n)) + (prune?.regrow === false ? 0 : gone) : 0;
-              const D = densify(S, A, n, mean, { grow: more, small: 0.01 * extent, big: 0.1 * extent, box, maxN, rnd, drop, H, HA });
+              const D = densify(S, A, n, mean, { correctOpacity: adaptive, grow: more, small: 0.01 * extent, big: 0.1 * extent, box, maxN, rnd, drop, H, HA });
               timing.pruned += gone;
               ({ S, A, n, H, HA } = D);
               timing.grow[0] += performance.now() - c0; timing.grow[1]++;
             }
             if (reset) { const lo = logit(0.01); for (let i = 0; i < n; i++) if (S[i * SF + 3] > lo) S[i * SF + 3] = lo; }
             if (short) { c0 = performance.now(); timing.shorten = { ...shortenSplats(S, n, views.map((w) => w.cam), shorten), of: n, at: t, ms: performance.now() - c0 }; }
-            if (grow || reset || cut || short) { c0 = performance.now(); g.setSplats(S, n, A, H, HA); timing.send[0] += performance.now() - c0; timing.send[1]++; }
+            if (reset || short || S !== s.S) { c0 = performance.now(); g.setSplats(S, n, A, H, HA); timing.send[0] += performance.now() - c0; timing.send[1]++; }
+            else if (grow || cut) g.clearGrowth();
             saved = { S, A, n, t, H, HA };
             savedAt = performance.now();
             tries = 0;
@@ -1924,7 +1995,7 @@ export async function trainSplats(views, S0, n0, { steps = 3000, extent = 10, ma
         }
         at = 'the end';
         await lossP;
-        const s = await g.splats();
+        const s = await g.splats(true);
         const h0 = history[0], note = !h0 ? '' : `${h0.sortWrong ? 'the GPU sorted wrongly' : `the GPU stopped${h0.stage ? ` in ${h0.stage}` : ''}`}${history.length > 1 ? ` (${history.length} tries)` : ''}; went on ${way({ ...how, kind: backward })}`;
         timing.ms = performance.now() - t00; timing.over = (timing.over || 0) + g.over;
         if (g.depth) { let a = 0, b = 0; for (const p of g.depth.grids) { b += p.d.length; for (const x of p.d) if (x > 0) a++; } timing.depth = { ...g.depthStats, share: b ? a / b : 0 }; }
