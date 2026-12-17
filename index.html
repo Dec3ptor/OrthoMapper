@@ -31,20 +31,68 @@
     <section id="process" class="tabpane" role="tabpanel" aria-labelledby="tabProcess">
 <div class="workspace-intro"><span class="eyebrow">ORTHOMOSAIC WORKSPACE</span><h1>Make a map</h1><p>Turn overlapping drone photos into a georeferenced map. Your files stay on this device.</p></div>
 <nav class="step-nav" aria-label="Make a map workflow"><button type="button" data-step="cardInput"><span>1</span>Import</button><button type="button" data-step="cardQuality" disabled><span>2</span>Check</button><button type="button" data-step="cardBuild" disabled><span>3</span>Build</button><button type="button" data-step="cardResult" disabled><span>4</span>Export</button></nav>
+      <div class="card" id="cardSplatFile" hidden>
+        <h2><span class="num">3D</span> <span id="sfTitle">Splat file</span></h2>
+        <p id="sfSummary" class="muted"></p>
+        <div id="sfPlace" hidden>
+          <p class="small"><b>Place it:</b> this file does not say where it is on the Earth. Tap the map where its middle goes, then turn it until it lines up with the satellite picture. Its ground is taken as the take-off height (0 m).</p>
+          <label class="field" title="Clockwise, as a compass">Turn <input type="range" id="sfTurn" min="-180" max="180" step="1" value="0"> <output id="sfTurnVal">0°</output></label>
+          <div class="row wrap">
+            <label class="field" title="Splats made by other apps are not always in metres: measure something you know (a car is about 4.5 m long) and change this until it matches">Size × <input type="number" id="sfScale" min="0.001" max="1000" step="any" value="1" style="width:6em"></label>
+            <label class="field" title="If it shows upside down (the ground on top), or the wrong way up"><input type="checkbox" id="sfFlip"> Upside down</label>
+          </div>
+          <div class="row wrap"><button id="sfDone" class="btn primary">Done</button><button id="sfHere" class="btn" title="Put its middle where you (this phone) are">My location</button></div>
+        </div>
+        <div id="sfActions" class="row wrap" hidden>
+          <button id="sfView3d" class="btn primary">View in 3D</button>
+          <button id="sfPlan" class="btn" title="Plan missions on it: the planner's site model (ground, trees, buildings, clearance) and 3D planning in the simulator">Plan on it</button>
+          <button id="sfAgain" class="btn">Place again</button>
+          <button id="sfPly" class="btn" title="The splats as placed, as a .ply with their place in it (UTM): it opens placed next time">Download placed <small>.ply</small></button>
+          <label class="field"><input type="checkbox" id="sfShow" checked> On the map</label>
+        </div>
+        <p id="sfStatus" class="small" role="status"></p>
+      </div>
+
       <div class="card" id="cardInput">
         <h2><span class="num">1</span> Photos and flight logs</h2>
-        <div id="drop">
-          <p><b>Add your drone photos</b><br>Choose JPEGs and optional flight logs (MRK, CSV, GPX, KML, SRT), or drag them here on desktop.</p>
+        <div id="drop" tabindex="0">
+          <p><b>Photos, projects &amp; 3D scans</b><br>Choose drone photos and logs or a Stray Scanner folder or ZIP. Open saved .omproj projects and .glb, .ply, .splat or .spz files below.</p>
           <div class="row wrap">
-            <label class="btn primary">Choose files<input type="file" id="pickFiles" multiple accept=".jpg,.jpeg,.JPG,.mrk,.csv,.gpx,.kml,.srt,.txt"></label>
-            <label class="btn folder-pick">Choose folder<input type="file" id="pickDir" webkitdirectory directory multiple></label>
+            <label class="btn folder-pick">Choose folder<input type="file" id="pickDir" webkitdirectory directory multiple hidden></label>
+            <label class="btn primary">Choose files<input type="file" id="pickFiles" multiple accept=".jpg,.jpeg,.JPG,.mrk,.csv,.gpx,.kml,.srt,.txt,.tsv,.omproj,.zip,.glb,.ply,.splat,.spz" hidden></label>
+            <label class="btn" title="A project saved here before (.omproj): the map, the results, the 3D models and splats">Open project<input type="file" id="pickProject" accept=".omproj" hidden></label>
+            <label class="btn" title="Gaussian splats or a 3D model saved before: .glb (splats with KHR_gaussian_splatting, or a model), .ply or .splat. View it in 3D, and use it as the site for planning and the simulator">Open 3D file<input type="file" id="pickSplats" accept=".glb,.ply,.splat,.spz" hidden></label>
           </div>
         </div>
-        <div id="inputSummary" class="muted" aria-live="polite"></div>
+        <div id="recentProjects" class="recent-projects" hidden></div>
+        <p id="projectStatus" class="muted small" role="status" hidden></p>
+        <div id="inputSummary" aria-live="polite" class="muted"></div>
+        <div id="areaBox" class="area-box" hidden>
+          <div class="area-head"><b>Area to map</b><span id="areaInfo" class="muted small">All of it</span></div>
+          <p class="muted small" id="areaNote">Only need part of the flight? Draw the area on the map: only the photos that see it are processed, which is much quicker for a big flight.</p>
+          <div class="row wrap">
+            <button id="btnArea" class="btn">Draw area</button>
+            <label class="btn" title="A KML or KMZ (a mission planned here or in DJI apps works) or a GeoJSON polygon">Load area file<input type="file" id="pickArea" accept=".kml,.kmz,.geojson,.json" hidden></label>
+            <button id="btnAreaClear" class="btn" hidden>Map all of it</button>
+          </div>
+        </div>
         <div class="row wrap" id="inputActions" hidden>
           <button id="btnAnalyse" class="btn primary">Check photos</button>
+          <button class="btn" data-save-project title="Everything done so far in one file (.omproj), to open again here later: the photos are not in it">Save project</button>
           <button id="btnClear" class="btn">Start over</button>
         </div>
+      </div>
+
+      <div class="card" id="cardScan" hidden>
+        <h2><span class="num">3D</span> Phone scan</h2>
+        <p id="scanSummary" class="muted"></p>
+        <div class="row wrap">
+          <button id="btnScan3d" class="btn primary">View in 3D <small>photoreal splats</small></button>
+          <button id="btnScanPly" class="btn" title="The splats as a .ply file, for splat viewers and editors (trained first if need be)">Download splats <small>.ply</small></button>
+        </div>
+        <label class="field" title="How many of the video's frames the splats learn from: more is slower, and sharper where the camera went close">Frames to use <select id="scanFrames"><option value="80">80 (quicker)</option><option value="150" selected>150</option><option value="250">250</option><option value="400">400 (slow)</option></select></label>
+        <p class="muted small">The quality is chosen in the 3D view (Splats). Changing the frames reads the scan again. The phone's own camera positions are used as they are, and the splats start from its LiDAR points.</p>
+        <p id="scanStatus" class="small" role="status"></p>
       </div>
 
       <div class="card" id="cardQuality" hidden>
@@ -79,13 +127,56 @@
             </select>
           </label>
         </div>
+        <label class="field">Dense point cloud
+          <select id="optDense">
+            <option value="">Off: tie points only (fastest)</option>
+            <option value="low">Low (cells of 8 photo pixels)</option>
+            <option value="medium">Medium (4 pixels)</option>
+            <option value="high">High (2 pixels)</option>
+            <option value="ultra">Ultra (every pixel, slowest)</option>
+          </select>
+        </label>
+        <p class="muted small" id="denseNote"></p>
+        <label class="field" id="filterRow">Point filtering
+          <select id="optFilter">
+            <option value="mild">Mild: most points (trees, grass), some noise</option>
+            <option value="moderate" selected>Moderate</option>
+            <option value="aggressive">Aggressive: fewest points, cleanest</option>
+          </select>
+        </label>
+        <label class="field" id="drawOnRow">Draw the map on
+          <select id="optDrawOn">
+            <option value="dense">The dense surface: straight edges across seams</option>
+            <option value="sparse">The tie-point surface: smoother in trees</option>
+          </select>
+        </label>
+        <label class="check" id="trueOrthoRow"><input type="checkbox" id="optTrueOrtho" checked> True ortho: in each spot, use only photos that see the ground there, not the side of a tree or building in front of it</label>
         <label class="field" id="gapColorRow" hidden>Gap colour<input type="color" id="optGapColor" value="#ffffff"></label>
         <p class="muted small" id="edgeNote"></p>
+        <label class="field">Photo size
+          <select id="optPhotoSize">
+            <option value="0">As taken: each step uses what it needs (most detail)</option>
+            <option value="4000">Up to 4000 px across (about 12 MP)</option>
+            <option value="3000">Up to 3000 px across (about 7 MP): quicker</option>
+            <option value="2000">Up to 2000 px across (about 3 MP): quickest, least memory</option>
+          </select>
+        </label>
+        <p class="muted small" id="photoNote"></p>
         <details>
           <summary>Advanced</summary>
           <label class="field">Output resolution
             <select id="zoomSel"></select>
           </label>
+          <label class="field">Processing
+            <select id="optProc">
+              <option value="auto">Auto: the GPU when there is one</option>
+              <option value="gpu">GPU (graphics processor)</option>
+              <option value="cpu">CPU only</option>
+            </select>
+          </label>
+          <p class="muted small" id="procNote"></p>
+          <div id="procFix" class="gpu-fix" hidden><p class="small" id="procFixText"></p><button type="button" class="btn small" id="procFixCopy">Copy the settings link</button></div>
+          <label class="check"><input type="checkbox" id="optSeams" checked> Place seams where the photos agree (around cars, trees and roofs rather than through them)</label>
           <label class="check"><input type="checkbox" id="optRealign"> Re-align even if already aligned</label>
           <p class="muted small">Workers: <span id="workerCount"></span>. Processing runs entirely in this browser; photos never leave your computer.</p>
         </details>
@@ -96,6 +187,30 @@
 
       </div>
 
+      <details class="card" id="cardGcp" hidden>
+        <summary>Ground control points (GCPs) <span id="gcpBadge" class="muted small"></span></summary>
+        <p class="muted small">If you surveyed targets on the ground, load their coordinates (a CSV, or an OpenDroneMap <code>gcp_list.txt</code>) and mark each target in a few photos. The map is then placed on them: centimetres, instead of the metres a drone's GPS can be off by.</p>
+        <div class="row wrap">
+          <label class="btn">Load GCP file<input type="file" id="pickGcp" accept=".txt,.csv,.tsv" hidden></label>
+          <button id="btnGcpMarks" class="btn" disabled>Download marks</button>
+          <button id="btnGcpAi" class="btn" title="A brief to paste into an AI chat with your survey files, to get the coordinates converted properly">Ask an AI…</button>
+        </div>
+        <p class="muted small">Not sure which coordinate system the survey is in, or how to convert it? <i>Ask an AI…</i> writes a brief to paste into an AI chat with your survey files; it sends back a file the app reads.</p>
+        <div id="gcpSettings" hidden>
+          <p id="gcpInfo" class="small"></p>
+          <ul id="gcpConv" class="advice" hidden></ul>
+          <div class="grid2">
+            <label class="field">Coordinate system <select id="gcpCrs"></select></label>
+            <label class="field">Survey accuracy
+              <select id="gcpAcc"><option value="0.01">1 cm</option><option value="0.02" selected>2 cm (RTK)</option><option value="0.05">5 cm</option><option value="0.1">10 cm</option></select>
+            </label>
+          </div>
+          <div id="gcpList"></div>
+          <ul id="gcpCheck" class="advice" hidden></ul>
+          <p id="gcpHint" class="muted small"></p>
+        </div>
+      </details>
+
       <div class="card" id="cardResult" hidden>
         <h2><span class="num">4</span> Results and downloads</h2><p class="section-help">Inspect the map, adjust visible layers or save a GIS-ready file.</p>
         <div id="resultStats" class="stats"></div>
@@ -105,24 +220,121 @@
           <label class="check"><input type="checkbox" id="lyrCams" checked> Camera positions</label>
           <label class="check"><input type="checkbox" id="lyrPath"> Flight path</label>
           <label class="check"><input type="checkbox" id="lyrCover"> Coverage (photos per point)</label>
+          <label class="check"><input type="checkbox" id="lyrPoints"> Tie points (3D, coloured by height)</label>
           <label class="check"><input type="checkbox" id="optPixel"> Show pixels when zoomed in (no smoothing)</label>
           <label class="field">Opacity <input type="range" id="orthoOpacity" min="0" max="1" step="0.05" value="1"></label>
         </div>
-        </details><h3>Download format</h3>
+        </details>
+        <div class="row wrap"><button id="btn3d" class="btn primary">View in 3D <small>surface and point cloud</small></button><button id="btnFlight" class="btn" title="The flight that took the photos, replayed in 3D over the map (or its 3D model or splats, when made)">✈ Replay the flight <small>in 3D</small></button><button class="btn" data-save-project title="Everything done so far in one file (.omproj), to open again here later: the photos are not in it">Save project <small>to open again later</small></button></div>
+        <h3>Fix a spot</h3>
+        <p id="pickNote" class="muted small">Where something looks broken at a join between photos (a pipe, a fence, a car), tap it and choose which photo to use there. The join moves around that spot, to where the photos agree.</p>
+        <div class="row wrap"><button id="btnPick" class="btn">Choose photo for a spot</button><button id="btnPickUndo" class="btn" disabled>Undo last choice</button></div>
+        <h3>Download format</h3>
         <div class="exports">
+          <button class="btn" id="btnPlan">Survey plan <small>PDF drawing or QGIS project</small></button>
           <button class="btn" data-export="geotiff">GeoTIFF <small>full resolution, for GIS</small></button>
           <button class="btn" data-export="png">PNG + world file</button>
           <button class="btn" data-export="kmz">KMZ <small>Google Earth</small></button>
           <button class="btn" data-export="dsm">Elevation model <small>GeoTIFF</small></button>
+          <button class="btn" data-export="mesh">3D model <small>mesh with the map as texture</small></button>
+          <button class="btn" data-export="las">Point cloud <small>dense or tie points</small></button>
+          <button class="btn" data-export="splats">Gaussian splats <small>photoreal, .ply</small></button>
           <button class="btn" data-export="tiles">Map tiles <small>ZIP of z/x/y</small></button>
           <button class="btn" data-export="cameras">Camera positions <small>CSV</small></button>
           <button class="btn" data-export="report">Quality report <small>HTML</small></button>
         </div>
+        <div class="grid2 export-opts">
+          <label class="field">3D model format
+            <select id="meshFormat">
+              <option value="glb">glTF (.glb): Blender, web, phones</option>
+              <option value="obj">OBJ + texture (.zip): most 3D and CAD apps</option>
+              <option value="ply">PLY with colours: MeshLab, CloudCompare</option>
+              <option value="stl">STL solid, no colour: 3D printing</option>
+            </select>
+          </label>
+          <label class="field">3D model method
+            <select id="meshMethod">
+              <option value="auto" selected>Auto: full 3D for angled photos</option>
+              <option value="height">Height map: quick, best for straight-down photos</option>
+              <option value="full">Full 3D: walls and sides, slower</option>
+            </select>
+          </label>
+          <label class="field">3D model detail
+            <select id="meshDetail">
+              <option value="low">Low (250,000 triangles)</option>
+              <option value="medium" selected>Medium (1 million)</option>
+              <option value="high">High (3 million)</option>
+            </select>
+          </label>
+          <label class="field">Gaussian splats quality
+            <select id="splatQuality">
+              <option value="speedy">Speedy: far fewer splats, quickest, less fine detail</option>
+              <option value="standard" selected>Standard: soft close up</option>
+              <option value="fastfine">Fast fine: as sharp as Fine in about two thirds of the time, lighter to view</option>
+              <option value="fine">Fine: sharper close up, about 5 times as long</option>
+              <option value="finest">Finest: sharpest, 10 to 20 times as long</option>
+            </select>
+          </label>
+          <label class="check"><input type="checkbox" id="splatShorten"> Shorten needle-like splats (a test: a little clearer from low angles and close up, a little softer from where the photos were taken)</label>
+          <label class="field">Point cloud format
+            <select id="cloudFormat">
+              <option value="las">LAS: GIS, CloudCompare</option>
+              <option value="ply">PLY: MeshLab, Blender</option>
+              <option value="xyz">XYZ text: x y z r g b</option>
+            </select>
+          </label>
+        </div>
         <p id="exportStatus" class="muted small"></p>
       </div>
 
+      <div class="card" id="cardTools" hidden>
+        <h2>Measure and analyse</h2>
+        <div class="tool-btns">
+          <button class="btn" data-tool="point">Point</button>
+          <button class="btn" data-tool="line">Distance</button>
+          <button class="btn" data-tool="area">Area and volume</button>
+          <button class="btn" data-tool="profile">Height profile</button>
+        </div>
+        <p class="muted small">Or use the ruler button on the map. Drag the corners of a measurement to change it; profiles can add cross-sections, areas can add transects.</p>
+        <div id="measList" class="mlist"></div>
+        <div class="row wrap"><button id="btnMeasGeo" class="btn" disabled>Download measurements <small>GeoJSON</small></button></div>
+        <h3>Colour the map</h3>
+        <div class="grid2">
+          <label class="field">Show
+            <select id="anaColour">
+              <option value="">Photos only</option>
+              <option value="height">Height (shaded)</option>
+              <option value="slope">Slope</option>
+              <option value="vari">Plant health (VARI)</option>
+              <option value="gli">Greenness (GLI)</option>
+            </select>
+          </label>
+          <label class="field">Contours
+            <select id="anaContours">
+              <option value="">Off</option>
+              <option value="auto">Automatic</option>
+              <option value="0.1">Every 10 cm</option>
+              <option value="0.25">Every 25 cm</option>
+              <option value="0.5">Every 50 cm</option>
+              <option value="1">Every 1 m</option>
+              <option value="2">Every 2 m</option>
+              <option value="5">Every 5 m</option>
+              <option value="10">Every 10 m</option>
+            </select>
+          </label>
+        </div>
+        <label class="field">Colour opacity <input type="range" id="anaOpacity" min="0.2" max="1" step="0.05" value="0.85"></label>
+        <p id="anaNote" class="muted small"></p>
+        <div class="row wrap"><span class="small muted">Download contours:</span><button id="btnContDxf" class="btn">DXF <small>CAD</small></button><button id="btnContGeo" class="btn">GeoJSON <small>GIS</small></button></div>
+        <h3>Check against lidar</h3>
+        <p class="muted small" id="lidNote">Compare this map’s heights with government lidar of the place, fetched online (Queensland, all of Australia at 5 m, the USA, the Netherlands, England): how far off and how tilted the map is, and the heights above sea level.</p>
+        <div class="row wrap"><button id="btnLidar" class="btn" type="button">Compare with online lidar</button></div>
+        <label class="check" id="lidUseRow" hidden><input type="checkbox" id="lidUse"> Show and export heights above sea level (lined up with the lidar)</label>
+        <p class="small" id="lidInfo"></p>
+      </div>
+
       <details class="card" id="logCard">
-        <summary>Processing log</summary>
+        <summary>Processing log <button id="btnCopyLog" class="btn small" title="Copy the whole log (with the app's version and the browser), to paste into a message">Copy log</button></summary>
         <ol id="log"></ol>
       </details>
     </section>
@@ -149,54 +361,159 @@
         <p id="mDroneNote" class="muted small"></p>
       </div>
       <div class="card" id="missionFlight">
-        <h2>Flight</h2>
+        <h2>Flights</h2>
+        <p class="muted small">Flown one after another in one route. Tap a flight to change its settings below.</p>
+        <ol id="mFlights" class="flight-list"></ol>
+        <div class="row wrap flight-add">
+          <span class="small">Add a flight:</span>
+          <button type="button" class="btn small" data-add="orbit">+ Orbit</button>
+          <button type="button" class="btn small" data-add="grid">+ Grid</button>
+          <button type="button" class="btn small" data-add="double">+ Double grid</button>
+          <button type="button" class="btn small" data-add="oblique">+ Oblique</button>
+        </div>
+        <label class="field">At the end
+          <select id="mEnd">
+            <option value="goHome">Return home and land</option>
+            <option value="autoLand">Land where it finishes</option>
+            <option value="noAction">Hover where it finishes</option>
+            <option value="gotoFirstWaypoint">Fly back to the first waypoint</option>
+          </select>
+        </label>
+      </div>
+      <div class="card">
+        <h2 id="mFlightTitle">Flight</h2>
+        <label class="field">Preset
+          <select id="mPreset">
+            <option value="custom">Custom</option>
+            <option value="quick">Quick 2D map</option>
+            <option value="detail">Detailed 2D map</option>
+            <option value="trees">Trees, crops, woodland</option>
+            <option value="oblique">3D model of buildings</option>
+            <option value="orbit">Orbit a structure</option>
+            <option value="splat">3D model / splats of a building (3 flights)</option>
+            <option value="splatwide">3D model / splats of a wider area (2 flights)</option>
+            <option value="hills">Hilly site (follow the ground)</option>
+          </select>
+        </label>
+        <label class="field">Pattern
+          <select id="mPattern">
+            <option value="grid">Grid (2D maps)</option>
+            <option value="double">Double grid: second pass at 90° (crosshatch)</option>
+            <option value="oblique">Oblique double grid: camera tilted (3D)</option>
+            <option value="orbit">Orbit a structure, camera on its centre</option>
+            <option value="facade">Wall close-up (set up on the 3D site)</option>
+            <option value="shots">Shots (set up on the 3D site)</option>
+          </select>
+        </label>
         <div class="grid2">
-          <label class="field">Height above take-off (m)<input type="number" id="mAlt" min="10" max="500" step="1" value="80"></label>
+          <label class="field"><span id="mAltLabel">Height above take-off (m)</span><input type="number" id="mAlt" min="10" max="500" step="1" value="80"></label>
           <label class="field">Ground resolution (cm/px)<input type="number" id="mGsd" min="0.2" max="20" step="0.01"></label>
           <label class="field">Front overlap (%)<input type="number" id="mFront" min="50" max="95" step="1" value="80"></label>
           <label class="field">Side overlap (%)<input type="number" id="mSide" min="30" max="90" step="1" value="70"></label>
           <label class="field">Line direction (°)<input type="number" id="mAngle" min="0" max="179" step="1" placeholder="auto"></label>
-          <label class="field">Extend past area (m)<input type="number" id="mMargin" min="0" max="200" step="1" value="10"></label>
+          <label class="field"><span id="mMarginLabel">Extend past area (m)</span><input type="number" id="mMargin" min="0" max="200" step="1" value="10"></label>
           <label class="field">Speed (m/s)<input type="number" id="mSpeed" min="1" max="15" step="0.1" placeholder="auto"></label>
-          <label class="field">Gimbal pitch (°)<input type="number" id="mPitch" min="-90" max="-30" step="1" value="-90"></label>
+          <label class="field">Gimbal pitch (°)<input type="number" id="mPitch" min="-90" max="-20" step="1" value="-90"></label>
         </div>
-        <label class="field">Photo trigger
+        <label class="field">Taking photos
           <select id="mTrigger">
-            <option value="waypoint">Stop and shoot at every photo point (most reliable)</option>
-            <option value="distance">Shoot every N metres while flying (fewer waypoints)</option>
-            <option value="time">Shoot every N seconds while flying</option>
+            <option value="waypoint">Stop at each photo (sharpest; recommended)</option>
+            <option value="distance">Fly through, a photo every N metres</option>
+            <option value="time">Fly through, a photo every N seconds</option>
           </select>
         </label>
-        <label class="check"><input type="checkbox" id="mCross"> Crosshatch (second pass at 90°, better for 3D/buildings)</label>
+        <label class="field" id="mHoverRow">Pause before each photo (s)<input type="number" id="mHover" min="0" max="10" step="0.5" value="0" placeholder="0 = none"></label>
+        <p class="muted small" id="mTriggerNote"></p>
+        <h3>Follow the ground</h3>
+        <label class="field">Height source
+          <select id="mTerrain">
+            <option value="off">Off: one height above take-off</option>
+            <option value="lidar">Online lidar where there is some (AU, US, NL, England), else online elevation</option>
+            <option value="online">Online elevation (worldwide, bare earth)</option>
+            <option value="file">My height map (GeoTIFF)</option>
+          </select>
+        </label>
+        <div id="mTerrainOpts" hidden>
+          <div class="row wrap">
+            <label class="btn" id="mDemBtn">Load GeoTIFF<input type="file" id="mDem" accept=".tif,.tiff" hidden></label>
+          </div>
+          <p class="muted small" id="mTerrainInfo"></p>
+        </div>
         <label class="field">Max waypoints per mission<input type="number" id="mMaxWp" min="20" max="65535" step="1"></label>
         <label class="field">Usable flight time per battery (min)<input type="number" id="mBattery" min="5" max="60" step="1"></label>
+      </div>
+      <div class="card" id="mTkCard">
+        <h2>Take-off point</h2>
+        <p class="muted small">Every waypoint's height is measured from where the drone takes off: take off a metre higher or lower than planned and the whole flight is a metre higher or lower. Save the spots you might take off from (stand there: <i>Save where I am</i>), then choose the one for this mission and take off there.</p>
+        <label class="field">Take off from <select id="mTkList"></select></label>
+        <div class="row wrap">
+          <button id="mTkGps" class="btn" type="button">Save where I am (GPS)</button>
+          <button id="mTkMap" class="btn" type="button">Set on the map</button>
+          <button id="mTkDel" class="btn" type="button">Remove</button>
+        </div>
+        <p class="small" id="mTkInfo"></p>
+        <h3>Measure its height with the drone</h3>
+        <p class="muted small">On a mapped site (open its project): add the calibration flight, fly it taking off exactly here, then load its photos. Each photo is found on the map, and the drone’s own height above take-off says how high this spot is in the map’s heights: as closely as the map’s own heights allow (it says how closely). One photo will do; three check each other.</p>
+        <div class="row wrap">
+          <button id="mTkCalFly" class="btn" type="button">Add a calibration flight</button>
+          <label class="btn" id="mTkCalBtn">Load its photos<input type="file" id="mTkCalPhotos" accept="image/jpeg,.jpg,.jpeg" multiple hidden></label>
+        </div>
+        <p class="small" id="mTkCalInfo"></p>
+      </div>
+      <div class="card" id="mSiteCard">
+        <h2>Site model (3D)</h2>
+        <p class="muted small" id="mSiteInfo">Plan around what stands on a site you have mapped: the trees and buildings found in its full 3D model (else its splats), shown here and on the 3D site, and every route checked against them.</p>
+        <div class="row wrap">
+          <button id="mSiteUse" class="btn" type="button">Use this project's site</button>
+          <button id="mPlan3d" class="btn primary" type="button">Plan in 3D</button>
+        </div>
+        <div class="grid2" id="mSiteOpts" hidden>
+          <label class="check"><input type="checkbox" id="mClearOn" checked> Check routes against it</label>
+          <label class="field">Safety margin (m)<input type="number" id="mClearM" min="1" max="50" step="0.5" value="5"></label>
+        </div>
       </div>
       <div class="card" id="missionPreview">
         <h2>Plan</h2>
         <div id="mStats" class="stats"></div>
         <ul id="mAdvice" class="advice"></ul>
         <div id="mMissions"></div>
+        <div class="row wrap" style="margin-top:10px">
+          <button id="mSim" class="btn primary" type="button">▶ Simulate the flight in 3D</button>
+          <label class="btn">Simulate KMZ files<input type="file" id="mSimFile" accept=".kmz,.wpml,.kml" multiple hidden></label>
+        </div>
       </div>
       <div class="card" id="missionExport">
         <h2>Export</h2>
         <div id="mExportFly">
-          <p class="small"><b>DJI Fly (Mini 5 Pro, Mini 4 Pro, Air 3…)</b>: DJI Fly can't import files directly. Make a placeholder waypoint mission in DJI Fly first, then replace its file with this one.</p>
-          <label class="btn">Optional: load your placeholder KMZ<input type="file" id="mPlaceholder" accept=".kmz"></label>
+          <p class="small"><b>DJI Fly (Mini 5 Pro, Mini 4 Pro, Air 3…)</b>: DJI Fly has no import button, so each mission goes in place of a waypoint mission saved in DJI Fly (a placeholder). Add your placeholders here once; from then on each mission is made with its placeholder’s name and drone codes, ready to drop in.</p>
+          <div class="row wrap">
+            <label class="btn">Add DJI Fly placeholders<input type="file" id="mPlaceholder" accept=".kmz,.zip,application/vnd.google-earth.kmz,application/zip,application/octet-stream" multiple hidden></label>
+            <button id="mSlotClear" class="btn" type="button" hidden>Forget them</button>
+          </div>
           <p id="mPlaceholderInfo" class="muted small"></p>
+          <ul id="mSlots" class="send-list"></ul>
+          <ul id="mSend" class="send-list"></ul>
         </div>
         <div class="row wrap">
           <button id="mExportKmz" class="btn primary">Download mission KMZ</button>
           <button id="mExportKml" class="btn">Area KML (DJI Pilot 2 area route)</button>
+          <button id="mExportFlyNew" class="btn" type="button" title="Each mission as a new DJI Fly mission folder with a new ID, to test whether DJI Fly lists missions copied into its folder">DJI Fly: as new missions (test)</button>
         </div>
         <details>
           <summary>How to load it into DJI Fly</summary>
+          <p class="small"><b>Once:</b></p>
           <ol class="small" id="mHowFly">
-            <li>In DJI Fly, open <i>Waypoints</i>, add two or three points anywhere and <b>save</b> the mission. Note its name.</li>
-            <li>Connect the remote controller (RC 2 / RC-N3 phone) to a computer. On the RC 2, the files are under <code>Android/data/dji.go.v5/files/waypoint/</code> (use MTP; on a phone you may need a file manager with access to Android/data).</li>
-            <li>Open the newest folder: it holds a <code>&lt;UUID&gt;.kmz</code> with the same UUID as the folder. Optionally load that file above so this app copies its exact drone model codes.</li>
-            <li>Rename the downloaded KMZ to exactly that <code>&lt;UUID&gt;.kmz</code> and overwrite the original. Keep a backup.</li>
-            <li>Force-close and reopen DJI Fly, open the mission, check the route on the map, then fly it. Stay within visual line of sight and local rules.</li>
+            <li>In DJI Fly, open <i>Waypoints</i>, put two or three points anywhere and <b>save</b>. Make one for each mission you fly in one go (three or four is plenty). DJI Fly names them by date and time; <b>rename them</b> with the ✏ by the name in its waypoint list (e.g. <i>OM 1</i>, <i>OM 2</i>) so they are easy to spot: the name lives in DJI Fly, not in the file, so it stays when the file is replaced.</li>
+            <li>Find their folders: one per mission, named with a long ID, holding <code>&lt;ID&gt;.kmz</code> and an <code>image</code> folder (the newest folders are the ones just made); the picture DJI Fly lists each mission with is <code>map_preview/&lt;ID&gt;/&lt;ID&gt;.jpg</code>. <b>DJI RC 2</b> or an Android phone: <code>Android/data/dji.go.v5/files/waypoint/</code>, from a computer over USB. <b>iPhone</b> (RC-N2/RC-N3): the Files app, <i>On My iPhone → DJI Fly</i>, then <code>wayline_mission</code> or <code>waypoint</code> (by DJI Fly version).</li>
+            <li>Here, <i>Add DJI Fly placeholders</i> and pick those folders zipped (one zip of the whole <code>waypoint</code> folder works), or the <code>.kmz</code> files inside them, not renamed. Type each one’s DJI Fly name next to it. The app keeps them.</li>
           </ol>
+          <p class="small"><b>Each time:</b></p>
+          <ol class="small">
+            <li>By each mission: <b>KMZ</b> gives the <code>&lt;ID&gt;.kmz</code> to copy over the file of the same name inside that placeholder’s folder, <i>Replace</i>. <b>folder</b> gives the mission as DJI Fly keeps it, zipped: its folder (the <code>.kmz</code> and the <code>image</code> folder) and <code>map_preview</code> with a new list picture showing the route and the placeholder’s name in large letters. Open it to unzip (on an iPhone, tap it in Files), then copy both into <code>waypoint/</code>, replacing the old files. On an iPhone they open the share sheet: <i>Save to Files</i>. To reach the <b>RC 2</b>: a computer over USB, or an iPhone over a USB-C cable with an MTP app such as <i>MTP File Transfer</i> (iOS 26; copying is a paid unlock; not yet tried with an RC 2 here).</li>
+            <li>Copy it while DJI Fly is closed, or at least not showing that mission (back out of the waypoint screen first). Then restart DJI Fly (on the RC 2, restarting the controller is surest), open the placeholder by its name: it is now this mission. Check the route on the map and the speed, then fly it. Stay within visual line of sight and local rules.</li>
+          </ol>
+          <p class="small"><b>Test:</b> <i>DJI Fly: as new missions (test)</i> makes every mission as a brand-new DJI Fly mission (new IDs, list pictures named <i>OM 1</i>, <i>OM 2</i>…) in a <code>waypoint</code> folder. Copy what is inside it into DJI Fly’s <code>waypoint</code> folder (adding, not replacing) and restart DJI Fly: if they show up in its list, placeholders are not needed at all. Whether DJI Fly lists missions it did not make itself is not known yet.</p>
+          <p class="small muted">Sending straight to the controller or drone (Bluetooth or a cable) is not possible from a web page: DJI’s link is closed, iPhone browsers have no Bluetooth or USB access, and DJI Fly only reads missions from its own folder.</p>
         </details>
         <details>
           <summary>How to load it into DJI Pilot 2 (Mavic 3 Enterprise)</summary>
@@ -217,5 +534,134 @@
 
 <script src="vendor/leaflet/leaflet.js"></script>
 <script type="module" src="js/app.js"></script>
+<div id="view3d" class="view3d" hidden role="dialog" aria-label="3D view">
+  <canvas id="v3Canvas"></canvas>
+  <div class="v3-top">
+    <strong>3D view</strong>
+    <span id="v3Status" class="v3-status"></span>
+    <button id="v3Close" class="v3-close" aria-label="Close the 3D view">✕</button>
+  </div>
+  <p id="v3Msg" class="v3-msg" hidden></p>
+  <p id="v3Hint" class="v3-hint" hidden></p>
+  <button id="v3Compass" class="v3-compass" title="Face north" aria-label="Face north"><span>N</span></button>
+  <!-- what the chosen view needs that is not made yet: made only when asked (it takes minutes) -->
+  <div id="v3Make" class="v3-make" hidden role="region" aria-live="polite">
+    <div class="v3-make-head"><b id="v3MakeTitle"></b><button id="v3MakeClose" class="v3-make-x" aria-label="Not now" title="Not now">✕</button></div>
+    <p id="v3MakeText" class="small"></p>
+    <label id="v3MakeQ" class="v3-make-q">Quality <select id="v3MakeQuality"><option value="speedy">Speedy: quickest</option><option value="standard">Standard</option><option value="fastfine">Fast fine: sharper</option><option value="fine">Fine: sharper, slow</option><option value="finest">Finest: slowest</option></select></label>
+    <div id="v3MakeProg" class="v3-make-prog" hidden><div class="v3-make-bar"><i id="v3MakeFill"></i></div><span id="v3MakePct" class="small"></span></div>
+    <div class="v3-make-btns"><button id="v3MakeGo" class="btn primary"></button><button id="v3MakeAlt" class="btn"></button><button id="v3MakeCancel" class="btn" hidden>Cancel</button></div>
+  </div>
+  <!-- the settings for what is shown (only those that apply to it) -->
+  <div id="v3Opts" class="v3-opts" hidden>
+    <label data-for="mesh points">Colour <select id="v3Colour"><option value="photo">Photo</option><option value="plain">Plain</option><option value="height">Height</option></select></label>
+    <label data-for="mesh">Height <input type="range" id="v3Exag" min="1" max="5" step="0.5" value="1"> <span id="v3ExagVal">×1</span></label>
+    <label data-for="mesh points" data-map>Model <select id="v3Method"><option value="auto">Auto</option><option value="height">Height map (quick)</option><option value="full">Full 3D (walls; slow the first time)</option></select></label>
+    <label data-for="mesh points" data-map>Detail <select id="v3Detail"><option value="low">Low</option><option value="medium">Medium</option><option value="high">High</option></select></label>
+    <label data-for="splats" title="Photoreal: Gaussian splats' quality (finer: sharper close up, but slower to make). One not made yet is offered to make, never made by itself.">Quality <select id="v3Splat"><option value="speedy">Speedy</option><option value="standard">Standard</option><option value="fastfine">Fast fine</option><option value="fine">Fine</option><option value="finest">Finest</option></select></label>
+    <label data-for="splats" title="Hide the splats that are plainly wrong: the huge or stretched ones and the thin haze round the edge of the site (only hidden: the file keeps them)">Edges <select id="v3Tidy"><option value="0">Show all</option><option value="1">Tidy</option><option value="2">Tidy more</option></select></label>
+    <label data-for="splats" title="Photoreal: shorten needle-like splats while training (a test: a little clearer from low angles and close up, a little softer from where the photos were taken). Kept apart from the others: changing it offers to make that kind if it is not made yet."><input type="checkbox" id="v3Shorten"> Shorten needles</label>
+    <div class="row wrap" data-for="mesh points splats"><button id="v3Top" class="btn small">View from above</button><button id="v3Save" class="btn small" title="The whole project, with the 3D models, splats and this view, to open again later">Save project</button></div>
+  </div>
+  <!-- making a video of a move round the model (js/video.js) -->
+  <div id="v3Video" class="v3-opts v3-video" hidden role="region" aria-label="Make a video">
+    <div class="v3-make-head"><b>Make a video</b><button id="vidClose" class="v3-make-x" aria-label="Close" title="Close">✕</button></div>
+    <div id="vidSetup">
+      <label>Move <select id="vidMove"><option value="orbit">Orbit: a full turn round</option><option value="arc">Arc: a quarter turn</option><option value="flyby">Flyby: a straight pass</option><option value="rise">Rise: up and back from low down</option><option value="push">Push in: closer</option><option value="top">From above: a slow spin</option><option value="mine" id="vidMine" disabled>Your moves (recorded)</option></select></label>
+      <label id="vidDirRow">Way round <select id="vidDir"><option value="1">Clockwise</option><option value="-1">Anticlockwise</option></select></label>
+      <label id="vidSecsRow">Length <select id="vidSecs"><option value="5">5 s</option><option value="8">8 s</option><option value="12" selected>12 s</option><option value="20">20 s</option><option value="30">30 s</option></select></label>
+      <label>Shape <select id="vidShape"><option value="16:9">Wide 16:9</option><option value="9:16">Tall 9:16 (phone, stories)</option><option value="1:1">Square</option><option value="screen">As the screen</option></select></label>
+      <label>Size <select id="vidSize"><option value="720">720p</option><option value="1080" selected>1080p</option></select></label>
+      <p id="vidNote" class="small muted"></p>
+      <div class="row wrap"><button id="vidPreview" class="btn small">Preview</button><button id="vidRec" class="btn small" title="Record your own moves round the model, then make them into a video">⏺ Record</button><button id="vidMake" class="btn small primary">Make video</button></div>
+    </div>
+    <div id="vidProg" class="v3-make-prog" hidden><p id="vidStage" class="small"></p><div class="v3-make-bar"><i id="vidFill"></i></div><span id="vidPct" class="small"></span> <button id="vidCancel" class="btn small">Cancel</button></div>
+    <div id="vidDone" hidden>
+      <video id="vidPlay" class="vid-play" controls playsinline loop muted></video>
+      <p id="vidInfo" class="small muted"></p>
+      <div class="row wrap"><button id="vidShare" class="btn small primary">Share…</button><button id="vidSave" class="btn small">Download</button><button id="vidAgain" class="btn small">Another</button></div>
+    </div>
+  </div>
+  <div id="vidRecBar" class="vid-rec" hidden role="status"><i class="vid-dot" aria-hidden="true"></i> Recording <span id="vidRecT">0:00</span> <button id="vidRecStop" class="btn small">Stop</button></div>
+  <div class="v3-bar">
+    <div class="seg" role="group" aria-label="Show"><button data-v3show="mesh" class="on">Surface</button><button data-v3show="points">Points</button><button data-v3show="splats" title="Gaussian splats: how the photos saw it (made when you ask: minutes)">Photoreal</button></div>
+    <button id="v3OptsBtn" class="btn small v3-ic" aria-expanded="false" aria-controls="v3Opts" title="Options"><span aria-hidden="true">⚙</span><span class="tx">Options</span></button>
+    <button id="v3Reset" class="btn small v3-ic" title="Back to the whole model" aria-label="Reset the view"><span aria-hidden="true">⟲</span><span class="tx">Reset view</span></button>
+    <span class="v3-gap"></span>
+    <button id="v3VideoBtn" class="btn small v3-ic" aria-expanded="false" aria-controls="v3Video" title="Make a video: an orbit, a flyby or your own moves"><span aria-hidden="true">🎬</span><span class="tx">Video</span></button>
+    <button id="v3Flight" class="btn small v3-ic" title="Replay the flight that took the photos, over this model"><span aria-hidden="true">✈</span><span class="tx">Flight</span></button>
+    <button id="v3Download" class="btn small v3-ic" title="Download"><span aria-hidden="true">⬇</span><span class="tx" id="v3DownloadText">Download</span></button>
+  </div>
+</div>
+
+<dialog id="aiDialog" class="ai-dialog" aria-labelledby="aiTitle">
+  <div class="ai-head"><h2 id="aiTitle">Get help from an AI with the coordinates</h2><button type="button" class="ai-close" aria-label="Close" title="Close">✕</button></div>
+  <ol class="small ai-steps">
+    <li><b>Copy</b> or <b>download</b> the brief. It describes the flight, the photo positions and how the app read your GCP file.</li>
+    <li>Open an AI chat (Claude, ChatGPT or similar), paste the brief, and attach your survey files: the GCP list, the survey or job report, the base station or NTRIP details, and anything else that names a coordinate system.</li>
+    <li>It sends back the points as latitude/longitude in a CSV. Paste that below, or save it and use <i>Load GCP file</i>. Marks you made in the photos are kept by point name.</li>
+  </ol>
+  <div class="row wrap"><button type="button" class="btn primary" id="aiCopy">Copy brief</button><button type="button" class="btn" id="aiDownload">Download brief</button><span id="aiSize" class="muted small"></span></div>
+  <details class="ai-preview"><summary class="small">Show the brief</summary><textarea id="aiText" readonly rows="12" aria-label="The brief"></textarea></details>
+  <label class="field ai-paste">The AI's file<textarea id="aiPaste" rows="6" spellcheck="false" placeholder="name,lat,lon,height,type&#10;GCP1,51.50123456,-0.12345678,12.345,control"></textarea></label>
+  <div class="row wrap"><button type="button" class="btn primary" id="aiUse" disabled>Use these points</button><span id="aiPasteMsg" class="small"></span></div>
+  <p class="muted small">The brief contains the site's location and the photo positions. Nothing leaves this device unless you paste or upload it somewhere.</p>
+</dialog>
+<dialog id="planDialog" class="plan-dialog" aria-labelledby="planTitle">
+  <div class="ai-head"><h2 id="planTitle">Survey plan</h2><button type="button" class="ai-close" aria-label="Close" title="Close">✕</button></div>
+  <div class="plan-body">
+    <form class="plan-form" onsubmit="return false">
+      <fieldset><legend>Sheet</legend>
+        <div class="grid3">
+          <label class="field">Paper<select data-p="paper"><option>A4</option><option selected>A3</option><option>A2</option><option>A1</option><option>A0</option></select></label>
+          <label class="field">Orientation<select data-p="orient"><option value="landscape">Landscape</option><option value="portrait">Portrait</option></select></label>
+          <label class="field">Scale<select data-p="scale"></select></label>
+        </div>
+        <label class="field">Background<select data-p="background">
+          <option value="ortho">Photo map</option><option value="ortho-height">Photo map, coloured by height</option><option value="ortho-slope">Photo map, coloured by slope</option>
+          <option value="height">Height colours</option><option value="slope">Slope colours</option><option value="none">None (lines only)</option></select></label>
+      </fieldset>
+      <fieldset><legend>Show</legend>
+        <div class="checks">
+          <label class="check"><input type="checkbox" data-s="contours" checked> Contours</label>
+          <label class="check"><input type="checkbox" data-s="measures" checked> Measurements</label>
+          <label class="check"><input type="checkbox" data-s="sections" checked> Sections, transects</label>
+          <label class="check"><input type="checkbox" data-s="labels" checked> Labels</label>
+          <label class="check"><input type="checkbox" data-s="gcps" checked> Ground control</label>
+          <label class="check"><input type="checkbox" data-s="outline" checked> Edge of the survey</label>
+          <label class="check"><input type="checkbox" data-s="photos"> Photo positions</label>
+          <label class="check"><input type="checkbox" data-s="gridLines"> Grid lines (not just crosses)</label>
+        </div>
+        <div class="grid2">
+          <label class="field">Contour every (m)<input type="number" min="0.05" step="0.05" data-p="contourStep" placeholder="auto"></label>
+          <label class="field">PDF detail<select data-p="dpi"><option value="150">150 dpi (smaller file)</option><option value="200" selected>200 dpi</option><option value="300">300 dpi (print)</option></select></label>
+        </div>
+        <label class="check"><input type="checkbox" data-p="extraSheets" checked> Add sheets with the measurements table and the section drawings</label>
+      </fieldset>
+      <fieldset><legend>Title block</legend>
+        <label class="field">Title<input data-f="title" placeholder="Drone survey"></label>
+        <div class="grid2">
+          <label class="field">Site<input data-f="site"></label>
+          <label class="field">Client<input data-f="client"></label>
+          <label class="field">Drawing no.<input data-f="drawing_no"></label>
+          <label class="field">Revision<input data-f="revision" placeholder="A"></label>
+          <label class="field">Drawn by<input data-f="drawn_by"></label>
+          <label class="field">Checked by<input data-f="checked_by"></label>
+          <label class="field">Date<input type="date" data-f="date"></label>
+          <label class="field" data-gcp-only>Height datum<input data-f="datum" placeholder="e.g. ODN"></label>
+        </div>
+        <label class="field">Notes<textarea data-p="notes" rows="2" placeholder="Anything to add to the survey notes on the sheet"></textarea></label>
+      </fieldset>
+    </form>
+    <div class="plan-side">
+      <div class="plan-preview"><canvas id="planCanvas" aria-label="Preview of the sheet"></canvas><p class="plan-wait muted small" hidden>Drawing the preview…</p></div>
+      <div class="plan-nav row"><button type="button" class="btn" data-act="prev" aria-label="Previous sheet">‹</button><span id="planSheet" class="small"></span><button type="button" class="btn" data-act="next" aria-label="Next sheet">›</button></div>
+      <p id="planInfo" class="muted small"></p>
+      <div class="row wrap"><button type="button" class="btn primary" id="planPdf">Download PDF</button><button type="button" class="btn" id="planQgis">Download QGIS package</button></div>
+      <p class="muted small">The QGIS package is a zip: the photo map and every layer in a GeoPackage, the elevation model, and a styled QGIS project with this sheet as a print layout. Use your own layout template with it if you have one.</p>
+      <p id="planStatus" class="small" role="status"></p>
+    </div>
+  </div>
+</dialog>
 </body>
 </html>

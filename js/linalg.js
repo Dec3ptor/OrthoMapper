@@ -65,8 +65,8 @@ export function orthonormalize(R) {
 }
 
 /** In-place Cholesky solve of SPD system A x = b (A n×n row-major Float64Array). Returns x or null. */
-export function choleskySolve(Ain, b, n) {
-  const L = new Float64Array(Ain);
+export function choleskySolve(Ain, b, n, work = null) {
+  const L = work ? (work.set(Ain), work) : new Float64Array(Ain);
   for (let j = 0; j < n; j++) {
     let s = L[j * n + j];
     for (let k = 0; k < j; k++) s -= L[j * n + k] * L[j * n + k];

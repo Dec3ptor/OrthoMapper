@@ -6,6 +6,20 @@ import { expSO3, logSO3, mat3Mul, mat3T, choleskySolve, spdInverse, orthonormali
 
 const KIDX = Object.fromEntries(KPARAMS.map((k, i) => [k, i]));
 
+// The per-observation working arrays (residuals, Jacobians, weights: 35 numbers per observation,
+// hundreds of MB for a big flight) are kept between the adjustments of one alignment instead of
+// being made new each time: Safari's JavaScript engine is slow to hand freed arrays back, and three
+// adjustments' worth at once is more than a phone allows. releaseScratch() lets them go.
+const scratch = new Map();
+function work(name, n) {
+  let a = scratch.get(name);
+  if (!a || a.length < n) { scratch.delete(name); a = new Float64Array(n); scratch.set(name, a); }
+  else a.fill(0, 0, n);
+  return a.subarray(0, n);
+}
+/** Let go of the working arrays kept between adjustments (at the end of an alignment). */
+export function releaseScratch() { scratch.clear(); }
+
 function inv3(m, out) {
   const a = m[0], b = m[1], c = m[2], d = m[3], e = m[4], f = m[5], g = m[6], h = m[7], i = m[8];
   const A = e * i - f * h, B = -(d * i - f * g), C = d * h - e * g;
@@ -23,7 +37,9 @@ function inv3(m, out) {
  *   cams: [{ R, C, k, priorC, sigC:[3], priorR, sigR:[3] (rad), fixed }],
  *   intr: [{ K, free: ['f','k1',...], prior: K0, sigma: { f: px, k1: .. } }],
  *   X: Float64Array(3M), obsCam, obsPt: Int32Array, obsU, obsV: Float64Array, ptStart: Int32Array(M+1)
- *   (observations sorted by point)
+ *   (observations sorted by point),
+ *   ptPrior, ptW: Float64Array(3M), optional: a known position for some points (ground control) and
+ *   its weight per axis (1/σ², 0 for free points)
  * }
  */
 export function bundleAdjust(P, opts = {}) {
@@ -39,7 +55,7 @@ export function bundleAdjust(P, opts = {}) {
   const dim = gOff[NG];
   const KMAX = Math.max(1, ...G);
   const jo = newJacOut();
-  const R2 = new Float64Array(O * 2), JC = new Float64Array(O * 12), JK = new Float64Array(O * 2 * KMAX), JP = new Float64Array(O * 6), WT = new Float64Array(O);
+  const R2 = work('R2', O * 2), JC = work('JC', O * 12), JK = work('JK', O * 2 * KMAX), JP = work('JP', O * 6), WT = work('WT', O);
   const huber2 = huber * huber;
   const rho = (s) => (s <= huber2 ? s : 2 * huber * Math.sqrt(s) - huber2);
   const camK = Int32Array.from(P.cams, (c) => c.k);
@@ -78,6 +94,10 @@ export function bundleAdjust(P, opts = {}) {
   const Wbuf = new Float64Array(maxGroups * KMAX * 3 + maxGroups * 18), Ybuf = new Float64Array(maxGroups * Math.max(6, KMAX) * 3);
   const wOff = new Int32Array(maxGroups + 1);
   const Vp = new Float64Array(9), Vi = new Float64Array(M * 9), gp = new Float64Array(M * 3);
+  // points with a known position (ground control points)
+  const pW = P.ptW || null, pPrior = P.ptPrior || null;
+  const priorPts = [];
+  if (pW) for (let p = 0; p < M; p++) if (pW[3 * p] > 0 || pW[3 * p + 1] > 0 || pW[3 * p + 2] > 0) priorPts.push(p);
 
   function priorCost() {
     let c = 0;
@@ -88,9 +108,12 @@ export function bundleAdjust(P, opts = {}) {
     P.intr.forEach((it, k) => {
       for (const q of kFree[k]) { const n = KPARAMS[q]; const s = it.sigma?.[n]; if (s) c += ((it.K[n] - it.prior[n]) / s) ** 2; }
     });
+    for (const p of priorPts) for (let a = 0; a < 3; a++) c += pW[3 * p + a] * (P.X[3 * p + a] - pPrior[3 * p + a]) ** 2;
     return c;
   }
-  const Xt = [0, 0, 0];
+  const Xt = [0, 0, 0], PR = new Float64Array(3);
+  // per-iteration copies, made once (a new copy every iteration is garbage Safari is slow to clear)
+  const saveX = new Float64Array(P.X.length), dense = dim <= 1800 ? [new Float64Array(dim * dim), new Float64Array(dim * dim)] : null;
   function evalCost(fill) {
     let cost = 0, sse = 0, n = 0;
     for (let p = 0; p < M; p++) {
@@ -111,7 +134,7 @@ export function bundleAdjust(P, opts = {}) {
           for (let q = 0; q < kf.length; q++) { JK[o * 2 * KMAX + q] = jo.JK[kf[q]]; JK[o * 2 * KMAX + KMAX + q] = jo.JK[8 + kf[q]]; }
           cost += rho(s); sse += s; n++;
         } else {
-          const pr = project(it.K, cam.R, cam.C, Xt[0], Xt[1], Xt[2]);
+          const pr = project(it.K, cam.R, cam.C, Xt[0], Xt[1], Xt[2], Infinity, PR);
           if (!pr) continue;
           const s = (pr[0] - P.obsU[o]) ** 2 + (pr[1] - P.obsV[o]) ** 2;
           cost += rho(s); sse += s; n++;
@@ -201,6 +224,9 @@ export function bundleAdjust(P, opts = {}) {
           for (let d = 0; d < 3; d++) Vp[a * 3 + d] += w * (JP[J + a] * JP[J + d] + JP[J + 3 + a] * JP[J + 3 + d]);
         }
       }
+      if (pW && (pW[3 * p] > 0 || pW[3 * p + 1] > 0 || pW[3 * p + 2] > 0)) {
+        for (let a = 0; a < 3; a++) { const w = pW[3 * p + a]; Vp[a * 4] += w; g3[a] -= w * (P.X[3 * p + a] - pPrior[3 * p + a]); }
+      }
       for (let a = 0; a < 3; a++) Vp[a * 4] += lambda * Vp[a * 4] + 1e-9;
       const VI = Vi.subarray(p * 9, p * 9 + 9);
       if (!inv3(Vp, VI)) { VI.fill(0); continue; }
@@ -227,11 +253,11 @@ export function bundleAdjust(P, opts = {}) {
         }
       }
     }
-    const dx = solveBlocks(blocks, blockList, diagSlot, b, NG, gOff, gSz, dim);
+    const dx = solveBlocks(blocks, blockList, diagSlot, b, NG, gOff, gSz, dim, dense);
     if (!dx) { lambda *= 10; continue; }
     const saveCams = P.cams.map((c) => ({ R: c.R.slice(), C: c.C.slice() }));
     const saveK = P.intr.map((itr) => ({ ...itr.K }));
-    const saveX = Float64Array.from(P.X);
+    saveX.set(P.X);
     for (let p = 0; p < M; p++) {
       const ng = pointW(p), g0 = pgStart[p];
       let r0 = gp[3 * p], r1 = gp[3 * p + 1], r2 = gp[3 * p + 2];
@@ -269,9 +295,9 @@ export function bundleAdjust(P, opts = {}) {
 }
 
 /** Solve the reduced camera system: dense Cholesky when small, otherwise block-Jacobi PCG. */
-function solveBlocks(data, list, diagSlot, b, NG, gOff, gSz, dim) {
+function solveBlocks(data, list, diagSlot, b, NG, gOff, gSz, dim, dense = null) {
   if (dim <= 1800) {
-    const A = new Float64Array(dim * dim);
+    const A = dense ? dense[0].fill(0) : new Float64Array(dim * dim);
     for (const [g1, g2, off] of list) {
       const s1 = gSz[g1], s2 = gSz[g2], o1 = gOff[g1], o2 = gOff[g2];
       for (let a = 0; a < s1; a++) for (let d = 0; d < s2; d++) {
@@ -280,7 +306,7 @@ function solveBlocks(data, list, diagSlot, b, NG, gOff, gSz, dim) {
         A[(o2 + d) * dim + o1 + a] = v;
       }
     }
-    const x = choleskySolve(A, b, dim);
+    const x = choleskySolve(A, b, dim, dense && dense[1]);
     if (x) return x;
   }
   const pre = new Array(NG);
@@ -337,7 +363,11 @@ function solveBlocks(data, list, diagSlot, b, NG, gOff, gSz, dim) {
  * Returns { P, trackIds } (tracks that triangulated).
  */
 export function problemFromTracks(tracks, camOf, cams, intr, { maxTracks = Infinity, minAngleDeg = 0.5 } = {}) {
-  const X = [], obsCam = [], obsU = [], obsV = [], ptStart = [0], trackIds = [];
+  // typed arrays sized for every track (a big flight has millions of observations), trimmed at the end
+  const capPts = Math.min(tracks.n, maxTracks), capObs = tracks.start[tracks.n] || 0;
+  const X = new Float64Array(3 * capPts), obsCam = new Int32Array(capObs), obsU = new Float64Array(capObs), obsV = new Float64Array(capObs);
+  const ptStart = new Int32Array(capPts + 1), trackIds = [];
+  let M = 0, O = 0;
   const minCos = Math.cos(minAngleDeg * Math.PI / 180);
   for (let t = 0; t < tracks.n && trackIds.length < maxTracks; t++) {
     const s = tracks.start[t], e = tracks.start[t + 1];
@@ -358,13 +388,13 @@ export function problemFromTracks(tracks, camOf, cams, intr, { maxTracks = Infin
     if (!ok) continue;
     for (let a = 0; a < dirs.length; a++) for (let c = a + 1; c < dirs.length; c++) maxAng = Math.max(maxAng, 1 - (dirs[a][0] * dirs[c][0] + dirs[a][1] * dirs[c][1] + dirs[a][2] * dirs[c][2]));
     if (1 - maxAng > minCos) continue;
-    X.push(...Xp);
-    for (const o of obs) { obsCam.push(o.ci); obsU.push(o.u); obsV.push(o.v); }
-    ptStart.push(obsCam.length);
+    X[3 * M] = Xp[0]; X[3 * M + 1] = Xp[1]; X[3 * M + 2] = Xp[2];
+    for (const o of obs) { obsCam[O] = o.ci; obsU[O] = o.u; obsV[O] = o.v; O++; }
+    ptStart[++M] = O;
     trackIds.push(t);
   }
   return {
-    P: { cams, intr, X: Float64Array.from(X), obsCam: Int32Array.from(obsCam), obsU: Float64Array.from(obsU), obsV: Float64Array.from(obsV), ptStart: Int32Array.from(ptStart) },
+    P: { cams, intr, X: X.slice(0, 3 * M), obsCam: obsCam.slice(0, O), obsU: obsU.slice(0, O), obsV: obsV.slice(0, O), ptStart: ptStart.slice(0, M + 1) },
     trackIds,
   };
 }

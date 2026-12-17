@@ -1,0 +1,509 @@
+// The 3D model of a finished map, for the 3D view and the 3D model files, made one of two ways:
+// - height map: the surface seen from above (the dense or tie-point surface) as a simplified triangle
+//   mesh trimmed to the mapped ground (made in a worker), with the map drawn as its texture. Quick,
+//   and right for straight-down photos, but walls and the sides of things are only slopes.
+// - full 3D: a depth map for every photo (mvs.js), fused into a 3D point cloud, meshed (mesh3d.js)
+//   and textured from the photos themselves (texture3d.js): walls, vehicles and overhangs where the
+//   photos saw them (angled photos, orbits). Slower.
+// Kept for the next use until the alignment, the map or the area changes.
+import { modelBounds } from './mesh.js';
+import { renderOrtho, nativeRes } from './gridmap.js';
+import { LocalFrame, insideFn } from './geo.js';
+import { heightFn, quantile } from './surface.js';
+import { projectDSM } from './meshdsm.js';
+import { RAMPS, rampLUT } from './measure.js';
+import { planViews, Fusion } from './mvs.js';
+import { enabledImages } from './dataset.js';
+import { mapLimit } from './pool.js';
+import { timingText } from './splat.js';
+
+/** Mesh detail: the triangle budget, and for full 3D the depth maps' size (long side, pixels). */
+export const DETAIL = {
+  low: { label: 'Low', tris: 250e3, depth: 640 },
+  medium: { label: 'Medium', tris: 1e6, depth: 960 },
+  high: { label: 'High', tris: 3e6, depth: 1280 },
+};
+
+/** How the model is made: 'auto' picks full 3D when at least a quarter of the photos are tilted. */
+export const METHODS = {
+  auto: 'Auto',
+  height: 'Height map',
+  full: 'Full 3D',
+};
+const MB = 1024 * 1024;
+/** A worker job's progress (fractions only: the pool also says when a job starts). */
+const frac = (fn) => (fn ? (p) => { if (typeof p === 'number') fn(p); } : null);
+
+/** 'height' or 'full' for a method setting (see METHODS). */
+export function resolveMethod(project, method = 'auto') {
+  if (method === 'height' || method === 'full') return method;
+  const ims = enabledImages(project.ds).filter((im) => im.aligned);
+  const tilted = ims.filter((im) => im.ypr0 && im.ypr0.pitch > -70).length;
+  return ims.length && tilted >= 0.25 * ims.length ? 'full' : 'height';
+}
+
+/** The surface the model is made of: the dense surface when there is one, else the map's. */
+export const modelSurface = (r) => r.dense?.surface || r.surface;
+
+const areaKey = (a) => (a ? a.map((p) => p[0].toFixed(2) + ',' + p[1].toFixed(2)).join(';') : '');
+
+/**
+ * The mesh (see mesh.js), in the map's local frame (metres east, north and up from the take-off
+ * point; x and y relative to mesh.origin), with .bounds: the box it was cut from.
+ */
+export async function modelMesh(project, detail = 'medium', onProgress) {
+  const r = project.recon, S = projectDSM(project) || modelSurface(r), area = project.areaENU?.() || null;
+  const key = detail + '|' + areaKey(area), c = project.cache3d?.mesh;
+  if (c && c.S === S && c.key === key) return c.mesh;
+  const bounds = modelBounds(S, r.coverage, area);
+  if (!bounds) throw new Error('nothing is mapped to make a 3D model of');
+  const small = project.mobile || project.lowMem;
+  const plain = S.plane ? { plane: S.plane } : { x0: S.x0, y0: S.y0, cell: S.cell, w: S.w, h: S.h, z: S.z };
+  const cov = r.coverage ? { x0: r.coverage.x0, y0: r.coverage.y0, cell: r.coverage.cell, w: r.coverage.w, h: r.coverage.h, z: r.coverage.z } : null;
+  const mesh = await project.pool.run('mesh', { S: plain, cov, area, bounds, maxCells: S.plane ? 1e6 : small ? 3e6 : 9e6, maxTris: (DETAIL[detail] || DETAIL.medium).tris }, [], frac(onProgress));
+  mesh.bounds = bounds;
+  (project.cache3d ||= {}).mesh = { S, key, mesh };
+  return mesh;
+}
+
+/** Texture sizes: for the 3D view, and for files (larger on a computer). */
+export const texSize = (project, forFile) => (forFile && !project.mobile && !project.lowMem ? { side: 8192, pixels: 48e6 } : { side: 4096, pixels: 16e6 });
+
+/**
+ * The map drawn over the box [x0, y0, x1, y1] (local frame), at the map's own detail or as fine as
+ * the size allows: { canvas, x0, y1, res, w, h } (gaps grey: model files have no transparency).
+ */
+export async function modelTexture(project, bounds, { side, pixels }, onProgress) {
+  const [x0, y0, x1, y1] = bounds, m = project.map;
+  const key = bounds.join(',') + '|' + side + '|' + pixels, c = project.cache3d?.tex;
+  if (c && c.map === m && c.key === key) return c.tex;
+  const f = project.ds.frame, F = new LocalFrame(f.lat0, f.lon0, f.h0);
+  const res = Math.max(nativeRes(m.z, f.lat0), (x1 - x0) / side, (y1 - y0) / side, Math.sqrt(((x1 - x0) * (y1 - y0)) / pixels));
+  const w = Math.max(1, Math.ceil((x1 - x0) / res)), h = Math.max(1, Math.ceil((y1 - y0) / res));
+  const canvas = await renderOrtho({ store: project.store, z: m.z, minZ: m.minZ }, (x, y) => F.toGeodetic(x, y, 0), { x0, y1, res, w, h }, null, { block: 512, onProgress });
+  const g = canvas.getContext('2d');
+  g.setTransform(1, 0, 0, 1, 0, 0);
+  g.globalCompositeOperation = 'destination-over';
+  g.fillStyle = '#808080'; g.fillRect(0, 0, w, h);
+  g.globalCompositeOperation = 'source-over';
+  const tex = { canvas, x0, y1, res, w, h };
+  if (c) { c.tex.canvas.width = c.tex.canvas.height = 0; }
+  (project.cache3d ||= {}).tex = { map: m, key, tex };
+  return tex;
+}
+
+/** Forget the model (a new map, or memory needed). */
+export function dropModel(project) {
+  const c = project.cache3d;
+  for (const t of [c?.tex?.tex, c?.fullTex?.tex]) if (t) t.canvas.width = t.canvas.height = 0;
+  project.cache3d = null;
+}
+
+/**
+ * The model for the 3D view or a file, either way (see the top): { kind ('height' | 'full'), mesh:
+ * { pos (x, y relative to origin, z), idx, uv (texture, 0..1 from its top left), nv, nt, origin,
+ * bounds, step, tolerance }, tex: { canvas, w, h }, cloud (full 3D: the fused points) }.
+ * onProgress(what, fraction).
+ */
+export async function model3D(project, { detail = 'medium', method = 'auto', forFile = false, texture = true } = {}, onProgress = () => {}) {
+  if (resolveMethod(project, method) === 'full') {
+    const { mesh, cloud } = await fullMesh(project, detail, onProgress);
+    const tex = texture ? await fullTexture(project, mesh, texSize(project, forFile), onProgress) : null;
+    return { kind: 'full', mesh: tex ? tex.mesh : mesh, tex: tex && { canvas: tex.canvas, w: tex.w, h: tex.h }, cloud };
+  }
+  const mesh = await modelMesh(project, detail, (p) => onProgress('Making the 3D model', p));
+  if (!texture) return { kind: 'height', mesh, tex: null };
+  const tex = await modelTexture(project, mesh.bounds, texSize(project, forFile), (p) => onProgress('Drawing the map onto it', p));
+  // the texture's place for each corner: the map's box
+  if (mesh.uvFor !== tex) {
+    const [ox, oy] = mesh.origin, uv = new Float32Array(2 * mesh.nv);
+    for (let i = 0; i < mesh.nv; i++) { uv[2 * i] = (mesh.pos[3 * i] + ox - tex.x0) / (tex.w * tex.res); uv[2 * i + 1] = (tex.y1 - mesh.pos[3 * i + 1] - oy) / (tex.h * tex.res); }
+    mesh.uv = uv; mesh.uvFor = tex;
+  }
+  return { kind: 'height', mesh, tex: { canvas: tex.canvas, w: tex.w, h: tex.h } };
+}
+
+/** The photos full 3D uses: aligned, with their grey copies (made again when the project was opened from a file). */
+async function photos3D(project, what, grey = true, onProgress = null) {
+  const ims = enabledImages(project.ds).filter((im) => im.aligned);
+  if (project.readyPhotos) await project.readyPhotos(ims, what, { grey, onProgress });
+  return grey ? ims.filter((im) => (project.hasGrey ? project.hasGrey(im.id) : project.prep.has(im.id))) : ims;
+}
+
+/**
+ * Full 3D's point cloud: a depth map per photo (in the workers), fused as each map and its
+ * neighbours are in (see mvs.js Fusion). Points beyond 1.6 times a photo's median tie-point
+ * distance (the far background of an angled photo) are left out, as is everything outside the area
+ * to map. Returns { xyz, rgb, nrm, views, n, spacing }.
+ */
+export async function fullCloud(project, detail = 'medium', onProgress = () => {}) {
+  const r = project.recon, ds = project.ds, area = project.areaENU?.() || null;
+  const small = project.mobile || project.lowMem;
+  const target = Math.min((DETAIL[detail] || DETAIL.medium).depth, small ? 720 : Infinity);
+  const key = target + '|' + areaKey(area), c = project.cache3d?.cloud;
+  // (points made before they carried their sizes are made again: their mesh could be a lattice)
+  if (c && c.r === r && c.key === key && c.cloud.size) return c.cloud;
+  const ims = await photos3D(project, 'Full 3D', true, onProgress);
+  if (ims.length < 2) throw new Error('full 3D needs at least two aligned photos');
+  const cams = ims.map((im) => ({ K: ds.cameras[im.cam].K, R: im.R, C: im.C }));
+  const plan = planViews(cams, r.points.xyz, r.points.n, { maxN: small ? 4 : 5 });
+  const inA = area ? insideFn(area) : null;
+  const F = new Fusion(plan.map((p) => p.nb), { minViews: 2, tol: 0.01, inside: inA ? (x, y) => inA(x, y) : null });
+  const N = ims.length, part = new Float64Array(N);
+  let fused = 0, gpuMaps = 0;
+  const t0 = performance.now();
+  const tell = () => onProgress(`Depth maps (${fused} of ${N} joined)`, part.reduce((a, b) => a + b, 0) / N);
+  // one fusing run at a time, each until nothing more is ready
+  let chain = Promise.resolve();
+  const fuseReady = () => (chain = chain.then(async () => {
+    for (let list = F.ready(); list.length; list = F.ready()) {
+      for (const i of list) {
+        if (F.fused[i]) continue;
+        F.fuse(i); fused++; tell();
+        await new Promise((res) => setTimeout(res, 0)); // (the page stays responsive)
+      }
+    }
+    F.release();
+  }));
+  await mapLimit(ims.map((_, i) => i), project.poolSize, async (i) => {
+    const P = plan[i], im = ims[i];
+    if (!P.nb.length || !(P.dmax > P.dmin)) { F.add(i, { K: cams[i].K, R: im.R, C: im.C, w: 1, h: 1, depth: new Float32Array(1), rgb: null }); part[i] = 1; await fuseReady(); return; }
+    const g = project.greyArg(im.id), G = Math.max(g.w, g.h);
+    const halve = G > 1.3 * target ? (G > 2.6 * target ? 2 : 1) : 0, px = (g.w * g.h) / 4 ** halve;
+    // (an angled photo looks far past the subject: keep its depths to a little past the tie points')
+    const cap = Math.min(P.dmax, 1.6 * P.dmed);
+    const job = {
+      ref: { grey: g, K: cams[i].K, R: im.R, C: im.C, file: project.files.get(im.id) },
+      nbs: P.nb.map((j) => ({ grey: project.greyArg(ims[j].id), K: cams[j].K, R: ims[j].R, C: ims[j].C })),
+      halve, dmin: P.dmin, dmax: cap * 1.1, zlo: P.zlo, zhi: P.zhi, gpu: !!project.gpu?.dense,
+    };
+    const mem = ((P.nb.length + 1) * g.w * g.h * 6 + px * 110) / MB + 30;
+    const res = await project.pool.run('depth3d', job, [], frac((f) => { part[i] = f; tell(); }), mem);
+    part[i] = 1;
+    if (res.gpuError && project.gpu) project.gpuFailed('full 3D depth maps', res.gpuError);
+    if (res.gpu) gpuMaps++;
+    F.add(i, { K: res.K, R: im.R, C: im.C, w: res.w, h: res.h, depth: res.depth, rgb: res.rgb, maxDepth: cap });
+    await fuseReady();
+  });
+  await fuseReady();
+  const cloud = F.result();
+  project.log?.(`Full 3D: ${N} depth maps (${gpuMaps ? (gpuMaps === N ? 'on the GPU' : `${gpuMaps} on the GPU`) : 'on the CPU'}), ${cloud.n.toLocaleString('en-GB')} points, in ${((performance.now() - t0) / 1000).toFixed(0)} s.`);
+  if (cloud.n < 200) throw new Error('the photos gave too few 3D points for a full 3D model (they may not overlap enough, or see too little texture); try the height map');
+  (project.cache3d ||= {}).cloud = { r, key, cloud };
+  return cloud;
+}
+
+/** An even share of the cloud's points, at most `most` (the mesh needs only a few per voxel face). */
+function shareOf(cloud, most) {
+  if (cloud.n <= most) return { xyz: cloud.xyz, nrm: cloud.nrm, size: cloud.size || null, n: cloud.n };
+  const keep = Math.floor(most), xyz = new Float32Array(3 * keep), nrm = new Int8Array(3 * keep), size = cloud.size ? new Float32Array(keep) : null;
+  for (let k = 0; k < keep; k++) {
+    const i = Math.floor((k * cloud.n) / keep);
+    xyz.set(cloud.xyz.subarray(3 * i, 3 * i + 3), 3 * k); nrm.set(cloud.nrm.subarray(3 * i, 3 * i + 3), 3 * k);
+    if (size) size[k] = cloud.size[i];
+  }
+  return { xyz, nrm, size, n: keep };
+}
+
+/**
+ * Full 3D's mesh (in a worker): the voxel about one and a half times the points' spacing, or
+ * coarser so that the mesh before simplifying is at most about three times the triangle budget.
+ * Gaps in the points next to the surface are bridged (mesh3d.js bridgeGaps); guesses running off
+ * past the points are left out.
+ */
+export async function fullMesh(project, detail = 'medium', onProgress = () => {}) {
+  const cloud = await fullCloud(project, detail, onProgress);
+  const maxTris = (DETAIL[detail] || DETAIL.medium).tris, c = project.cache3d?.fullMesh;
+  if (c && c.cloud === cloud && c.maxTris === maxTris) return { mesh: c.mesh, cloud };
+  const spacing = cloud.spacing || 0.05, area = cloud.n * spacing * spacing;
+  const voxel = Math.max(1.5 * spacing, Math.sqrt((2 * area) / (3 * maxTris)));
+  onProgress('Making the mesh', 0);
+  const P = shareOf(cloud, Math.min(project.mobile || project.lowMem ? 2.5e6 : 10e6, Math.max(1e6, (8 * area) / (voxel * voxel))));
+  // (memory: the points, the grid with its bridged gaps, the mesh before simplifying)
+  const mesh = await project.pool.run('mesh3d', { P, voxel, maxTris }, [], frac((p) => onProgress('Making the mesh', p)), (P.n * 160 + 3 * maxTris * 200) / MB + 120);
+  if (!mesh.nt) throw new Error('the 3D points gave no surface');
+  mesh.tolerance = 0;
+  (project.cache3d ||= {}).fullMesh = { cloud, maxTris, mesh };
+  return { mesh, cloud };
+}
+
+/**
+ * Full 3D as a closed solid, for 3D printing (STL): the surface everywhere (the coarse surface where
+ * there are no points), with flat sides and base where it meets the edges of its box, at a voxel
+ * coarse enough that the box's footprint has at most about 250 000 (a phone: 120 000) voxels.
+ */
+export async function fullSolid(project, detail = 'medium', onProgress = () => {}) {
+  const cloud = await fullCloud(project, detail, onProgress);
+  const maxTris = (DETAIL[detail] || DETAIL.medium).tris, c = project.cache3d?.solid;
+  if (c && c.cloud === cloud && c.maxTris === maxTris) return c.mesh;
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  for (let i = 0; i < cloud.n; i += 7) { const x = cloud.xyz[3 * i], y = cloud.xyz[3 * i + 1]; if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
+  const spacing = cloud.spacing || 0.05, area = cloud.n * spacing * spacing, small = project.mobile || project.lowMem;
+  const voxel = Math.max(1.5 * spacing, Math.sqrt((2 * area) / (3 * maxTris)), Math.sqrt(((x1 - x0) * (y1 - y0)) / (small ? 1.2e5 : 2.5e5)));
+  onProgress('Making the closed solid', 0);
+  const P = shareOf(cloud, Math.min(small ? 2e6 : 6e6, Math.max(1e6, (8 * area) / (voxel * voxel))));
+  const mesh = await project.pool.run('mesh3d', { P, voxel, maxTris, closed: true }, [], frac((p) => onProgress('Making the closed solid', p)), (P.n * 160 + 3 * maxTris * 200) / MB + 200);
+  if (!mesh.nt) throw new Error('the 3D points gave no surface');
+  mesh.tolerance = 0;
+  (project.cache3d ||= {}).solid = { cloud, maxTris, mesh };
+  return mesh;
+}
+
+/**
+ * drawImage of part of an image, with the part cut back to the image (and the place it goes cut in
+ * the same proportion), as the canvas standard says. Safari draws nothing at all when the part
+ * reaches past an ImageBitmap's edge, as a piece of the atlas near a photo's edge (with its margin)
+ * can.
+ */
+export function drawClipped(g, img, sx, sy, sw, sh, dx, dy, dw, dh) {
+  if (!(sw > 0 && sh > 0 && dw > 0 && dh > 0)) return;
+  const kx = dw / sw, ky = dh / sh;
+  const x0 = Math.max(0, sx), y0 = Math.max(0, sy), x1 = Math.min(img.width, sx + sw), y1 = Math.min(img.height, sy + sh);
+  if (x1 <= x0 || y1 <= y0) return;
+  g.drawImage(img, x0, y0, x1 - x0, y1 - y0, dx + (x0 - sx) * kx, dy + (y0 - sy) * ky, (x1 - x0) * kx, (y1 - y0) * ky);
+}
+
+/**
+ * Full 3D's texture: which photos see each triangle (the workers share the photos), the atlas plan
+ * (a worker), then the atlas drawn from the photos here. Returns { mesh (with uv: its vertices are
+ * copied where pieces meet), canvas, w, h }.
+ */
+export async function fullTexture(project, mesh, { side }, onProgress = () => {}) {
+  const c = project.cache3d?.fullTex, cap = project.photoCap || 0;
+  if (c && c.mesh === mesh && c.side === side && (c.cap ?? cap) === cap) return c.tex;
+  // (opened from a project file without its photos: the texture it has, at the size it has)
+  if (c && c.mesh === mesh && project.opened && enabledImages(project.ds).some((im) => im.aligned && !project.files.get(im.id))) return c.tex;
+  const ds = project.ds, ims = await photos3D(project, 'Texturing the full 3D model', false), small = project.mobile || project.lowMem;
+  const cams = ims.map((im, i) => ({ i, K: ds.cameras[im.cam].K, R: im.R, C: im.C }));
+  const M = { pos: mesh.pos, idx: mesh.idx, origin: mesh.origin };
+  const k = Math.max(1, Math.min(project.poolSize, Math.ceil(cams.length / 4))), shares = Array.from({ length: k }, () => []);
+  cams.forEach((cm, i) => shares[i % k].push(cm));
+  let got = 0;
+  onProgress('Choosing a photo for each triangle', 0);
+  const meshMB = (mesh.pos.byteLength + mesh.idx.byteLength) / MB;
+  const parts = await Promise.all(shares.map(async (cs) => {
+    const V = await project.pool.run('faceViews', { M, cams: cs, raster: small ? 512 : 800 }, [], null, meshMB * 3 + 40);
+    onProgress('Choosing a photo for each triangle', ++got / (k + 1));
+    return V;
+  }));
+  const A = await project.pool.run('atlas3d', { M, parts, cams, side }, [], null, meshMB * 8 + 80);
+  // the atlas: each photo decoded once (at the atlas's scale) and its pieces copied in
+  const canvas = document.createElement('canvas');
+  canvas.width = A.W; canvas.height = A.H;
+  const g = canvas.getContext('2d');
+  g.fillStyle = '#808080'; g.fillRect(0, 0, A.W, A.H);
+  g.imageSmoothingEnabled = true; g.imageSmoothingQuality = 'high';
+  let n = 0;
+  for (const [ci, list] of A.draws) {
+    const im = ims[ci], K = cams[ci].K, f = Math.min(1, A.scale * 1.25, project.capScale?.(K.w, K.h) ?? 1);
+    const opt = { colorSpaceConversion: 'none', premultiplyAlpha: 'none' };
+    const bmp = await createImageBitmap(project.files.get(im.id), f < 0.95 ? { ...opt, resizeWidth: Math.max(1, Math.round(K.w * f)), resizeHeight: Math.max(1, Math.round(K.h * f)), resizeQuality: 'high' } : opt);
+    const fx = bmp.width / K.w, fy = bmp.height / K.h;
+    for (const d of list) drawClipped(g, bmp, d.sx * fx, d.sy * fy, d.sw * fx, d.sh * fy, d.dx, d.dy, d.dw, d.dh);
+    bmp.close();
+    onProgress('Texturing from the photos', ++n / A.draws.length);
+  }
+  const tex = { mesh: { ...mesh, pos: A.pos, idx: A.idx, uv: A.uv, nv: A.nv, nt: A.nt, pieces: A.pieces }, canvas, w: A.W, h: A.H };
+  if (c) c.tex.canvas.width = c.tex.canvas.height = 0;
+  (project.cache3d ||= {}).fullTex = { mesh, side, tex, cap };
+  return tex;
+}
+
+/**
+ * The point cloud for the 3D view, relative to origin: full 3D's points (cloud), or the dense points
+ * with their colours, else the tie points coloured by height. At most maxN (an even spread).
+ * { pos, col (RGBA), n, dense, full, cell }.
+ */
+export function modelPoints(project, origin, maxN = 3e6, cloud = null) {
+  const r = project.recon, D = r?.dense, area = project.scan ? null : project.areaENU?.() || null, inA = area ? insideFn(area) : () => true;
+  const [ox, oy] = origin;
+  if (cloud) {
+    // full 3D's fused points (already cut to the area)
+    const n = cloud.n, keep = Math.min(n, Math.floor(maxN)), pos = new Float32Array(3 * keep), col = new Uint8Array(4 * keep);
+    let m = 0, acc = 0;
+    for (let k = 0; k < n && m < keep; k++) {
+      acc += keep;
+      if (acc < n) continue;
+      acc -= n;
+      pos[3 * m] = cloud.xyz[3 * k] - ox; pos[3 * m + 1] = cloud.xyz[3 * k + 1] - oy; pos[3 * m + 2] = cloud.xyz[3 * k + 2];
+      col[4 * m] = cloud.rgb[3 * k]; col[4 * m + 1] = cloud.rgb[3 * k + 1]; col[4 * m + 2] = cloud.rgb[3 * k + 2]; col[4 * m + 3] = 255;
+      m++;
+    }
+    return { pos: pos.subarray(0, 3 * m), col: col.subarray(0, 4 * m), n: m, dense: true, full: true, cell: (cloud.spacing || 0.05) * Math.sqrt(n / Math.max(1, m)) };
+  }
+  if (D) {
+    const S = D.surface, { w, cell, x0, y0 } = S, N = w * S.h;
+    let n = 0;
+    for (let k = 0; k < N; k++) if (D.score[k] && inA(x0 + (k % w) * cell, y0 + Math.floor(k / w) * cell)) n++;
+    const keep = Math.min(n, Math.floor(maxN)), pos = new Float32Array(3 * keep), col = new Uint8Array(4 * keep);
+    let m = 0, acc = 0;
+    for (let k = 0; k < N && m < keep; k++) {
+      if (!D.score[k]) continue;
+      const x = x0 + (k % w) * cell, y = y0 + Math.floor(k / w) * cell;
+      if (!inA(x, y)) continue;
+      acc += keep;
+      if (acc < n) continue; // an even spread when there are too many
+      acc -= n;
+      pos[3 * m] = x - ox; pos[3 * m + 1] = y - oy; pos[3 * m + 2] = D.z[k];
+      col[4 * m] = D.rgb[3 * k]; col[4 * m + 1] = D.rgb[3 * k + 1]; col[4 * m + 2] = D.rgb[3 * k + 2]; col[4 * m + 3] = 255;
+      m++;
+    }
+    return { pos: pos.subarray(0, 3 * m), col: col.subarray(0, 4 * m), n: m, dense: true, cell: cell * Math.sqrt(n / Math.max(1, m)) };
+  }
+  const P = r.points, cov = r.coverage ? heightFn(r.coverage) : () => 1, ids = [];
+  for (let i = 0; i < P.n; i++) { const x = P.xyz[3 * i], y = P.xyz[3 * i + 1]; if (cov(x, y) >= 0.5 && inA(x, y)) ids.push(i); }
+  const zs = ids.map((i) => P.xyz[3 * i + 2]), lo = quantile(zs, 0.01) - 3, hi = quantile(zs, 0.99) + 3;
+  const lut = rampLUT(RAMPS.height), kept = ids.filter((i) => P.xyz[3 * i + 2] >= lo && P.xyz[3 * i + 2] <= hi);
+  const n = kept.length, pos = new Float32Array(3 * n), col = new Uint8Array(4 * n);
+  kept.forEach((i, m) => {
+    const z = P.xyz[3 * i + 2], t = Math.max(0, Math.min(255, Math.round(((z - lo) / Math.max(1e-6, hi - lo)) * 255)));
+    pos[3 * m] = P.xyz[3 * i] - ox; pos[3 * m + 1] = P.xyz[3 * i + 1] - oy; pos[3 * m + 2] = z;
+    col[4 * m] = lut[3 * t]; col[4 * m + 1] = lut[3 * t + 1]; col[4 * m + 2] = lut[3 * t + 2]; col[4 * m + 3] = 255;
+  });
+  return { pos, col, n, dense: false, cell: 0.5 };
+}
+
+/**
+ * Gaussian splats' quality: the photos' size to learn from (long side, px), training steps and most
+ * splats; `phone` the same on a phone or in low-memory mode. Finer: sharper close up, but slower.
+ * Speedy: Standard with Speedy-Splat's pruning (gpusplat.js PRUNE): far fewer splats, quicker to
+ * train, draw and load, but less fine detail where the scene is busy. Fast fine: Fine's photo size
+ * with 75% of its splats and 70% of its steps, started denser (init: the share of the most made
+ * from the points) and grown where the pictures are wrong (errGrow): as sharp as Fine on the test
+ * scene in about two thirds of the time, and lighter to look at.
+ */
+// needle-like splats shortened along the photos' line of sight at 75% of training (project.splatShorten:
+// true for this, or its own { tol, floor, at }); see shortenSplats in splat.js
+export const SHORTEN = { tol: 1, floor: 1, at: 0.75 };
+export const SPLATS = {
+  speedy: { label: 'Speedy', side: 1280, steps: 3000, maxN: 7.5e5, prune: true, phone: { side: 960, steps: 3000, maxN: 3e5 } },
+  standard: { label: 'Standard', side: 1280, steps: 3000, maxN: 7.5e5, phone: { side: 960, steps: 3000, maxN: 3e5 } },
+  fine: { label: 'Fine', side: 2000, steps: 7000, maxN: 2e6, phone: { side: 1440, steps: 6000, maxN: 5e5 } },
+  fastfine: { label: 'Fast fine', side: 2000, steps: 4900, maxN: 1.5e6, init: 0.6, errGrow: true, phone: { side: 1440, steps: 4200, maxN: 3.75e5 } },
+  finest: { label: 'Finest', side: 2800, steps: 12000, maxN: 3.5e6, phone: { side: 1800, steps: 10000, maxN: 8e5 } },
+};
+// (the photos kept as they are in memory up to this; past it, as JPEGs, made whole when used)
+const PHOTO_BUDGET = { phone: 160 * MB, other: 1024 * MB };
+
+/**
+ * Gaussian splats of the scene (splat.js, trained on the GPU in a worker, gpusplat.js): from full
+ * 3D's points (made first if need be) and the aligned photos. Needs WebGPU (a software one only when
+ * the processing option asks for the GPU: it is very slow). Returns { S (SF floats a splat, local
+ * metres), n, loss }. onProgress(what, fraction).
+ */
+/** The name the splats of a quality are kept under (needles shortened: '+short'). */
+export const splatKey = (quality, short) => `${quality}${short ? '+short' : ''}`;
+/** Its words: 'Fast fine splats (needles shortened)'. */
+export const splatKeyName = (key) => { const [q, sh] = key.split('+'); return `${SPLATS[q]?.label || q} splats${sh ? ' (needles shortened)' : ''}`; };
+export function splatModel(project, quality = 'standard', onProgress = () => {}) {
+  // (a splat file opened: its own splats, whatever the quality)
+  if (project.splatFile?.placed) { const P = project.splatFile.placed; return Promise.resolve({ S: P.S, n: P.n, H: P.H }); }
+  if (!SPLATS[quality]) quality = 'standard';
+  // (each quality's splats are kept, and saved with the project: see projectfile.js)
+  // (made at another photo size cap: made again; those from a project file are kept)
+  // (with needles shortened, kept apart: 'standard+short' beside 'standard', both saved, either shown
+  // again without training)
+  // (a phone scan's splats: from its frames and LiDAR points, scanio.js; else the aligned photos')
+  const src = project.scan || project.recon;
+  const short = project.splatShorten ? 1 : 0, key = splatKey(quality, short), cap = project.photoCap || 0;
+  const done = project.cache3d?.splats?.[key];
+  if (done && done.r === src && (done.cap ?? cap) === cap && (done.short ?? short) === short) return Promise.resolve(done.res);
+  // (one training at a time: a second ask, from the view or a download, waits for the first)
+  const c = project.cache3d?.splatRun;
+  if (c && c.r === src && c.quality === quality && c.cap === cap && c.short === short) { c.listeners.add(onProgress); return c.p; }
+  const run = { r: src, quality, cap, short, listeners: new Set([onProgress]) };
+  // (another quality asked for while one trains: after it, never two at once)
+  const before = c?.p ? c.p.catch(() => {}) : Promise.resolve();
+  run.p = before.then(() => trainModel(project, quality, (what, f) => { for (const fn of run.listeners) fn(what, f); })).then((res) => {
+    if ((project.scan || project.recon) === run.r) ((project.cache3d ||= {}).splats ||= {})[key] = { r: run.r, res, cap, short };
+    return res;
+  });
+  (project.cache3d ||= {}).splatRun = run;
+  run.p.then(() => { run.done = true; }, () => { run.done = true; if (project.cache3d?.splatRun === run) project.cache3d.splatRun = null; });
+  return run.p;
+}
+
+/** Whether the splats of a quality (needles shortened or not) are made and kept: showing them is quick. */
+export function splatMade(project, quality, short = !!project.splatShorten) {
+  if (project.splatFile?.placed) return true;
+  const src = project.scan || project.recon, cap = project.photoCap || 0, sh = short ? 1 : 0, d = project.cache3d?.splats?.[splatKey(quality, sh)];
+  return !!(src && d && d.r === src && (d.cap ?? cap) === cap && (d.short ?? sh) === sh);
+}
+/** The splats training now: { quality, short (0 or 1), listeners, p } or null. */
+export function splatTraining(project) {
+  const c = project.cache3d?.splatRun, src = project.scan || project.recon;
+  if (project.splatFile) return null;
+  return c && !c.done && c.r === src ? c : null;
+}
+/** Whether full 3D's model (at this detail, with its texture) is made and kept: showing it is quick. */
+export function fullMade(project, detail = 'medium') {
+  const c = project.cache3d, D = DETAIL[detail] || DETAIL.medium, small = project.mobile || project.lowMem;
+  const key = Math.min(D.depth, small ? 720 : Infinity) + '|' + areaKey(project.areaENU?.() || null);
+  if (!c?.cloud || c.cloud.r !== project.recon || c.cloud.key !== key || !c.cloud.cloud?.size) return false;
+  const m = c.fullMesh;
+  return !!(m && m.cloud === c.cloud.cloud && m.maxTris === D.tris && c.fullTex?.mesh === m.mesh);
+}
+
+async function trainModel(project, quality, onProgress) {
+  const st = await project.gpuStatus();
+  if (!st.ok) throw new Error(`Gaussian splats need a graphics processor through WebGPU (${st.why}); it is in Chrome and Edge, and Safari 26 on iPhone, iPad and Mac`);
+  if (st.software && project.processing !== 'gpu') throw new Error('Gaussian splats need a graphics processor, and this browser offers only a software one (too slow); set Processing to GPU in the options to try anyway');
+  const small = project.mobile || project.lowMem, Q = SPLATS[quality] || SPLATS.standard, D = small ? Q.phone : Q;
+  // (the first splats come from full 3D's points: those made already, else a medium cloud; the
+  // training adds the rest)
+  // (a phone scan: its LiDAR points and frames)
+  const scan = project.scan, cc = project.cache3d?.cloud, ak = '|' + areaKey(scan ? null : project.areaENU?.() || null);
+  const cloud = scan ? scan.cloud : cc && cc.r === project.recon && cc.key.endsWith(ak) ? cc.cloud : await fullCloud(project, 'medium', onProgress);
+  const side = Math.min(D.side, project.photoCap || Infinity), steps = project.splatSteps || D.steps, maxN = D.maxN, budget = project.splatBudget ?? (small ? PHOTO_BUDGET.phone : PHOTO_BUDGET.other);
+  const ims = scan ? scan.views : await photos3D(project, 'Training Gaussian splats', false), ds = project.ds;
+  const views = scan ? scan.views.map((v) => ({ file: v.file, K: v.K, R: v.R, C: v.C })) : ims.map((im) => ({ file: project.files.get(im.id), K: ds.cameras[im.cam].K, R: im.R, C: im.C }));
+  // the scene's size: how far the cameras are spread (or the points, for one spot)
+  let cx = 0, cy = 0, cz = 0;
+  for (const im of ims) { cx += im.C[0] / ims.length; cy += im.C[1] / ims.length; cz += im.C[2] / ims.length; }
+  let spread = 0;
+  for (const im of ims) spread = Math.max(spread, Math.hypot(im.C[0] - cx, im.C[1] - cy, im.C[2] - cz));
+  const b = [Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity];
+  for (let i = 0; i < cloud.n; i += 5) for (let k = 0; k < 3; k++) { const v = cloud.xyz[3 * i + k]; if (v < b[k]) b[k] = v; if (v > b[3 + k]) b[3 + k] = v; }
+  const diag = Math.hypot(b[3] - b[0], b[4] - b[1], b[5] - b[2]), m = 0.1 * diag;
+  const box = [b[0] - m, b[1] - m, b[2] - m, b[3] + m, b[4] + m, b[5] + m];
+  const extent = Math.max(1.1 * spread, diag / 2, 1);
+  // the first splats: an even share of the points (a third of the most; Fast fine starts denser,
+  // as EDGS: most of the scene in place from the first step, less left to grow)
+  const first = Math.min(cloud.n, Math.floor(maxN * (Q.init || 1 / 3))), init = shareOf(cloud, first);
+  const step = cloud.n / init.n, rgb = new Uint8Array(3 * init.n);
+  for (let k = 0; k < init.n; k++) rgb.set(cloud.rgb.subarray(3 * Math.floor(k * step), 3 * Math.floor(k * step) + 3), 3 * k);
+  init.rgb = rgb; init.spacing = cloud.spacing;
+  onProgress('Training the Gaussian splats', 0);
+  const t0 = performance.now();
+  const photos = views.length * side * side * 0.75 * 4;
+  const mem = (init.n * 60 + maxN * SF_BYTES * 4 + Math.min(photos, budget) + views.length * side * side * 0.15) / MB + 100;
+  // (the screen kept on: a phone that locks itself stops the page's GPU work)
+  const awake = stayAwake();
+  let res;
+  try {
+    res = await project.pool.run('splat', { views, pts: init, init, side, steps, maxN, extent, box, budget, prune: !!Q.prune, errGrow: !!Q.errGrow, depth: project.splatDepth ?? Q.depth ?? 0, sh: !!(project.splatSH ?? Q.sh), crop: project.splatCrop !== false, shorten: project.splatShorten === true ? SHORTEN : project.splatShorten || null }, [], frac((p) => onProgress(`Training the Gaussian splats (${Q.label.toLowerCase()})`, p)), mem);
+  } finally { awake(); }
+  project.log?.(`Gaussian splats (${Q.label.toLowerCase()}): ${res.n.toLocaleString('en-GB')} from ${ims.length} photos at ${res.side || side} px${res.cropGain > 1.05 ? ` (cropped to the area: ${res.cropGain.toFixed(1)} times the detail of whole photos)` : ''}, ${steps} steps, mean difference ${(res.loss * 100).toFixed(1)}%, in ${((performance.now() - t0) / 1000).toFixed(0)} s${res.note ? ` (${res.note})` : res.backward === 'reduce' ? ' (by the slower way: this GPU refused the quicker one)' : ''}.`);
+  const tt = timingText(res.timing);
+  if (tt) project.log?.(`Gaussian splats' timings: ${tt}.`);
+  return res;
+}
+const SF_BYTES = 64;
+
+/**
+ * Keep the screen on (the Screen Wake Lock) until the function returned is called; taken again when
+ * the page comes back to the front (the browser lets it go when the page is hidden). Where there is
+ * no wake lock, or it is refused (low battery), nothing happens.
+ */
+export function stayAwake() {
+  if (typeof navigator === 'undefined' || !navigator.wakeLock || typeof document === 'undefined') return () => {};
+  let lock = null, done = false;
+  const take = async () => {
+    if (done || document.hidden || (lock && !lock.released)) return;
+    try { lock = await navigator.wakeLock.request('screen'); if (done) lock.release().catch(() => {}); } catch { /* (refused) */ }
+  };
+  const onShow = () => { if (!document.hidden) take(); };
+  document.addEventListener('visibilitychange', onShow);
+  take();
+  return () => { done = true; document.removeEventListener('visibilitychange', onShow); lock?.release().catch(() => {}); };
+}

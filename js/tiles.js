@@ -24,10 +24,16 @@ export function downsampleRGBA(src, w, h) {
 }
 
 /** Encode RGBA 256×256 to an image blob (png = lossless; webp/jpeg take quality 0..1). */
+/**
+ * Give a canvas's pixels back now. Safari caps the memory of all canvases together, and a canvas
+ * no longer used keeps its pixels until garbage collection gets to it.
+ */
+export function freeCanvas(c) { c.width = 0; c.height = 0; }
+
 export async function encodeTile(rgba, format = 'image/png', quality = 0.92, w = 256, h = 256) {
   const c = new OffscreenCanvas(w, h);
   c.getContext('2d').putImageData(new ImageData(rgba, w, h), 0, 0);
-  return c.convertToBlob({ type: format, quality });
+  try { return await c.convertToBlob({ type: format, quality }); } finally { freeCanvas(c); }
 }
 
 export async function decodeTile(blob, w = 256, h = 256) {
@@ -36,10 +42,12 @@ export async function decodeTile(blob, w = 256, h = 256) {
   const ctx = c.getContext('2d', { willReadFrequently: true });
   ctx.drawImage(bmp, 0, 0);
   bmp.close();
-  return ctx.getImageData(0, 0, w, h).data;
+  const d = ctx.getImageData(0, 0, w, h).data;
+  freeCanvas(c);
+  return d;
 }
 
-/** Tile pyramid held in memory (Blobs are disk-backed by the browser when large). */
+/** Tile pyramid: blobs, or files on the device's storage (see keepTile in worker.js). */
 export class TileStore {
   constructor() { this.tiles = new Map(); this.bytes = 0; this.listeners = new Set(); this.minZ = Infinity; this.maxZ = -Infinity; }
   key(z, x, y) { return z + '/' + x + '/' + y; }
@@ -47,13 +55,13 @@ export class TileStore {
   has(z, x, y) { return this.tiles.has(this.key(z, x, y)); }
   set(z, x, y, blob) {
     const k = this.key(z, x, y), old = this.tiles.get(k);
-    if (old) this.bytes -= old.size;
+    if (old) { this.bytes -= old.size; if (old !== blob) this.release?.(old); }
     if (!blob) { this.tiles.delete(k); return; }
     this.tiles.set(k, blob); this.bytes += blob.size;
     this.minZ = Math.min(this.minZ, z); this.maxZ = Math.max(this.maxZ, z);
     for (const f of this.listeners) f(z, x, y);
   }
-  clear() { this.tiles.clear(); this.bytes = 0; this.minZ = Infinity; this.maxZ = -Infinity; for (const f of this.listeners) f(null); }
+  clear() { if (this.release) for (const b of this.tiles.values()) this.release(b); this.tiles.clear(); this.bytes = 0; this.minZ = Infinity; this.maxZ = -Infinity; for (const f of this.listeners) f(null); }
   keysAt(z) {
     const out = [];
     const p = z + '/';
@@ -71,7 +79,8 @@ export class TileStore {
  * picture stays continuous across tiles at any magnification.
  * (Leaflet 1.9.4 closes sub-pixel gaps between tiles with mix-blend-mode: plus-lighter; tiles keep
  * their exact size because overlapping tiles would add up into bright seams.)
- * opts: Leaflet options plus nativeZoom (highest stored zoom) and pixelated (nearest-neighbour).
+ * opts: Leaflet options plus nativeZoom (highest stored zoom), pixelated (nearest-neighbour) and
+ * filter (a function that recolours each tile's RGBA pixels in place, for analysis views).
  */
 export function storeLayer(L, store, opts = {}) {
   const nativeZ = opts.nativeZoom ?? opts.maxNativeZoom;
@@ -86,12 +95,14 @@ export function storeLayer(L, store, opts = {}) {
     if (cache.size > 96) cache.delete(cache.keys().next().value);
     return p;
   };
+  const filter = opts.filter || null;
   const Layer = L.GridLayer.extend({
     createTile(coords, done) {
-      if (nativeZ != null && coords.z > nativeZ) {
+      const over = nativeZ != null && coords.z > nativeZ;
+      if (over || filter) {
         const c = document.createElement('canvas');
         c.width = 256; c.height = 256;
-        overzoom(coords, c).then(() => done(null, c), (e) => done(e, c));
+        (over ? overzoom : native)(coords, c).then(() => done(null, c), (e) => done(e, c));
         return c;
       }
       const img = document.createElement('img');
@@ -108,6 +119,14 @@ export function storeLayer(L, store, opts = {}) {
       return img;
     },
   });
+  /** A stored tile drawn into a canvas through the filter. */
+  async function native(coords, canvas) {
+    const d = await decoded(coords.z, coords.x, coords.y);
+    if (!d) return;
+    const out = new ImageData(new Uint8ClampedArray(d), 256, 256);
+    filter(out.data);
+    canvas.getContext('2d').putImageData(out, 0, 0);
+  }
   async function overzoom(coords, canvas) {
     const f = 2 ** (coords.z - nativeZ);
     const S = 256 / f; // native pixels covered by this tile
@@ -128,9 +147,10 @@ export function storeLayer(L, store, opts = {}) {
     if (!any) return;
     const out = new ImageData(256, 256);
     resample(win, W, H, out.data, coords.x * S - X0, coords.y * S - Y0, 1 / f, layer.options.pixelated);
+    if (filter) filter(out.data);
     canvas.getContext('2d').putImageData(out, 0, 0);
   }
-  const layer = new Layer({ tileSize: 256, keepBuffer: 4, updateWhenZooming: false, ...opts, maxNativeZoom: undefined });
+  const layer = new Layer({ tileSize: 256, keepBuffer: 4, updateWhenZooming: false, ...opts, maxNativeZoom: undefined, filter: undefined });
   layer.setPixelated = (on) => { layer.options.pixelated = on; if (layer._map) layer.redraw(); };
   // refresh individual tiles as they arrive
   let pending = new Set(), timer = null;
@@ -144,6 +164,16 @@ export function storeLayer(L, store, opts = {}) {
       if (!layer._map) return;
       for (const t of Object.values(layer._tiles || {})) {
         const c = t.coords;
+        if (t.el.tagName === 'CANVAS' && nativeZ != null && c.z > nativeZ) {
+          // magnified tile: draw again if any native tile it reads from changed
+          const S = 256 / 2 ** (c.z - nativeZ), X0 = Math.floor(c.x * S) - 2, Y0 = Math.floor(c.y * S) - 2, W = Math.ceil(S) + 5;
+          let hit = false;
+          for (let ty = Math.floor(Y0 / 256); ty <= Math.floor((Y0 + W - 1) / 256) && !hit; ty++)
+            for (let tx = Math.floor(X0 / 256); tx <= Math.floor((X0 + W - 1) / 256); tx++) if (keys.has(nativeZ + '/' + tx + '/' + ty)) { hit = true; break; }
+          if (hit) overzoom(c, t.el).catch(() => {});
+          continue;
+        }
+        if (keys.has(c.z + '/' + c.x + '/' + c.y) && t.el.tagName === 'CANVAS') { native(c, t.el).catch(() => {}); continue; }
         if (keys.has(c.z + '/' + c.x + '/' + c.y) && t.el.tagName === 'IMG') {
           const blob = store.get(c.z, c.x, c.y);
           if (!blob) continue;

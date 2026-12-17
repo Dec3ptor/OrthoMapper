@@ -53,36 +53,43 @@ export function sampleBilinear(img, w, h, x, y) {
  * Returns Float32Array [x, y, score, ...] (pixel centres).
  */
 export function detectCorners(img, w, h, { cell = 32, perCell = 3, border = 12, minRel = 0.01, max = 8000 } = {}) {
-  const gx = new Float32Array(w * h), gy = new Float32Array(w * h);
-  for (let y = 1; y < h - 1; y++) for (let x = 1; x < w - 1; x++) {
-    const i = y * w + x;
-    gx[i] = (img[i + 1] - img[i - 1]) * 0.5;
-    gy[i] = (img[i + w] - img[i - w]) * 0.5;
-  }
-  // structure tensor with 5×5 box (separable sums)
-  const R = new Float32Array(w * h);
-  const sxx = new Float32Array(w * h), syy = new Float32Array(w * h), sxy = new Float32Array(w * h);
-  const rad = 2;
-  for (let y = 0; y < h; y++) {
+  // Structure tensor with a 5×5 box (separable sums) and its smaller eigenvalue R. Gradients are
+  // taken on the fly and the horizontal sums kept for the last six rows only: the only full-size
+  // image held is R (a phone has little memory to spare at Max match size).
+  const rad = 2, RB = 2 * rad + 2;
+  const gxAt = (i) => (img[i + 1] - img[i - 1]) * 0.5, gyAt = (i) => (img[i + w] - img[i - w]) * 0.5;
+  const hxx = new Float32Array(RB * w), hyy = new Float32Array(RB * w), hxy = new Float32Array(RB * w);
+  // horizontal box sums of gx², gy², gx·gy along row y (gradients are 0 on the image border)
+  const rowSums = (y) => {
+    const o = (y % RB) * w, inner = y >= 1 && y < h - 1;
     let a = 0, b = 0, c = 0;
     for (let x = -rad; x < w; x++) {
       const xi = x + rad;
-      if (xi < w) { const i = y * w + xi; a += gx[i] * gx[i]; b += gy[i] * gy[i]; c += gx[i] * gy[i]; }
+      if (xi < w && inner && xi >= 1 && xi < w - 1) { const i = y * w + xi, gx = gxAt(i), gy = gyAt(i); a += gx * gx; b += gy * gy; c += gx * gy; }
       const xo = x - rad - 1;
-      if (xo >= 0) { const i = y * w + xo; a -= gx[i] * gx[i]; b -= gy[i] * gy[i]; c -= gx[i] * gy[i]; }
-      if (x >= 0) { const i = y * w + x; sxx[i] = a; syy[i] = b; sxy[i] = c; }
+      if (xo >= 0 && inner && xo >= 1 && xo < w - 1) { const i = y * w + xo, gx = gxAt(i), gy = gyAt(i); a -= gx * gx; b -= gy * gy; c -= gx * gy; }
+      if (x >= 0) { hxx[o + x] = a; hyy[o + x] = b; hxy[o + x] = c; }
     }
-  }
+  };
+  const R = new Float32Array(w * h);
+  const ca = new Float64Array(w), cb = new Float64Array(w), cc = new Float64Array(w);
   let maxR = 0;
-  for (let x = 0; x < w; x++) {
-    let a = 0, b = 0, c = 0;
-    for (let y = -rad; y < h; y++) {
-      const yi = y + rad;
-      if (yi < h) { const i = yi * w + x; a += sxx[i]; b += syy[i]; c += sxy[i]; }
-      const yo = y - rad - 1;
-      if (yo >= 0) { const i = yo * w + x; a -= sxx[i]; b -= syy[i]; c -= sxy[i]; }
-      if (y >= 0) {
+  for (let y = -rad; y < h; y++) {
+    const yi = y + rad;
+    if (yi < h) {
+      rowSums(yi);
+      const o = (yi % RB) * w;
+      for (let x = 0; x < w; x++) { ca[x] += hxx[o + x]; cb[x] += hyy[o + x]; cc[x] += hxy[o + x]; }
+    }
+    const yo = y - rad - 1;
+    if (yo >= 0) {
+      const o = (yo % RB) * w;
+      for (let x = 0; x < w; x++) { ca[x] -= hxx[o + x]; cb[x] -= hyy[o + x]; cc[x] -= hxy[o + x]; }
+    }
+    if (y >= 0) {
+      for (let x = 0; x < w; x++) {
         // min eigenvalue
+        const a = ca[x], b = cb[x], c = cc[x];
         const tr = a + b, det = a * b - c * c;
         const disc = Math.sqrt(Math.max(0, tr * tr / 4 - det));
         const v = tr / 2 - disc;
@@ -217,12 +224,43 @@ export function exposureStats(rgba, w, h, step = 4) {
 }
 
 let bandScores = new Float32Array(65536), bandStamp = new Int32Array(65536), bandGen = 1;
+const cpuPlan = { pos: new Int32Array(4096), n: 0 };
+let cpuScores = new Float64Array(2048);
+
+/** NCC of template t (2·half+1 square, zero mean, unit norm) centred at integer (X, Y) of img. */
+export function nccAt(img, w, t, half, X, Y) {
+  const n = 2 * half + 1, N = n * n;
+  let s = 0, s2 = 0, stt = 0, kk = 0;
+  for (let b = -half; b <= half; b++) {
+    let p = (Y + b) * w + X - half;
+    for (let a = 0; a < n; a++, p++, kk++) { const v = img[p]; s += v; s2 += v * v; stt += v * t[kk]; }
+  }
+  const varr = s2 - s * s / N;
+  return varr > 1e-6 ? stt / Math.sqrt(varr) : 0;
+}
+
 /**
  * NCC search over integer positions near the line q + t·e (t ∈ [tmin, tmax]), within rp pixels
  * across it. Only band positions are evaluated. Returns { x, y, score, second, onEdge } or null.
+ * In three steps, so that the scoring can run elsewhere (the GPU, see gpumatch.js): bandPlan lists
+ * the positions, each is scored (nccAt), bandFinish picks the peak.
  */
 export function nccSearchBand(img, w, h, t, half, qx, qy, ex, ey, tmin, tmax, rp, _unused, excl = 3) {
-  const n = 2 * half + 1, N = n * n;
+  cpuPlan.n = 0;
+  const B = bandPlan(w, h, half, qx, qy, ex, ey, tmin, tmax, rp, cpuPlan);
+  if (!B) return null;
+  if (cpuScores.length < B.n) cpuScores = new Float64Array(B.n * 2);
+  const pos = cpuPlan.pos;
+  for (let i = 0; i < B.n; i++) cpuScores[i] = nccAt(img, w, t, half, pos[2 * i], pos[2 * i + 1]);
+  return bandFinish(B, pos, cpuScores, img, t, excl);
+}
+
+/**
+ * The positions a band search scores, in the order it visits them, each once: appended to
+ * out = { pos: Int32Array of X, Y pairs, n }. Returns the band (with start and n, its share of
+ * out), or null when there is no room for it in the image.
+ */
+export function bandPlan(w, h, half, qx, qy, ex, ey, tmin, tmax, rp, out) {
   const nx = -ey, ny = ex;
   const lo = half + 1, hiX = w - half - 2, hiY = h - half - 2;
   const ext = Math.ceil(Math.max(Math.abs(tmin), Math.abs(tmax)) + rp) + 2;
@@ -231,19 +269,39 @@ export function nccSearchBand(img, w, h, t, half, qx, qy, ex, ey, tmin, tmax, rp
   if (x1 - x0 < 2 || y1 - y0 < 2) return null;
   const BW = x1 - x0 + 1, BH = y1 - y0 + 1;
   if (BW * BH > bandScores.length) { const sz = Math.min(1 << 24, BW * BH * 2); bandScores = new Float32Array(sz); bandStamp = new Int32Array(sz); }
+  const gen = ++bandGen, st = bandStamp, start = out.n;
+  for (let ta = Math.floor(tmin); ta <= Math.ceil(tmax); ta += 0.5) {
+    for (let b = -rp; b <= rp + 1e-9; b += 0.5) {
+      const X = Math.round(qx + ta * ex + b * nx), Y = Math.round(qy + ta * ey + b * ny);
+      if (X < x0 || Y < y0 || X > x1 || Y > y1 || X < lo || Y < lo || X > hiX || Y > hiY) continue;
+      const k = (Y - y0) * BW + (X - x0);
+      if (st[k] === gen) continue;
+      st[k] = gen;
+      if (2 * out.n + 2 > out.pos.length) { const g = new Int32Array(out.pos.length * 2); g.set(out.pos); out.pos = g; }
+      out.pos[2 * out.n] = X; out.pos[2 * out.n + 1] = Y; out.n++;
+    }
+  }
+  if (out.n === start) return null;
+  return { w, h, half, qx, qy, ex, ey, tmin, tmax, rp, x0, y0, x1, y1, BW, start, n: out.n - start };
+}
+
+/**
+ * The peak of a planned band search, from the scores of its positions (scores[i] for pos pair i,
+ * from B.start): best (the first visited of the highest), second (the highest other local maximum
+ * outside ±excl), and the sub-pixel position from the four neighbours of the peak (scored here).
+ */
+export function bandFinish(B, pos, scores, img, t, excl = 3) {
+  const { w, h, half, qx, qy, ex, ey, tmin, tmax, rp, x0, y0, x1, y1, BW, start, n } = B;
+  const nx = -ey, ny = ex;
+  const lo = half + 1, hiX = w - half - 2, hiY = h - half - 2;
+  if ((y1 - y0 + 1) * BW > bandScores.length) { const sz = Math.min(1 << 24, (y1 - y0 + 1) * BW * 2); bandScores = new Float32Array(sz); bandStamp = new Int32Array(sz); }
   const gen = ++bandGen;
   const sc = bandScores, st = bandStamp;
   const valid = (X, Y) => X >= lo && Y >= lo && X <= hiX && Y <= hiY;
   const score = (X, Y) => {
     const k = (Y - y0) * BW + (X - x0);
     if (st[k] === gen) return sc[k];
-    let s = 0, s2 = 0, stt = 0, kk = 0;
-    for (let b = -half; b <= half; b++) {
-      let p = (Y + b) * w + X - half;
-      for (let a = 0; a < n; a++, p++, kk++) { const v = img[p]; s += v; s2 += v * v; stt += v * t[kk]; }
-    }
-    const varr = s2 - s * s / N;
-    const v = varr > 1e-6 ? stt / Math.sqrt(varr) : 0;
+    const v = nccAt(img, w, t, half, X, Y);
     sc[k] = v; st[k] = gen;
     return v;
   };
@@ -252,23 +310,16 @@ export function nccSearchBand(img, w, h, t, half, qx, qy, ex, ey, tmin, tmax, rp
     const a = dx * ex + dy * ey, b = dx * nx + dy * ny;
     return a >= tmin - 0.5 && a <= tmax + 0.5 && Math.abs(b) <= rp + 0.5 && valid(X, Y);
   };
-  const posX = [], posY = [];
   let best = -2, bx = 0, by = 0;
-  for (let ta = Math.floor(tmin); ta <= Math.ceil(tmax); ta += 0.5) {
-    for (let b = -rp; b <= rp + 1e-9; b += 0.5) {
-      const X = Math.round(qx + ta * ex + b * nx), Y = Math.round(qy + ta * ey + b * ny);
-      if (X < x0 || Y < y0 || X > x1 || Y > y1 || !valid(X, Y)) continue;
-      const k = (Y - y0) * BW + (X - x0);
-      if (st[k] === gen) continue;
-      const v = score(X, Y);
-      posX.push(X); posY.push(Y);
-      if (v > best) { best = v; bx = X; by = Y; }
-    }
+  for (let i = 0; i < n; i++) {
+    const X = pos[2 * (start + i)], Y = pos[2 * (start + i) + 1], v = scores[start + i];
+    const k = (Y - y0) * BW + (X - x0);
+    sc[k] = v; st[k] = gen;
+    if (v > best) { best = v; bx = X; by = Y; }
   }
-  if (!posX.length) return null;
   let second = -2;
-  for (let i = 0; i < posX.length; i++) {
-    const X = posX[i], Y = posY[i];
+  for (let i = 0; i < n; i++) {
+    const X = pos[2 * (start + i)], Y = pos[2 * (start + i) + 1];
     if (Math.abs(X - bx) <= excl && Math.abs(Y - by) <= excl) continue;
     const v = sc[(Y - y0) * BW + (X - x0)];
     if (v <= second) continue;

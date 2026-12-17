@@ -73,6 +73,19 @@ export function mercToPx(mx, my, z) {
 }
 export function lonLatToPx(lon, lat, z) { return mercToPx(lonToMx(lon), latToMy(lat), z); }
 export function pxToLonLat(px, py, z) { const m = pxToMerc(px, py, z); return [mxToLon(m[0]), myToLat(m[1])]; }
+/**
+ * KML ground overlays (and other latitude/longitude boxes) spread an image's rows evenly in latitude,
+ * but Web Mercator rows are not even in latitude. For each row of an H-row image redrawn evenly in
+ * latitude, the row of the Mercator image (top at global pixel row py0, zoom z) to take it from, as a
+ * fractional position whose whole part is the row and fraction the place within it (0.5 = centre).
+ * The two differ most at mid-height, by D² tan(lat) / 8R for a map D metres tall.
+ */
+export function equirectRows(H, py0, z) {
+  const top = pxToLonLat(0, py0, z)[1], bot = pxToLonLat(0, py0 + H, z)[1];
+  const rows = new Float64Array(H);
+  for (let j = 0; j < H; j++) rows[j] = lonLatToPx(0, top + ((bot - top) * (j + 0.5)) / H, z)[1] - py0;
+  return rows;
+}
 /** Ground size (m) of one pixel at zoom z and latitude. */
 export function mercPixelSize(z, lat) { return 2 * MERC_MAX / worldPx(z) * Math.cos(lat * DEG); }
 /** Highest zoom whose ground pixel is still >= gsd (no oversampling beyond what the photos hold),
@@ -164,6 +177,20 @@ export function pointInPolygonXY(poly, x, y) {
     if ((yi > y) !== (yj > y) && x < (xj - xi) * (y - yi) / (yj - yi) + xi) inside = !inside;
   }
   return inside;
+}
+/** Inside test for a polygon (even–odd, so either winding works), with a bounding-box shortcut. */
+export function insideFn(poly) {
+  const n = poly.length, xs = new Float64Array(n), ys = new Float64Array(n);
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  poly.forEach(([x, y], i) => { xs[i] = x; ys[i] = y; x0 = Math.min(x0, x); y0 = Math.min(y0, y); x1 = Math.max(x1, x); y1 = Math.max(y1, y); });
+  return (x, y) => {
+    if (x < x0 || x > x1 || y < y0 || y > y1) return false;
+    let inside = false;
+    for (let i = 0, j = n - 1; i < n; j = i++) {
+      if ((ys[i] > y) !== (ys[j] > y) && x < ((xs[j] - xs[i]) * (y - ys[i])) / (ys[j] - ys[i]) + xs[i]) inside = !inside;
+    }
+    return inside;
+  };
 }
 /** Sutherland–Hodgman: clip polygon subj by convex polygon clip (both CCW or both CW is fine). */
 export function clipConvex(subj, clip) {
