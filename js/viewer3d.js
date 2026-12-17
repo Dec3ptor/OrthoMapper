@@ -417,7 +417,7 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
    * splats; the view starts where the phone first looked from.
    */
   function loadScan(sc) {
-    if (model?.scan === sc && G) { describe(); draw(); return; }
+    if (model?.scan === sc && G) { if (view.show === 'splats') loadSplats(); updateCard(); describe(); draw(); return; }
     freeGPU();
     const cl = sc.cloud, step = Math.max(1, Math.floor(cl.n / 20000)), xs = [], ys = [], zs = [];
     for (let i = 0; i < cl.n; i += step) { xs.push(cl.xyz[3 * i]); ys.push(cl.xyz[3 * i + 1]); zs.push(cl.xyz[3 * i + 2]); }
@@ -597,7 +597,7 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
       $('v3MakeTitle').textContent = `Photoreal: ${splatKeyName(wantKey()).toLowerCase()}`;
       $('v3MakeQuality').value = q;
       $('v3MakeText').textContent = `Not made yet. ${QHINT[q] || ''}${project.mobile ? ', much longer on a phone (keep the screen on)' : ''}. ${other ? `Showing the ${other.toLowerCase()} until then.` : `Showing the ${scan ? 'LiDAR points' : 'surface'} until then.`}`;
-      $('v3MakeGo').textContent = 'Make splats';
+      $('v3MakeGo').textContent = shown ? 'Make ' + SPLATS[q].label + ' splats' : 'Make splats';
       $('v3MakeAlt').textContent = other ? `Keep ${other.replace(/ splats/, '').toLowerCase()}` : 'Not now';
       return;
     }
@@ -938,7 +938,7 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
   showBtns.forEach((b) => b.addEventListener('click', () => {
     setShow(b.dataset.v3show);
     if (view.show === 'points' && model && G) loadPoints();
-    if (view.show === 'splats') { splatDismissed = false; preferMade(); if (model && G) loadSplats(); }
+    if (view.show === 'splats') { splatDismissed = false; if (model && G) loadSplats(); }
     updateCard(); describe(); draw();
   }));
   // the options panel (closed by a touch on the model, or Escape)
@@ -981,6 +981,9 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
   // offers to make them, the ones shown staying meanwhile)
   const splatsAgain = () => {
     syncSplatInputs(); splatDismissed = false;
+    // The settings panel hides the Make card. Reveal it immediately for
+    // a new preset while keeping the last completed model on screen.
+    if (!splatMade(getProject(), splatQuality.get(), splatShorten.get())) showOpts(false);
     if (open && dev && view.show === 'splats' && model && G) loadSplats();
     updateCard(); describe(); draw();
   };
@@ -1256,7 +1259,7 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
       const any = Object.keys(SPLATS).some((q) => splatMade(project, q, false) || splatMade(project, q, true));
       if (!any && !splatTraining(project)) setShow('mesh');
     }
-    if (view.show === 'splats') preferMade();
+    if (view.show === 'splats' && st) preferMade();
     setShow(view.show);
     splatDismissed = false;
     showOpts(false);
