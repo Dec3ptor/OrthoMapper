@@ -436,6 +436,7 @@ function setTab(tab) {
   $('process').hidden = tab !== 'process';
   $('plan').hidden = tab !== 'plan';
   if (tab === 'plan') {
+    if (workspace.dataset.view === 'tools') setView('split');
     map.removeLayer(procLayers);
     if (!planner) planner = initPlanner(map, L, { toast });
     planner.show();
@@ -446,7 +447,6 @@ function setTab(tab) {
   localStorage.setItem('om.tab', tab);
   syncSteps();
   $('side').scrollTop = 0;
-  if (tab === 'plan' && workspace.dataset.view === 'tools') setView('split');
   syncDrawing();
 }
 document.querySelectorAll('.tabs button').forEach((b) => b.addEventListener('click', () => setTab(b.dataset.tab)));
@@ -500,6 +500,12 @@ $('mDraw').addEventListener('click', () => {
     if (!$('drawTools').hidden && (narrow() || workspace.dataset.view === 'tools')) setView(narrow() ? 'map' : 'split');
   });
 });
+$('mLocate').addEventListener('click', () => {
+  if (workspace.dataset.view === 'tools') setView('split');
+}, true);
+$('mImport').addEventListener('change', () => {
+  if ($('mImport').files.length && workspace.dataset.view === 'tools') setView('split');
+}, true);
 $('finishDrawing').addEventListener('click', () => {
   $('mDraw').click();
   if (workspace.dataset.view === 'map') setView('split');
