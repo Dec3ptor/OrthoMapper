@@ -62,11 +62,13 @@ function onProgress({ stage, f }) {
   $('progPct').textContent = f != null ? `${Math.round(f * 100)}%` : '';
   $('progFill').style.width = `${Math.round((f || 0) * 100)}%`;
 }
-function setBusy(b) {
+function setBusy(b, label = 'Working…') {
   busy = b;
   $('btnBuild').disabled = b; $('btnAnalyse').disabled = b; $('btnClear').disabled = b;
   $('btnCancel').hidden = !b;
-  if (!b) $('prog').hidden = true;
+  $('workProgress').hidden = !b;
+  $('prog').hidden = !b;
+  if (b) { $('progLabel').textContent = label; $('progPct').textContent = ''; $('progFill').style.width = '0%'; }
   document.querySelectorAll('[data-export]').forEach((el) => { el.disabled = b; });
 }
 window.addEventListener('beforeunload', (e) => { if (busy) { e.preventDefault(); e.returnValue = ''; } });
@@ -107,7 +109,7 @@ async function addFiles(files) {
   const r = project.addFiles(files);
   if (!r.photos && !r.logs) { toast('No JPEG photos or flight logs found there.'); return; }
   addLog(`Added ${r.photos} photo(s) and ${r.logs} log file(s)${r.skipped ? `, skipped ${r.skipped} other file(s)` : ''}.`);
-  setBusy(true);
+  setBusy(true, 'Reading photo details…');
   try {
     await project.readMetadata();
     showInputSummary();
@@ -152,8 +154,8 @@ $('btnClear').addEventListener('click', () => {
 // ---------------- quality ----------------
 $('btnAnalyse').addEventListener('click', async () => {
   if (busy) return;
-  setBusy(true);
-  try { await project.preparePhotos(preset); renderQuality(); drawPhotoLayers(); }
+  setBusy(true, 'Checking photos…');
+  try { await project.preparePhotos(preset); renderQuality(); drawPhotoLayers(); if (workspace.dataset.view !== 'map') goToStep('cardQuality'); }
   catch (e) { report(e); } finally { setBusy(false); }
 });
 
@@ -193,7 +195,25 @@ function renderPhotoGrid() {
     el.innerHTML = `${pr?.thumbURL ? `<img src="${pr.thumbURL}" alt="" loading="lazy">` : '<img alt="">'}<input type="checkbox" ${im.enabled ? 'checked' : ''} ${im.C0 ? '' : 'disabled'} aria-label="Use ${esc(im.name)}">` +
       `<div class="nm">${esc(im.name)}</div>${p?.flags.length ? `<span class="fl">${p.flags.length}</span>` : ''}`;
     el.querySelector('input').addEventListener('change', (e) => { setEnabled(im, e.target.checked); el.classList.toggle('off', !e.target.checked); });
-    el.addEventListener('click', (e) => { if (e.target.tagName !== 'INPUT') focusPhoto(im); });
+    const name = el.querySelector('.nm');
+    const focus = document.createElement('button');
+    focus.type = 'button';
+    focus.className = 'photo-focus';
+    focus.textContent = im.name;
+    focus.setAttribute('aria-label', 'Locate ' + im.name + ' on the map');
+    name.replaceChildren(focus);
+    const flags = (p?.flags || []).map(f => f.text);
+    if (flags.length) {
+      const note = document.createElement('div');
+      note.className = 'photo-flags';
+      note.textContent = flags.join(' · ');
+      el.appendChild(note);
+    }
+    el.addEventListener('click', (e) => {
+      if (e.target.tagName === 'INPUT') return;
+      if (workspace.dataset.view === 'tools') setView('split');
+      focusPhoto(im);
+    });
     grid.appendChild(el);
   }
 }
@@ -288,7 +308,7 @@ $('orthoOpacity').addEventListener('input', (e) => orthoLayer?.setOpacity(+e.tar
 function setPreset(p) {
   preset = p;
   localStorage.setItem('om.preset', p);
-  document.querySelectorAll('#presetSeg button').forEach((b) => b.classList.toggle('on', b.dataset.p === p));
+  document.querySelectorAll('#presetSeg button').forEach((b) => { const active = b.dataset.p === p; b.classList.toggle('on', active); b.setAttribute('aria-pressed', String(active)); });
   $('presetNote').textContent = PRESETS[p].note + estimateText();
   fillZoomOptions();
 }
@@ -335,7 +355,7 @@ mapOptsChanged();
 
 async function build() {
   if (busy || !project.ds?.ok) return;
-  setBusy(true);
+  setBusy(true, 'Building map…');
   const t0 = performance.now();
   try {
     const P = PRESETS[preset];
@@ -353,6 +373,7 @@ async function build() {
     await project.render(preset, zOverride);
     showOrtho(project.map.z, false);
     showResult();
+    if (workspace.dataset.view !== 'map') goToStep('cardResult');
     addLog(`Done in ${fmt((performance.now() - t0) / 1000)} s.`, 'ok');
     toast('Map ready. Zoom in to check the detail.');
   } catch (e) { report(e); } finally { setBusy(false); }
@@ -393,7 +414,7 @@ document.querySelectorAll('[data-export]').forEach((btn) => btn.addEventListener
   if (kind !== 'report' && kind !== 'cameras' && !project.map) { toast('Build the map first.'); return; }
   if (kind === 'report' && !project.analysis) { toast('Check the photos first.'); return; }
   const st = $('exportStatus');
-  setBusy(true);
+  setBusy(true, 'Preparing download…');
   st.textContent = 'Preparing download…';
   try {
     let msg = '';
@@ -423,10 +444,68 @@ function setTab(tab) {
     procLayers.addTo(map);
   }
   localStorage.setItem('om.tab', tab);
+  syncSteps();
+  $('side').scrollTop = 0;
+  if (tab === 'plan' && workspace.dataset.view === 'tools') setView('split');
+  syncDrawing();
 }
 document.querySelectorAll('.tabs button').forEach((b) => b.addEventListener('click', () => setTab(b.dataset.tab)));
-$('sheetToggle').addEventListener('click', () => { document.querySelector('main').classList.toggle('sheet-hidden'); setTimeout(() => map.invalidateSize(), 50); });
-window.addEventListener('resize', () => map.invalidateSize());
+const workspace = document.querySelector('main');
+const side = $('side');
+const mapElement = $('map');
+const narrow = () => matchMedia('(max-width: 800px)').matches;
+function resizeMap() {
+  if (mapElement.clientWidth && mapElement.clientHeight) map.invalidateSize({ debounceMoveend: true });
+}
+function setView(view) {
+  if (!['tools','split','map'].includes(view)) return;
+  workspace.dataset.view = view;
+  document.querySelectorAll('.view-switch button').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.view === view)));
+  resizeMap();
+  requestAnimationFrame(resizeMap);
+}
+document.querySelectorAll('.view-switch button').forEach(b => b.addEventListener('click', () => setView(b.dataset.view)));
+if ('ResizeObserver' in window) new ResizeObserver(resizeMap).observe(mapElement);
+window.addEventListener('resize', resizeMap);
+function syncSteps() {
+  const pane = $('process').hidden ? $('plan') : $('process');
+  const buttons = [...pane.querySelectorAll('[data-step]')];
+  const visible = buttons.filter(b => { b.disabled = $(b.dataset.step).hidden; return !b.disabled; });
+  const edge = side.getBoundingClientRect().top + 115;
+  let active = visible[0];
+  for (const b of visible) if ($(b.dataset.step).getBoundingClientRect().top <= edge) active = b;
+  for (const b of buttons) {
+    if (b === active) b.setAttribute('aria-current','step');
+    else b.removeAttribute('aria-current');
+  }
+}
+function goToStep(id) {
+  const target = $(id);
+  if (!target || target.hidden || target.closest('.tabpane').hidden) return;
+  if (workspace.dataset.view === 'map') setView('split');
+  target.scrollIntoView({ block:'start', behavior:'auto' });
+  syncSteps();
+}
+document.querySelectorAll('[data-step]').forEach(b => b.addEventListener('click', () => goToStep(b.dataset.step)));
+side.addEventListener('scroll', syncSteps, { passive:true });
+const stepObserver = new MutationObserver(syncSteps);
+for (const id of ['cardInput','cardQuality','cardBuild','cardResult']) stepObserver.observe($(id), { attributes:true, attributeFilter:['hidden'] });
+function syncDrawing() {
+  const active = !$('plan').hidden && $('mDraw').getAttribute('aria-pressed') === 'true';
+  $('drawTools').hidden = !active;
+}
+$('mDraw').addEventListener('click', () => {
+  queueMicrotask(() => {
+    syncDrawing();
+    if (!$('drawTools').hidden && (narrow() || workspace.dataset.view === 'tools')) setView(narrow() ? 'map' : 'split');
+  });
+});
+$('finishDrawing').addEventListener('click', () => {
+  $('mDraw').click();
+  if (workspace.dataset.view === 'map') setView('split');
+});
+new MutationObserver(syncDrawing).observe($('plan'), { attributes:true, attributeFilter:['hidden'] });
+
 
 setPreset(preset);
 setTab(localStorage.getItem('om.tab') === 'plan' ? 'plan' : 'process');
