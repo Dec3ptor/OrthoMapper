@@ -39,7 +39,7 @@ L.control.scale({ imperial: false, maxWidth: 160 }).addTo(map);
 const logLines = [];
 const CRUMB = 'om.buildRunning', LOWMEM = 'om.lowMem', PROC = 'om.processing', PHOTOCAP = 'om.photoCap'; // see crumbCheck
 // shown in each build's log and in the report after a crash, to tell which version of the app ran
-const APP_VERSION = '2026-12-18-mobile-save';
+const APP_VERSION = '2026-12-18-mobile-save2';
 let project = newProject();
 let viewer3d = null; // the 3D view (set up further down)
 let preset = localStorage.getItem('om.preset') || 'high';
@@ -1850,6 +1850,7 @@ async function saveProjectFile(say = setProjectStatus) {
     }
     const r = await saveProject(project, ui, (what, f) => say(`${what}… ${Math.round(f * 100)}%`));
     if (r.classes.length) console.warn('Project file: kept as plain data:', r.classes.join(', '));
+    if (r.note) addLog(r.note, 'warn');
     say('Saving the file…');
     if (target) { const w = await target.createWritable(); await w.write(r.blob); await w.close(); rememberProject(target).then(renderRecent); } else X.download(r.blob, name);
     const c = project.cache3d || {}, has = [c.mesh || c.fullMesh ? '3D model' : '', c.cloud ? '3D points' : '', ...Object.keys(c.splats || {}).map(splatKeyName)].filter(Boolean);

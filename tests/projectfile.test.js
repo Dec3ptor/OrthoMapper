@@ -196,3 +196,20 @@ test('mobile ZIP writer bounds writes and matches the regular archive exactly', 
   assert.equal(size, normal.size);
   assert.deepEqual(new Uint8Array(await new Blob(chunks).arrayBuffer()),new Uint8Array(await normal.arrayBuffer()));
 });
+
+test('mobile ZIP writer hands the file writer whole buffers only, never views into bigger arrays', async () => {
+  // (Safari's file writer has written a view as the whole array under it: the file came out the wrong size)
+  const big = new Float32Array(700000).map((_, i) => i * 0.5), bytes = new Uint8Array(big.buffer, 4000, 2500000);
+  const entries = [{ name: 'bin/0', data: bytes }, { name: 'tile', data: new Blob([new Uint8Array(300).fill(7)]) }, { name: 'bin/1', data: bytes.subarray(10, 500) }];
+  const opts = { date: new Date(2026, 1, 1) };
+  const normal = await writeZipParts(entries, opts);
+  const chunks = [];
+  const size = await writeZipParts(entries, { ...opts, lowMemory: true, writable: {
+    async write(part) {
+      assert.ok(part instanceof ArrayBuffer, 'a whole ArrayBuffer');
+      chunks.push(new Uint8Array(part).slice()); // (as a buggy writer would: the whole buffer)
+    },
+  } });
+  assert.equal(size, normal.size);
+  assert.deepEqual(new Uint8Array(await new Blob(chunks).arrayBuffer()), new Uint8Array(await normal.arrayBuffer()));
+});

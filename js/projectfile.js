@@ -221,11 +221,18 @@ export async function writeZipParts(entries, { mime = 'application/zip', date = 
   if (writable) {
     // Group headers and small tiles. Large binary arrays go straight to
     // storage in bounded writes instead of copying the entire project.
+    // (every write a whole ArrayBuffer of its own: Safari's file writer has written views into
+    // a bigger array as the whole array, and a Blob read back first is never stale)
     let pending = [], bytes = 0, written = 0;
+    const put = async (chunk) => {
+      const data = isBlob(chunk) ? await chunk.arrayBuffer() : chunk.slice().buffer;
+      if (data.byteLength !== (chunk.size ?? chunk.byteLength)) throw new Error(`a part read back short (${data.byteLength} of ${chunk.size ?? chunk.byteLength} bytes)`);
+      await writable.write(data);
+      return data.byteLength;
+    };
     const flush = async () => {
       if (!bytes) return;
-      await writable.write(new Blob(pending));
-      written += bytes;
+      written += await put(new Blob(pending));
       onProgress(0.5 + 0.5 * Math.min(1, written / total));
       pending = []; bytes = 0;
     };
@@ -235,9 +242,7 @@ export async function writeZipParts(entries, { mime = 'application/zip', date = 
       if (bytes + size > limit) await flush();
       if (size <= limit) { pending.push(part); bytes += size; continue; }
       for (let i = 0; i < size; i += limit) {
-        const chunk = isBlob(part) ? part.slice(i,i+limit) : part.subarray(i,i+limit);
-        await writable.write(chunk);
-        written += chunk.size ?? chunk.byteLength;
+        written += await put(isBlob(part) ? part.slice(i, i + limit) : part.subarray(i, i + limit));
         onProgress(0.5 + 0.5 * Math.min(1, written / total));
       }
     }
@@ -400,22 +405,29 @@ export async function saveProject(project, ui = {}, onProgress = () => {}) {
   const lowMemory = !!(project.mobile || project.lowMem);
   const options = { mime: 'application/octet-stream', lowMemory, onProgress: f => onProgress('Writing the project file', f) };
   const temp = lowMemory && await temporaryArchive();
-  let blob;
+  let blob, note = '';
   if (temp) {
     try {
       const size = await writeZipParts(entries, { ...options, writable: temp.writer });
       await temp.writer.close();
       blob = await temp.handle.getFile();
-      if (blob.size !== size) throw Error('Incomplete project file');
+      // (a just-closed file can still show its old size for a moment)
+      for (let k = 0; k < 5 && blob.size !== size; k++) { await new Promise((r) => setTimeout(r, 200 * (k + 1))); blob = await temp.handle.getFile(); }
+      if (blob.size !== size) throw Error(`Incomplete project file (${size} bytes written, the file holds ${blob.size})`);
     } catch (err) {
       await temp.writer.abort().catch(() => {});
       await temp.remove();
-      throw Error('Could not write the project to device storage. Check available space. ' + err.message);
+      // (the way saves were made before: the file put together in the browser's memory, by reference)
+      note = `The project could not be written to the device's storage first (${err.message}), so it was put together in memory instead.`;
+      onProgress('Writing the project file', 0);
+      try { blob = await writeZipParts(entries, options); } catch (e2) {
+        throw Error(`Could not write the project file. Check available space. ${err.message}; then: ${e2.message}`);
+      }
     }
     // Give the browser time to consume the file-backed download URL.
-    setTimeout(temp.remove, 180000);
+    if (!note) setTimeout(temp.remove, 180000);
   } else blob = await writeZipParts(entries, options);
-  return { blob, classes, tiles: tiles.length, size: blob.size };
+  return { blob, classes, tiles: tiles.length, size: blob.size, note };
 }
 
 /** A picture (a Blob) as a canvas the size it was saved. */
