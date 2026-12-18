@@ -41,3 +41,6 @@ body.sv { display: flex; flex-direction: column; height: 100%; height: 100dvh; o
 .sv .v3-top .v3-status { flex: 1; min-width: 0; }
 @media (max-width: 560px) { .sv .sv-v3btn .tx { display: none; } .sv .v3-top { gap: 8px; } }
 .sv #toast { z-index: 3600; bottom: calc(80px + env(safe-area-inset-bottom)); }
+.sv-refresh { width: 32px; height: 32px; margin-left: auto; font-size: 16px; }
+.sv-file .sv-x.sv-use { font-size: 15px; color: var(--accent); }
+.sv-mine { color: var(--accent); font-weight: 600; }

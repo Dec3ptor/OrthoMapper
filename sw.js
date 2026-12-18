@@ -1,7 +1,7 @@
 // Offline app shell: cache-first for the app's own files; map tiles and everything else go to the network.
-const CACHE = 'orthomapper-v82-splat-viewer';
+const CACHE = 'orthomapper-v83-splat-gallery';
 const SHELL = [
-  './', 'index.html', 'viewer.html', 'css/app.css', 'css/viewer.css', 'js/splatviewer.js', 'js/splatsources.js', 'manifest.webmanifest', 'icons/icon.svg', 'icons/icon-192.png',
+  './', 'index.html', 'viewer.html', 'css/app.css', 'css/viewer.css', 'js/splatviewer.js', 'js/splatsources.js', 'js/gallery.js', 'manifest.webmanifest', 'icons/icon.svg', 'icons/icon-192.png',
   'vendor/leaflet/leaflet.js', 'vendor/leaflet/leaflet.css',
   'js/app.js', 'js/scene3d.js', 'js/splatfile.js', 'js/pipeline.js', 'js/worker.js', 'js/pool.js', 'js/tiles.js', 'js/tiff.js', 'js/zip.js', 'js/exports.js', 'js/analysis.js',
   'js/exif.js', 'js/cameras.js', 'js/logs.js', 'js/dataset.js', 'js/geo.js', 'js/linalg.js', 'js/camera.js', 'js/fft.js', 'js/imgproc.js',

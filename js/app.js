@@ -18,6 +18,7 @@ import { scanOf, readStrayScan } from './scanio.js';
 import { projectKey, recoveryInfo, readRecovery, clearRecovery } from './splatRecovery.js';
 import { writeSplatPLY } from './splat.js';
 import { saveProject, loadProject } from './projectfile.js';
+import { galleryURL, shareDialog } from './gallery.js';
 import { canRemember, recentProjects, rememberProject, forgetProject, fileOf } from './recent.js';
 
 const L = window.L;
@@ -39,7 +40,7 @@ L.control.scale({ imperial: false, maxWidth: 160 }).addTo(map);
 const logLines = [];
 const CRUMB = 'om.buildRunning', LOWMEM = 'om.lowMem', PROC = 'om.processing', PHOTOCAP = 'om.photoCap'; // see crumbCheck
 // shown in each build's log and in the report after a crash, to tell which version of the app ran
-const APP_VERSION = '2026-12-18-splat-viewer';
+const APP_VERSION = '2026-12-18-splat-gallery';
 let project = newProject();
 let viewer3d = null; // the 3D view (set up further down)
 let preset = localStorage.getItem('om.preset') || 'high';
@@ -1764,6 +1765,25 @@ viewer3d = initViewer3d({
   onSave: (say) => saveProjectFile(say),
 });
 $('btn3d').addEventListener('click', () => { if (busy) return; if (!project.map) { toast('Build the map first.'); return; } viewer3d.open(); });
+// sharing the splats shown to the shared gallery (js/gallery.js): a compact .splat copy (a model file: as it is)
+$('v3Share').hidden = !galleryURL();
+$('v3Share').addEventListener('click', async () => {
+  if (busy) return;
+  const sf = project.splatFile;
+  try {
+    if (sf?.kind === 'mesh') { if (await shareDialog({ name: sf.name, blob: sf.file })) toast('Shared to the gallery: open it in the Splat viewer.', 6000); return; }
+    let S, n, name;
+    if (sf?.placed?.S) { ({ S, n } = sf.placed); name = sf.name; }
+    else {
+      if (!splatMade(project, activeQuality())) { toast('Make the splats first: Photoreal, then Make splats.'); return; }
+      ({ S, n } = await splatModel(project, activeQuality()));
+      name = `${(project.scan?.name || 'site').replace(/[^\w.-]+/g, '_')}_${new Date().toISOString().slice(0, 10)}.splat`;
+    }
+    const { writeDotSplat } = await import('./splatfile.js');
+    const r = await shareDialog({ name, blob: null, compact: () => writeDotSplat(S, n), compactSize: 32 * n });
+    if (r) { addLog(`Shared ${r.name} to the gallery (${fmt(r.size / 1048576, 1)} MB).`, 'ok'); toast('Shared to the gallery: open it in the Splat viewer.', 6000); }
+  } catch (e) { report(e); }
+});
 // the flight that took the photos, replayed in the flight simulator over what was made from them
 async function replayFlight(mine = 'model') {
   const { replayProject } = await import('./mission/replayproject.js');
@@ -2124,6 +2144,22 @@ setTab(localStorage.getItem('om.tab') === 'plan' ? 'plan' : 'process');
 
 if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) {
   navigator.serviceWorker.register('sw.js').catch(() => {});
+}
+
+// a splat file from a link (the splat viewer's ↗ Open in OrthoMapper): opened as a splat-file project
+{
+  const q = new URLSearchParams(location.search), u = q.get('splat');
+  if (u && /^https?:\/\//i.test(u)) (async () => {
+    try {
+      toast('Downloading the splats…', 60000);
+      const r = await fetch(u);
+      if (!r.ok) throw new Error(`Could not download the splats (${r.status})`);
+      const b = await r.blob(), name = (q.get('name') || decodeURIComponent(new URL(u).pathname.split('/').pop()) || 'splats.ply').replace(/[^\w.\- ()]+/g, '_');
+      history.replaceState(null, '', location.pathname);
+      $('toast').hidden = true;
+      await openSplatFile(new File([b], name));
+    } catch (e) { report(e); }
+  })();
 }
 
 // test hook for automated end-to-end runs

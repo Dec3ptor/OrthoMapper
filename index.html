@@ -62,7 +62,7 @@
             <label class="btn primary">Choose files<input type="file" id="pickFiles" multiple accept=".jpg,.jpeg,.JPG,.mrk,.csv,.gpx,.kml,.srt,.txt,.tsv,.omproj,.zip,.glb,.ply,.splat,.spz" hidden></label>
             <label class="btn" title="A project saved here before (.omproj): the map, the results, the 3D models and splats">Open project<input type="file" id="pickProject" accept=".omproj" hidden></label>
             <label class="btn" title="Gaussian splats or a 3D model saved before: .glb (splats with KHR_gaussian_splatting, or a model), .ply or .splat. View it in 3D, and use it as the site for planning and the simulator">Open 3D file<input type="file" id="pickSplats" accept=".glb,.ply,.splat,.spz" hidden></label>
-            <a class="btn" href="viewer.html" title="A light page that only shows splats and 3D models: from your GitHub or Hugging Face folder, a link, or this device. Opens faster and uses less memory than the whole app">Splat viewer</a>
+            <a class="btn" href="viewer.html" title="A light page that only shows splats and 3D models: the shared gallery, your GitHub or Hugging Face folder, a link, or this device. Opens faster and uses less memory than the whole app">Splat viewer</a>
           </div>
         </div>
         <div id="splatRecovery" hidden>
@@ -565,7 +565,7 @@
       <span id="surfaceNote" aria-live="polite"></span>
     </div>
     <label data-for="splats" title="Hide the splats that are plainly wrong: the huge or stretched ones and the thin haze round the edge of the site (only hidden: the file keeps them)">Edges <select id="v3Tidy"><option value="0">Show all</option><option value="1">Tidy</option><option value="2">Tidy more</option></select></label>
-    <div class="row wrap" data-for="mesh points splats"><button id="v3Top" class="btn small">View from above</button><button id="v3SavePly" class="btn small primary" hidden>Save splats (.ply)</button><button id="v3Save" class="btn small" title="The whole project, with the 3D models, splats and this view, to open again later">Save project</button></div>
+    <div class="row wrap" data-for="mesh points splats"><button id="v3Top" class="btn small">View from above</button><button id="v3SavePly" class="btn small primary" hidden>Save splats (.ply)</button><button id="v3Share" class="btn small" hidden title="Share these splats to the shared gallery, for anyone to open in the splat viewer">⇪ Share to gallery</button><button id="v3Save" class="btn small" title="The whole project, with the 3D models, splats and this view, to open again later">Save project</button></div>
   </div>
   <!-- making a video of a move round the model (js/video.js) -->
   <div id="v3Video" class="v3-opts v3-video" hidden role="region" aria-label="Make a video">

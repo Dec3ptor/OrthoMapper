@@ -1,0 +1,176 @@
+// OrthoMapper shared splat gallery: a Cloudflare Worker in front of an R2 bucket. Anyone can list,
+// download and upload splats (.ply, .splat, .glb); an upload shows at once. It is one file with no
+// imports, so it can be pasted into the Cloudflare dashboard's code editor (see the README).
+//
+// Settings (Worker → Settings → Variables and secrets, and Bindings):
+//   BUCKET           R2 bucket binding (required)
+//   ADMIN_KEY        secret: deletes any upload (type it in the viewer's Settings)
+//   ALLOWED_ORIGINS  sites whose pages may upload, comma separated (default: any)
+//   MAX_FILE_MB      largest upload (default 95; a free-plan Worker takes at most 100 MB a request)
+//   MAX_TOTAL_GB     uploads stop past this (default 9.5, inside R2's free 10 GB)
+//   UPLOADS_PER_DAY  uploads a day from one address (default 10)
+//
+// Routes: GET /list · POST /upload (the file as the body; x-file-name, x-title) · GET /f/<id>/<name>
+// (the file) · DELETE /f/<id> (x-delete-key: the uploader's key, or ADMIN_KEY).
+
+const VIEWABLE = /\.(ply|splat|glb)$/i;
+const DAY = 86400000;
+
+export default {
+  async fetch(request, env, ctx) {
+    const url = new URL(request.url), cors = corsHeaders(request, env);
+    if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: cors });
+    try {
+      const path = url.pathname.replace(/\/+$/, '') || '/';
+      if (request.method === 'GET' && (path === '/' || path === '/list')) return await list(request, env, ctx, cors);
+      if (request.method === 'POST' && path === '/upload') return await upload(request, env, ctx, cors);
+      const m = /^\/f\/([a-z0-9]{6,40})(?:\/([^/]+))?$/.exec(path);
+      if (m && (request.method === 'GET' || request.method === 'HEAD')) return await download(request, env, m[1], cors);
+      if (m && request.method === 'DELETE') return await remove(request, env, ctx, m[1], cors);
+      return json({ error: 'Not found' }, 404, cors);
+    } catch (e) {
+      return json({ error: `The gallery failed: ${e?.message || e}` }, 500, cors);
+    }
+  },
+};
+
+const num = (v, d) => (Number.isFinite(+v) && +v > 0 ? +v : d);
+const limits = (env) => ({ maxFile: num(env.MAX_FILE_MB, 95) * 1048576, maxTotal: num(env.MAX_TOTAL_GB, 9.5) * 1073741824, perDay: Math.floor(num(env.UPLOADS_PER_DAY, 10)) });
+
+function origins(env) { return String(env.ALLOWED_ORIGINS || '*').split(',').map((s) => s.trim().replace(/\/$/, '')).filter(Boolean); }
+function corsHeaders(request, env) {
+  const o = request.headers.get('origin') || '', list = origins(env);
+  const allow = list.includes('*') ? '*' : list.includes(o) ? o : list[0] || '*';
+  return {
+    'access-control-allow-origin': allow, vary: 'origin',
+    'access-control-allow-methods': 'GET, HEAD, POST, DELETE, OPTIONS',
+    'access-control-allow-headers': 'content-type, x-file-name, x-title, x-delete-key, range',
+    'access-control-expose-headers': 'content-length, content-range, etag',
+    'access-control-max-age': '86400',
+  };
+}
+function json(body, status = 200, headers = {}) {
+  return new Response(JSON.stringify(body), { status, headers: { ...headers, 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' } });
+}
+
+async function sha(text) {
+  const d = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+  return [...new Uint8Array(d)].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+function randomKey(bytes = 16) { const a = crypto.getRandomValues(new Uint8Array(bytes)); return [...a].map((b) => b.toString(16).padStart(2, '0')).join(''); }
+function newId() { return Date.now().toString(36) + [...crypto.getRandomValues(new Uint8Array(5))].map((b) => (b % 36).toString(36)).join(''); }
+
+/** Every upload: { key, id, name, title, size, t, ip, del } (from the bucket's listing, with the notes kept on each). */
+async function all(env) {
+  const out = [];
+  let cursor;
+  do {
+    const page = await env.BUCKET.list({ prefix: 'f/', include: ['customMetadata'], cursor, limit: 1000 });
+    for (const o of page.objects) {
+      const m = o.customMetadata || {}, id = o.key.split('/')[1];
+      out.push({ key: o.key, id, name: m.name || o.key.split('/').pop(), title: m.title || '', size: o.size, t: +m.t || +new Date(o.uploaded) || 0, ip: m.ip || '', del: m.del || '' });
+    }
+    cursor = page.truncated ? page.cursor : undefined;
+  } while (cursor);
+  return out;
+}
+
+const listCacheKey = (request) => new Request(new URL('/list', request.url).href);
+const edgeCache = () => (typeof caches !== 'undefined' && caches.default ? caches.default : null);
+
+async function list(request, env, ctx, cors) {
+  const cache = edgeCache(), ck = listCacheKey(request);
+  const hit = cache && (await cache.match(ck));
+  if (hit) { const r = new Response(hit.body, hit); for (const [k, v] of Object.entries(cors)) r.headers.set(k, v); return r; }
+  const L = limits(env), items = (await all(env)).sort((a, b) => b.t - a.t);
+  const used = items.reduce((s, i) => s + i.size, 0);
+  const body = {
+    items: items.map((i) => ({ id: i.id, name: i.name, title: i.title, size: i.size, t: i.t, url: `/f/${i.id}/${encodeURIComponent(i.name)}` })),
+    used, maxTotal: L.maxTotal, maxFile: L.maxFile, perDay: L.perDay,
+  };
+  const res = new Response(JSON.stringify(body), { headers: { ...cors, 'content-type': 'application/json; charset=utf-8', 'cache-control': 'public, max-age=20' } });
+  if (cache) ctx?.waitUntil?.(cache.put(ck, res.clone()));
+  return res;
+}
+async function forgetList(request, ctx) { const cache = edgeCache(); if (cache) ctx?.waitUntil?.(cache.delete(listCacheKey(request))); }
+
+function cleanName(raw) {
+  let n = decodeURIComponent(String(raw || '')).split(/[\\/]/).pop().replace(/[^\w.\- ()]+/g, '_').replace(/\s+/g, ' ').trim();
+  const ext = (/\.(ply|splat|glb)$/i.exec(n)?.[0] || '').toLowerCase();
+  n = n.slice(0, 80 - ext.length).replace(/\.(ply|splat|glb)$/i, '');
+  return ext ? (n || 'splats') + ext : '';
+}
+const cleanTitle = (raw) => decodeURIComponent(String(raw || '')).replace(/[\u0000-\u001f\u007f<>]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 80);
+
+/** The first bytes look like the file its name says (a .splat: 32 bytes a splat). */
+function looksRight(name, head, size) {
+  const t = String.fromCharCode(...head.slice(0, 4));
+  if (/\.ply$/i.test(name)) return t.startsWith('ply');
+  if (/\.glb$/i.test(name)) return t === 'glTF';
+  if (/\.splat$/i.test(name)) return size > 0 && size % 32 === 0;
+  return false;
+}
+
+async function upload(request, env, ctx, cors) {
+  const L = limits(env), list = origins(env), origin = request.headers.get('origin') || '';
+  if (!list.includes('*') && !list.includes(origin)) return json({ error: 'Uploads are taken only from the OrthoMapper pages.' }, 403, cors);
+  const name = cleanName(request.headers.get('x-file-name'));
+  if (!name || !VIEWABLE.test(name)) return json({ error: 'Upload a .ply, .splat or .glb file.' }, 400, cors);
+  const size = +request.headers.get('content-length');
+  if (!Number.isFinite(size) || size <= 0) return json({ error: 'The upload has no length (send the file as the request body).' }, 411, cors);
+  if (size > L.maxFile) return json({ error: `The file is ${mb(size)}: the gallery takes up to ${mb(L.maxFile)} a file. Save a compact (.splat) copy, about a third of the size.` }, 413, cors);
+  const items = await all(env), used = items.reduce((s, i) => s + i.size, 0);
+  if (used + size > L.maxTotal) return json({ error: `The gallery is full (${mb(used)} of ${mb(L.maxTotal)}).` }, 507, cors);
+  const ip = (await sha((request.headers.get('cf-connecting-ip') || 'unknown') + '|' + (env.ADMIN_KEY || 'om'))).slice(0, 16), now = Date.now();
+  const today = items.filter((i) => i.ip === ip && now - i.t < DAY).length;
+  if (today >= L.perDay) return json({ error: `That is ${L.perDay} uploads today from here: try again tomorrow.` }, 429, cors);
+  const id = newId(), key = `f/${id}/${name}`, deleteKey = randomKey();
+  await env.BUCKET.put(key, request.body, {
+    httpMetadata: { contentType: 'application/octet-stream' },
+    customMetadata: { name, title: cleanTitle(request.headers.get('x-title')), t: String(now), ip, del: await sha(deleteKey) },
+  });
+  const head = await env.BUCKET.get(key, { range: { offset: 0, length: 8 } });
+  const bytes = head ? new Uint8Array(await new Response(head.body).arrayBuffer()) : new Uint8Array(0);
+  const stored = (await env.BUCKET.head(key))?.size ?? 0;
+  if (!looksRight(name, bytes, stored) || stored !== size) {
+    await env.BUCKET.delete(key);
+    return json({ error: stored !== size ? 'The upload was cut short: try again.' : `This is not a ${name.split('.').pop()} file.` }, 400, cors);
+  }
+  await forgetList(request, ctx);
+  return json({ id, name, size, t: now, url: `/f/${id}/${encodeURIComponent(name)}`, deleteKey }, 201, cors);
+}
+
+async function find(env, id) {
+  const page = await env.BUCKET.list({ prefix: `f/${id}/`, include: ['customMetadata'], limit: 5 });
+  return page.objects[0] || null;
+}
+
+async function download(request, env, id, cors) {
+  const o = await find(env, id);
+  if (!o) return json({ error: 'Not in the gallery (deleted?)' }, 404, cors);
+  const range = request.headers.get('range');
+  const obj = request.method === 'HEAD' ? await env.BUCKET.head(o.key) : await env.BUCKET.get(o.key, range ? { range: request.headers } : undefined);
+  if (!obj) return json({ error: 'Not in the gallery (deleted?)' }, 404, cors);
+  const name = (o.customMetadata?.name || o.key.split('/').pop()).replace(/"/g, '');
+  const headers = { ...cors, 'content-type': 'application/octet-stream', 'x-content-type-options': 'nosniff', 'content-disposition': `attachment; filename="${name}"`, 'cache-control': 'public, max-age=31536000, immutable', etag: obj.httpEtag || obj.etag || '', 'accept-ranges': 'bytes' };
+  if (obj.range && range) {
+    const off = obj.range.offset ?? 0, len = obj.range.length ?? obj.size - off;
+    headers['content-range'] = `bytes ${off}-${off + len - 1}/${obj.size}`; headers['content-length'] = String(len);
+    return new Response(obj.body, { status: 206, headers });
+  }
+  headers['content-length'] = String(obj.size);
+  return new Response(request.method === 'HEAD' ? null : obj.body, { status: 200, headers });
+}
+
+async function remove(request, env, ctx, id, cors) {
+  const key = request.headers.get('x-delete-key') || '';
+  const o = await find(env, id);
+  if (!o) return json({ error: 'Not in the gallery (deleted already?)' }, 404, cors);
+  const admin = !!env.ADMIN_KEY && key.length > 0 && key === env.ADMIN_KEY;
+  if (!admin && !(key && (await sha(key)) === o.customMetadata?.del)) return json({ error: 'Only the uploader (on the device they uploaded from) or the gallery\'s keeper can delete this.' }, 403, cors);
+  await env.BUCKET.delete(o.key);
+  await forgetList(request, ctx);
+  return json({ deleted: id }, 200, cors);
+}
+
+const mb = (b) => `${(b / 1048576).toFixed(b >= 104857600 ? 0 : 1)} MB`;

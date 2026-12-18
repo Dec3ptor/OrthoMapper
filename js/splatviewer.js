@@ -5,6 +5,7 @@
 import { initViewer3d } from './viewer3d.js';
 import { read3DFile, uprightSplats, uprightMesh, splatCloud, meshTopView, surfaceOfTop, writeDotSplat } from './splatfile.js';
 import { parseSource, sourceText, intoFolder, pagesSource, listSource, lfsPointer, sizeText, VIEWABLE } from './splatsources.js';
+import { galleryURL, setGalleryURL, adminKey, setAdminKey, listGallery, deleteGallery, shareDialog } from './gallery.js';
 
 const $ = (id) => document.getElementById(id);
 const KEY = { src: 'om.sv.src', recent: 'om.sv.recent', token: 'om.sv.token', keep: 'om.sv.keep', flip: 'om.sv.flip:', list: 'om.sv.list:' };
@@ -45,7 +46,8 @@ async function mountViewer() {
   const btn = (id, ic, tx, title) => { const b = document.createElement('button'); b.id = id; b.className = 'sv-v3btn'; b.title = title; b.innerHTML = `<span aria-hidden="true">${ic}</span> <span class="tx">${tx}</span>`; return b; };
   const close = root.querySelector('#v3Close');
   close.setAttribute('aria-label', 'Back to the list');
-  close.before(btn('svFlip', '⇅', 'Flip', 'Upside down? Turn it over (remembered for this file)'), btn('svLink', '🔗', 'Link', 'Copy a link that opens this file'));
+  close.before(btn('svShare', '⇪', 'Share', 'Share it to the gallery, for anyone to open'), btn('svFlip', '⇅', 'Flip', 'Upside down? Turn it over (remembered for this file)'), btn('svLink', '🔗', 'Link', 'Copy a link that opens this file'));
+  root.querySelector('#v3Share')?.remove(); // (here: Share at the top)
   const savePly = root.querySelector('#v3SavePly');
   savePly.textContent = 'Save compact (.splat)';
   savePly.title = 'A copy about a third of the size (32 bytes a splat; without the angle-dependent colour): small enough to upload to GitHub in the browser';
@@ -58,6 +60,7 @@ async function mountViewer() {
   root.addEventListener('click', (e) => { if (e.target.closest('#v3SavePly')) { e.stopPropagation(); saveCompact(); } }, true);
   root.querySelector('#svFlip').addEventListener('click', flipCurrent);
   root.querySelector('#svLink').addEventListener('click', copyLink);
+  root.querySelector('#svShare').addEventListener('click', shareCurrent);
   // (closed: back to the list, the GPU's copies freed)
   new MutationObserver(() => { if (root.hidden && current) shut(); }).observe(root, { attributes: true, attributeFilter: ['hidden'] });
 }
@@ -116,6 +119,7 @@ async function showFile(blob, name, info = {}) {
   await viewer.open();
   root.querySelector('#svTitle').textContent = name;
   root.querySelector('#svFlip').hidden = sf.own; // (placed by the app: the right way up already)
+  root.querySelector('#svShare').hidden = !galleryURL() || !!info.item?.gallery;
   document.title = `${name} · Splat viewer`;
   if (info.link) { const u = new URL(info.link); history.replaceState(null, '', u.pathname.replace(/^.*\//, '') + u.search); }
 }
@@ -214,7 +218,8 @@ async function fetchItem(item, srcNow) {
 const pageURL = () => { const u = new URL(location.href); u.search = ''; u.hash = ''; return u; };
 function shareLink(s, item) {
   const u = pageURL();
-  if (s && s.kind !== 'file') { u.searchParams.set('src', sourceText(s)); u.searchParams.set('open', item.name); } else u.searchParams.set('url', item.url);
+  if (item.gallery) u.searchParams.set('g', item.id);
+  else if (s && s.kind !== 'file') { u.searchParams.set('src', sourceText(s)); u.searchParams.set('open', item.name); } else u.searchParams.set('url', item.url);
   return u.href;
 }
 
@@ -230,6 +235,7 @@ async function openLocal(f) {
   try {
     await keep(keptLocal(f), f, { name: f.name, from: 'this device' });
     await showFile(f, f.name, {});
+    if (shareNext) { shareNext = false; shareCurrent(); }
   } catch (e) { setLoad(null); report(e); }
 }
 
@@ -238,13 +244,14 @@ const store = { get: (k) => { try { return JSON.parse(ls.get(KEY.list + k) || 'n
 
 function note(t, bad = false) { const n = $('svNote'); n.textContent = t; n.classList.toggle('bad', bad); }
 
-function fileRow(item, onOpen, onX = null, sub = '') {
+function fileRow(item, onOpen, onX = null, sub = '', extra = []) {
   const li = document.createElement('li');
   li.className = 'sv-file' + (item.kind === 'dir' ? ' dir' : '');
   const ic = item.kind === 'dir' ? '📁' : /\.glb$/i.test(item.name) ? '◆' : '✦';
   li.innerHTML = `<button class="sv-open"><span class="sv-ic" aria-hidden="true">${ic}</span><span class="sv-name"><b>${esc(item.name)}</b><span>${esc(sub)}</span></span></button>`;
   li.querySelector('.sv-open').addEventListener('click', onOpen);
-  if (onX) { const x = document.createElement('button'); x.className = 'sv-x'; x.textContent = '✕'; x.title = 'Remove from this device'; x.setAttribute('aria-label', `Remove ${item.name} from this device`); x.addEventListener('click', onX); li.append(x); }
+  for (const e of extra) { const b = document.createElement('button'); b.className = 'sv-x ' + (e.cls || ''); b.textContent = e.ic; b.title = e.title; b.setAttribute('aria-label', `${e.title}: ${item.name}`); b.addEventListener('click', e.fn); li.append(b); }
+  if (onX) { const x = document.createElement('button'); x.className = 'sv-x'; x.textContent = '✕'; x.title = onX.title || 'Remove from this device'; x.setAttribute('aria-label', `${x.title}: ${item.name}`); x.addEventListener('click', onX); li.append(x); }
   return li;
 }
 
@@ -312,6 +319,64 @@ $('svSrcForm').addEventListener('submit', (e) => {
   list(s);
 });
 
+// ---------------- the shared gallery ----------------
+let gal = null, galListing = 0, shareNext = false; // (the gallery's last list: { items, maxFile, ... })
+const when = (t) => { const d = new Date(t); return isNaN(d) ? '' : d.toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: d.getFullYear() === new Date().getFullYear() ? undefined : 'numeric' }); };
+/** Opens in OrthoMapper itself: placed on the map, planned round, flown in the simulator. */
+const inApp = (i) => { const u = new URL('./', location.href); u.searchParams.set('splat', i.url); u.searchParams.set('name', i.name); location.href = u.href; };
+
+async function renderGallery() {
+  const base = galleryURL(), card = $('svGallery'), gn = $('svGalNote');
+  card.hidden = !base;
+  if (!base) return null;
+  const my = ++galListing;
+  gn.textContent = 'Listing…'; gn.classList.remove('bad');
+  try {
+    const g = await listGallery(base);
+    if (my !== galListing) return gal;
+    gal = g;
+    const admin = !!adminKey();
+    $('svGalList').replaceChildren(...g.items.map((i) => {
+      const it = { ...i, gallery: true };
+      const del = async () => {
+        if (!confirm(`Delete ${i.title || i.name} from the gallery, for everyone?`)) return;
+        try { await deleteGallery(i.id); toast('Deleted from the gallery.'); renderGallery(); } catch (e) { report(e); }
+      };
+      del.title = 'Delete from the gallery';
+      const li = fileRow(it, () => openItem(it, null), i.mine || admin ? del : null,
+        [sizeText(i.size), when(i.t), i.mine ? 'shared from this device' : ''].filter(Boolean).join(' · '),
+        [{ ic: '↗', cls: 'sv-use', title: 'Open in OrthoMapper (place it on the map, plan flights round it, fly the simulator)', fn: () => inApp(i) }]);
+      if (i.title) { li.querySelector('.sv-name b').textContent = i.title; li.querySelector('.sv-name span').textContent = `${i.name} · ${li.querySelector('.sv-name span').textContent}`; }
+      return li;
+    }));
+    gn.textContent = g.items.length ? `${g.items.length} shared · ${sizeText(g.used)} of ${sizeText(g.maxTotal)} used` : 'Nothing shared yet: be the first (Share a splat…).';
+    return g;
+  } catch (e) {
+    if (my !== galListing) return gal;
+    gn.textContent = e.message; gn.classList.add('bad');
+    return null;
+  }
+}
+
+async function shareCurrent() {
+  if (!current || !galleryURL()) return;
+  const P = project.splatFile?.placed, splats = !!P?.S && !/\.splat$/i.test(current.name);
+  const r = await shareDialog({
+    name: current.name, blob: current.blob,
+    compact: splats ? () => writeDotSplat(P.S, P.n) : null, compactSize: splats ? 32 * P.n : 0,
+    maxFile: gal?.maxFile || 0,
+  });
+  if (!r) return;
+  current.link = shareLink(null, { gallery: true, id: r.id });
+  toast(`Shared to the gallery: ${r.name}. You can delete it from this device.`, 6000);
+  renderGallery();
+}
+$('svShareNew').addEventListener('click', () => {
+  if (current) { shareCurrent(); return; }
+  shareNext = true; $('svPick').click();
+});
+$('svGalRefresh').addEventListener('click', () => renderGallery());
+
 // ---------------- kept on this device ----------------
 async function renderKept() {
   const ul = $('svSaved'), info = $('svSavedNote');
@@ -351,6 +416,10 @@ for (const el of [$('svDrop'), document.body]) {
 // ---------------- settings ----------------
 $('svKeep').checked = ls.get(KEY.keep) !== '0';
 $('svKeep').addEventListener('change', (e) => ls.set(KEY.keep, e.target.checked ? null : '0'));
+$('svGalURL').value = galleryURL();
+$('svGalURL').addEventListener('change', (e) => { setGalleryURL(e.target.value); renderGallery(); });
+$('svGalAdmin').value = adminKey();
+$('svGalAdmin').addEventListener('change', (e) => { setAdminKey(e.target.value); renderGallery(); });
 $('svToken').value = ls.get(KEY.token) || '';
 $('svToken').addEventListener('change', (e) => { ls.set(KEY.token, e.target.value.trim() || null); if (src?.kind === 'github') list(src); });
 
@@ -360,6 +429,11 @@ $('svToken').addEventListener('change', (e) => { ls.set(KEY.token, e.target.valu
   fillRecent();
   renderKept();
   const q = new URLSearchParams(location.search);
+  const galNow = renderGallery();
+  if (q.get('g')) {
+    const g = await galNow, it = g?.items.find((i) => i.id === q.get('g'));
+    if (it) openItem({ ...it, gallery: true }, null); else toast(g ? 'That splat is no longer in the gallery.' : 'The gallery could not be reached.', 6000);
+  }
   const direct = q.get('url') && parseSource(q.get('url'));
   if (direct?.kind === 'file') { await list(direct); return; }
   const s = parseSource(q.get('src') || '') || parseSource(ls.get(KEY.src) || '') || pagesSource(location);

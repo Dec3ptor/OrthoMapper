@@ -644,3 +644,15 @@ main[data-view="split"] .map-workspace { display:flex; }
 .v3-path p { font-size: 12px; line-height: 1.35; }
 .v3-video #vidPathEdit { align-self: flex-start; }
 @media (max-width: 700px) { .v3-path-zoom input { width: 96px; } .v3-path { gap: 6px; padding: 8px; } }
+/* sharing to the splat gallery (js/gallery.js): over the 3D view too */
+.gal-dialog { border: 0; border-radius: 14px; padding: 0; width: min(460px, 92vw); box-shadow: 0 10px 40px rgba(0,0,0,.35); color: var(--ink); }
+.gal-dialog::backdrop { background: rgba(10, 20, 22, .55); }
+.gal-form { display: grid; gap: 8px; padding: 16px; }
+.gal-form h2 { margin: 0; }
+.gal-form .field input { min-height: 40px; font-size: 16px; }
+.gal-row { display: flex; gap: 8px; align-items: flex-start; font-size: 14px; }
+.gal-row input { margin-top: 3px; }
+.gal-warn { color: var(--bad); margin: 0; }
+.gal-prog { display: grid; gap: 4px; }
+.gal-fill { height: 100%; width: 0; background: var(--accent); transition: width .15s; }
+.gal-btns { justify-content: flex-end; gap: 8px; }

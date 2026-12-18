@@ -166,5 +166,6 @@ export function lfsPointer(u8) {
 /** Bytes, as people read them. */
 export function sizeText(b) {
   if (!Number.isFinite(b)) return '';
+  if (b >= 1073741824) return `${(b / 1073741824).toFixed(1)} GB`;
   return b >= 1048576 ? `${(b / 1048576).toFixed(b >= 1048576 * 100 ? 0 : 1)} MB` : `${Math.max(1, Math.round(b / 1024))} KB`;
 }

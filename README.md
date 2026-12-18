@@ -965,6 +965,39 @@ too. **🔗 Link** copies a link that opens the file straight away (`viewer.html
 `?url=…`). **Save compact (.splat)** (in Options) writes a copy at 32 bytes a splat, about a third
 of a .ply (the angle-dependent colour is left out), small enough for GitHub.
 
+## Shared splat gallery
+
+The splat viewer can show a gallery anyone can share splats to (no sign-in) and open from: **⇪ Share
+a splat…** in the viewer, **⇪ Share** on a file it shows, or **⇪ Share to gallery** in the app's 3D
+view (Options). A shared splat shows at once. **↗** on one opens it in OrthoMapper itself (placed
+on the map, for planning and the simulator), and `viewer.html?g=<id>` links straight to it.
+
+It runs on your own Cloudflare account: a Worker (`cloud/gallery-worker.js`, one file) in front of
+an R2 bucket. R2's free allowance is 10 GB stored, with no charge for downloads. The Worker guards
+it: files up to 95 MB (`MAX_FILE_MB`), uploads stop at 9.5 GB in all (`MAX_TOTAL_GB`), 10 uploads a
+day from one address (`UPLOADS_PER_DAY`), uploads only from your site's pages (`ALLOWED_ORIGINS`),
+and a file must really be a .ply, .splat or .glb. Whoever shares a splat can delete it from the
+device they shared it from; you can delete any with the keeper's key (`ADMIN_KEY`, typed in the
+viewer's Settings). Because anyone can upload, check the gallery now and then.
+
+Setting it up (the Cloudflare dashboard, a phone's browser will do):
+
+1. Sign up at dash.cloudflare.com (free). Under **R2 Object Storage**, create a bucket named
+   `splat-gallery`. (Cloudflare may ask for a payment method to turn R2 on, even within the free
+   allowance; the Worker's total limit keeps the gallery inside it.)
+2. Under **Workers & Pages**, create a Worker from the "Hello World" start, named `splat-gallery`,
+   and deploy it. Then **Edit code**, replace everything with `cloud/gallery-worker.js`, and deploy.
+3. In the Worker's **Settings → Bindings**, add an **R2 bucket** binding: name `BUCKET`, bucket
+   `splat-gallery`.
+4. In **Settings → Variables and secrets**, add `ADMIN_KEY` as a **Secret** (a long random phrase
+   only you know), and `ALLOWED_ORIGINS` as text: `https://<user>.github.io`.
+5. Copy the Worker's address (`https://splat-gallery.<account>.workers.dev`). Put it in
+   `js/gallery.js` (`GALLERY_URL`) so every visitor gets the gallery; until then, paste it into the
+   viewer's Settings (Shared gallery address) to try it on your own device.
+
+From a computer instead: `cd cloud && npx wrangler r2 bucket create splat-gallery && npx wrangler
+secret put ADMIN_KEY && npx wrangler deploy` (with `cloud/wrangler.toml`).
+
 ## Hosting on GitHub Pages
 
 The app is plain static files (ES modules, no build step), so it can be served from the repository:
