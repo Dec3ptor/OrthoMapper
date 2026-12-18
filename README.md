@@ -256,6 +256,31 @@ while; *Cancel* stops it). The video is an MP4 (H.264), made by the browser's ow
 instead (WebM in Firefox). When it is done, *Share…* opens the phone's share sheet (on an iPhone,
 *Save Video* puts it in Photos), and *Download* saves the file.
 
+**Camera paths (shots made point by point).** For a planned, cinematic shot choose *Your camera path*
+as the move (or *✎ Edit as a camera path* to start from any other move, made into points you can
+change). A bar replaces the 3D view's buttons and the model shows above it as a viewfinder: the
+video's frame is marked on it (the parts outside dimmed, with thirds lines), so what is inside the
+frame is exactly what the video shows. Move the view to where the shot starts, pick a *Lens* (the
+video's lens, as on a full-frame camera: 14 mm wide to 200 mm zoomed in; a new path starts at about
+29 mm) and press *＋ First point*. Move the
+view on to where the camera should go next and press *＋ Point here*, and so on. Each point keeps where
+the camera is, what it looks at and its lens. The camera glides through the points on a smooth curve,
+what it looks at moves just as smoothly, and the lens zooms gradually between them. It starts and
+stops gently.
+
+The timeline shows the points as ticks. Drag it to look through the camera at any moment of the
+shot. Move the view or the lens there and press *＋ Point here* to add a point at that moment, or
+*Update point* when you're on one (at the end of the shot, *＋* carries it on to the new view and
+*Update* moves the last point instead); *Delete point* removes the one shown. ▶ plays the shot from where
+the timeline is (a touch stops it). *Overview* steps back and draws the path over the model (the camera's
+way in white, what it looks at dashed, the points numbered, the camera at the moment shown in
+yellow); tap a number to look through the camera there. Under *⋯*: *Frame* is the video's shape,
+*Length* stretches or squeezes the whole shot,
+*Even pace* spaces the points' times so the camera moves at a steady speed, and *Motion* chooses
+between gliding through the points and easing to a stop at each one. *Done* goes back to the video
+panel with *Your camera path* chosen. The path is kept with the project. The video shape *Cinema 2.39:1*
+gives a widescreen, letterboxed film shape.
+
 The surface is the dense surface when the map has one, else the tie-point surface. It is made into a
 mesh of right-angled triangles that are only split where the surface bends, so flat ground takes few
 triangles and walls and roof edges many, trimmed to the mapped ground (and the area to map) with no

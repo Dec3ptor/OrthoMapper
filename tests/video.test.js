@@ -2,7 +2,7 @@
 // the splat viewer's Edges setting (tidySplats in js/splat.js).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { MOVES, cameraPath, recordedPath, videoSize, muxMP4, mp4Boxes } from '../js/video.js';
+import { MOVES, cameraPath, recordedPath, videoSize, muxMP4, mp4Boxes, viewEye, viewFrom, shotPath, evenTimes, pathFromMove, fovOfMM, mmOfFov } from '../js/video.js';
 import { SF, tidySplats } from '../js/splat.js';
 
 const DEG = Math.PI / 180;
@@ -152,4 +152,66 @@ test('Edges: tidy hides the huge, the needles, the floaters and the haze round t
   for (let i = 0; i < core; i++) core2 += h2[i];
   assert.ok(core2 / core < 0.03, `site hidden at tidy more: ${core2}`);
   assert.ok(tidySplats(S, N, 0).every((x) => x === 0));
+});
+
+// ---------------- camera paths ----------------
+test('a lens: 35 mm focal lengths and fields of view, and views to and from a camera place', () => {
+  close(mmOfFov(fovOfMM(50)), 50, 1e-9);
+  close(mmOfFov(45 * DEG), 28.97, 0.01);
+  for (const v of [v0, { target: [0, 0, 0], dist: 10, yaw: -2.5, pitch: -0.2 }, { target: [5, 5, 1], dist: 3, yaw: 1, pitch: 1.5 }]) {
+    const e = viewEye(v), w = viewFrom(e, v.target, 0.5);
+    close(w.dist, v.dist, 1e-9); close(w.pitch, v.pitch, 1e-9);
+    viewEye(w).forEach((x, i) => close(x, e[i], 1e-9));
+  }
+  // straight down: still a camera looking down, a hair off vertical
+  const d = viewFrom([0, 0, 10], [0, 0, 0], 0.5);
+  assert.ok(d.pitch > 89 * DEG && d.pitch < 90 * DEG);
+});
+
+test('a camera path passes through its points at their times, smoothly, and zooms between them', () => {
+  const keys = [
+    { t: 0, eye: [0, -30, 10], target: [0, 0, 0], fov: fovOfMM(24) },
+    { t: 4, eye: [20, -10, 15], target: [2, 0, 1], fov: fovOfMM(50) },
+    { t: 7, eye: [25, 15, 8], target: [0, 3, 0], fov: fovOfMM(85) },
+    { t: 12, eye: [0, 30, 20], target: [0, 0, 0], fov: fovOfMM(35) },
+  ];
+  const P = shotPath(keys.slice().reverse());
+  close(P.secs, 12);
+  for (const k of keys) { const c = P.at(k.t); k.eye.forEach((v, j) => close(c.eye[j], v, 1e-9)); k.target.forEach((v, j) => close(c.target[j], v, 1e-9)); close(c.fov, k.fov, 1e-9); }
+  // starts and stops gently; between, continuous speed through each point
+  const vel = (s, h = 1e-4) => P.at(s + h).eye.map((v, j) => (v - P.at(s - h).eye[j]) / (2 * h));
+  assert.ok(Math.hypot(...vel(1e-4)) < 0.05, 'gentle start');
+  assert.ok(Math.hypot(...vel(12 - 1e-4)) < 0.05, 'gentle stop');
+  for (const t of [4, 7]) { const a = P.at(t - 1e-3).eye, b = P.at(t).eye, c = P.at(t + 1e-3).eye; const v1 = b.map((v, j) => v - a[j]), v2 = c.map((v, j) => v - b[j]); assert.ok(Math.hypot(...v1.map((v, j) => v - v2[j])) < 1e-2 * Math.hypot(...v1), `smooth through ${t} s`); }
+  // the lens: between the two at its ends (no overshoot from 24 to 50 mm)
+  for (let s = 0; s <= 4; s += 0.25) { const mm = mmOfFov(P.at(s).fov); assert.ok(mm >= 24 - 1e-6 && mm <= 50 + 1e-6); }
+  // two points at one lens, then a zoom: no dip between the two
+  const Z = shotPath([{ ...keys[0], fov: fovOfMM(29) }, { ...keys[1], fov: fovOfMM(29) }, { ...keys[2], fov: fovOfMM(79) }]);
+  for (let s = 0; s <= 4; s += 0.1) close(mmOfFov(Z.at(s).fov), 29, 1e-6);
+  // easing to a stop at each point: still there at their times
+  const S = shotPath(keys, { ease: 'stop' });
+  assert.ok(Math.hypot(...[0, 1, 2].map((j) => S.at(4 + 1e-4).eye[j] - S.at(4 - 1e-4).eye[j])) < 1e-5);
+  // one point: a still shot
+  assert.deepEqual(shotPath([keys[1]]).at(3).eye, keys[1].eye);
+});
+
+test('even pace: times spread by how far the camera moves, the length kept; a move made into points', () => {
+  const keys = [
+    { t: 0, eye: [0, 0, 10], target: [0, 10, 0], fov: 0.7 },
+    { t: 1, eye: [100, 0, 10], target: [100, 10, 0], fov: 0.7 },
+    { t: 9, eye: [110, 0, 10], target: [110, 10, 0], fov: 0.7 },
+  ];
+  const E = evenTimes(keys);
+  close(E[0].t, 0); close(E[2].t, 9);
+  close(E[1].t, 9 * 100 / 110, 1e-6);
+  const orbit = cameraPath('orbit', v0, 1), P = { secs: 12, at: (s) => orbit(s / 12) };
+  const K = pathFromMove(P, 0.8);
+  assert.equal(K.length, 19); close(K.at(-1).t, 12);
+  // the orbit through those points: close to the circle all the way round
+  const S = shotPath(K), r = v0.dist * Math.cos(v0.pitch);
+  for (let s = 0; s <= 12; s += 0.1) { const e = S.at(s).eye; close(Math.hypot(e[0] - v0.target[0], e[1] - v0.target[1]), r, r * 0.01); }
+});
+
+test('cinema shape: as wide as 16:9, letterboxed to 2.39:1', () => {
+  assert.deepEqual(videoSize('cinema', 1080), [1920, 804]);
 });

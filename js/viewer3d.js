@@ -8,7 +8,7 @@
 import { hasWebGPU } from './gpu.js';
 import { model3D, modelPoints, modelSurface, resolveMethod, splatModel, splatMade, splatTraining, fullMade, splatKey, splatKeyName, SPLATS, DETAIL } from './model3d.js';
 import { SF, SH1, HF, splatData, depthOrder, tidySplats } from './splat.js';
-import { MOVES, cameraPath, recordedPath, videoSize, pickEncoder, encodeMP4, recordFrames } from './video.js';
+import { MOVES, cameraPath, recordedPath, videoSize, pickEncoder, encodeMP4, recordFrames, viewEye, viewFrom, shotPath, evenTimes, pathFromMove, fovOfMM, mmOfFov } from './video.js';
 import { heightFn, quantile } from './surface.js';
 import { projectDSM } from './meshdsm.js';
 import { RAMPS } from './measure.js';
@@ -205,7 +205,7 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
   let copyMode = false, out = null, rb = null, bpr = 0, copying = false, again = false, drawn = 0;
   let G = null; // what is on the GPU: { mesh: { vb, ib, count }, tex, bind, points: { pb, cb, n } }
   let model = null; // { kind, mesh, tex, cloud, points, hf, zBase, zLo, zHi, span, origin }
-  const view = { target: [0, 0, 0], dist: 100, yaw: 0, pitch: 0.9, exag: 1, show: 'mesh', colour: 'photo' };
+  const view = { target: [0, 0, 0], dist: 100, yaw: 0, pitch: 0.9, fov: FOV, exag: 1, show: 'mesh', colour: 'photo' }; // (fov: the lens, zoomed by a camera path)
   let open = false, pending = false, loading = 0;
   let restore = null; // a saved view to take up when the model is in (see state())
   // Photoreal's edges: 0 every splat, 1 tidy, 2 tidy more (splat.js tidySplats), kept between visits
@@ -385,7 +385,7 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
       if (first && restore?.target) {
         // the view saved with the project: its centre was kept in the map's frame
         view.target = [restore.target[0] - mesh.origin[0], restore.target[1] - mesh.origin[1], restore.target[2]];
-        view.dist = restore.dist; view.yaw = restore.yaw; view.pitch = restore.pitch;
+        view.dist = restore.dist; view.yaw = restore.yaw; view.pitch = restore.pitch; view.fov = restore.fov > 0.05 && restore.fov < 2.5 ? restore.fov : FOV;
         clampView();
       } else if (first) reset();
       restore = null;
@@ -419,7 +419,7 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
     if (view.show === 'splats') loadSplats();
     if (restore?.target) {
       view.target = [restore.target[0] - origin[0], restore.target[1] - origin[1], restore.target[2]];
-      view.dist = restore.dist; view.yaw = restore.yaw; view.pitch = restore.pitch;
+      view.dist = restore.dist; view.yaw = restore.yaw; view.pitch = restore.pitch; view.fov = restore.fov > 0.05 && restore.fov < 2.5 ? restore.fov : FOV;
       clampView();
     } else reset();
     restore = null;
@@ -675,7 +675,7 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
       const v0 = model.scan.views[0], f = v0.R.slice(6), o = model.origin, d = Math.max(0.8, Math.min(3, model.span * 0.35));
       const h = Math.hypot(f[0], f[1]) || 1;
       view.yaw = Math.atan2(f[0] / h, f[1] / h); view.pitch = Math.max((8 * Math.PI) / 180, Math.asin(Math.max(-1, Math.min(1, -f[2]))));
-      view.dist = d;
+      view.dist = d; view.fov = FOV;
       view.target = [v0.C[0] - o[0] + f[0] * d, v0.C[1] - o[1] + f[1] * d, v0.C[2] + f[2] * d];
       clampView(); draw();
       return;
@@ -684,7 +684,7 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
     // the whole model in view, by the narrower side of the screen (a phone held upright)
     const aspect = canvas.clientWidth / Math.max(1, canvas.clientHeight) || 1;
     view.dist = (model.span * 0.6) / (Math.tan(FOV / 2) * Math.min(1, aspect));
-    view.yaw = 0; view.pitch = (50 * Math.PI) / 180;
+    view.yaw = 0; view.pitch = (50 * Math.PI) / 180; view.fov = FOV;
     draw();
   }
 
@@ -760,6 +760,13 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
     requestAnimationFrame(frame);
   }
 
+  /** The view V's matrix for a w × h picture (and its lens and near plane). */
+  function viewMatrix(V, w, h) {
+    const e = eye(V), fov = V.fov || FOV;
+    // (a long lens far off: the far plane past the model from there)
+    const near = Math.max(0.05, V.dist * 0.02), far = V.dist * 4 + model.span * 3 * view.exag;
+    return { vp: mul(perspective(fov, w / h, near, far), lookAt(e, V.target, [0, 0, 1])), fov, near, e };
+  }
   /**
    * The picture of view V ({ target, dist, yaw, pitch }; what shows and its colours are the view's
    * own) into texture view tgt (w × h; ms, dp: its multisampled and depth textures), in encoder enc.
@@ -767,10 +774,8 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
    * for this picture (a video's frames), else in their worker as the eye moves.
    */
   function paint(enc, tgt, ms, dp, w, h, V, px, sync) {
-    const e = eye(V), span = model.span;
-    const near = Math.max(0.05, V.dist * 0.02), far = V.dist * 4 + span * 3 * view.exag;
-    const vp = mul(perspective(FOV, w / h, near, far), lookAt(e, V.target, [0, 0, 1]));
-    const focal = h / 2 / Math.tan(FOV / 2);
+    const e = eye(V), { vp, fov } = viewMatrix(V, w, h);
+    const focal = h / 2 / Math.tan(fov / 2);
     const colour = view.colour === 'photo' ? 0 : view.colour === 'plain' ? 1 : 2;
     const u = new Float32Array(36);
     u.set(vp, 0);
@@ -834,6 +839,7 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
     if (copyMode) enc.copyTextureToBuffer({ texture: out }, { buffer: rb, bytesPerRow: bpr }, [w, h]);
     dev.queue.submit([enc.finish()]);
     $('v3Compass').style.transform = `rotate(${-view.yaw}rad)`;
+    drawPathOverlay();
     if (copyMode) {
       copying = true;
       const buf = rb, d = dev;
@@ -859,7 +865,7 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
     view.target[0] = Math.min(lim, Math.max(-lim, view.target[0])); view.target[1] = Math.min(lim, Math.max(-lim, view.target[1]));
   };
   function pan(dx, dy) {
-    const s = (view.dist * 2 * Math.tan(FOV / 2)) / Math.max(1, canvas.clientHeight), sy = s / Math.max(0.3, Math.sin(view.pitch));
+    const s = (view.dist * 2 * Math.tan(view.fov / 2)) / Math.max(1, canvas.clientHeight), sy = s / Math.max(0.3, Math.sin(view.pitch));
     const c = Math.cos(view.yaw), si = Math.sin(view.yaw);
     view.target[0] += -c * dx * s + si * dy * sy;
     view.target[1] += si * dx * s + c * dy * sy;
@@ -871,7 +877,7 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
   function pick(px, py) {
     if (!model) return null;
     const w = canvas.clientWidth, h = canvas.clientHeight, e = eye();
-    const f = norm(sub(view.target, e)), r = norm(cross(f, [0, 0, 1])), up = cross(r, f), t = Math.tan(FOV / 2);
+    const f = norm(sub(view.target, e)), r = norm(cross(f, [0, 0, 1])), up = cross(r, f), t = Math.tan(view.fov / 2);
     const nx = ((2 * px) / w - 1) * t * (w / h), ny = (1 - (2 * py) / h) * t;
     const d = norm([f[0] + r[0] * nx + up[0] * ny, f[1] + r[1] * nx + up[1] * ny, f[2] + r[2] * nx + up[2] * ny]);
     if (model.kind === 'scan') return pickPoint(e, d);
@@ -906,6 +912,7 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
   function centreOn(px, py) {
     const p = pick(px, py);
     if (!p) return;
+    if (pe.open) pathMoved();
     const e = eye();
     view.target = p;
     view.dist = Math.max(model.span * 0.01, Math.hypot(...sub(e, p)) * 0.6);
@@ -923,6 +930,7 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
   canvas.addEventListener('pointermove', (ev) => {
     const p = ptrs.get(ev.pointerId);
     if (!p || videoBusy) return;
+    if (pe.open) pathMoved();
     const dx = ev.offsetX - p.x, dy = ev.offsetY - p.y;
     if (ptrs.size === 1) {
       const panning = ev.pointerType === 'mouse' && (ev.buttons & 6 || ev.shiftKey || ev.ctrlKey);
@@ -946,12 +954,14 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
   canvas.addEventListener('pointercancel', up);
   canvas.addEventListener('contextmenu', (ev) => ev.preventDefault());
   canvas.addEventListener('dblclick', (ev) => { centreOn(ev.offsetX, ev.offsetY); });
-  canvas.addEventListener('wheel', (ev) => { ev.preventDefault(); if (videoBusy) return; zoom(Math.exp(ev.deltaY * (ev.deltaMode === 1 ? 0.05 : 0.0015))); clampView(); draw(); }, { passive: false });
+  canvas.addEventListener('wheel', (ev) => { ev.preventDefault(); if (videoBusy) return; if (pe.open) pathMoved(); zoom(Math.exp(ev.deltaY * (ev.deltaMode === 1 ? 0.05 : 0.0015))); clampView(); draw(); }, { passive: false });
   window.addEventListener('keydown', (ev) => {
     if (!open || ev.key !== 'Escape') return;
     if (videoBusy) vid.cancel = true;
     else if (vid.timer) stopRec();
     else if (vid.preview) stopPreview();
+    else if (pe.play) { stopPathPlay(); pathUI(); }
+    else if (pe.open) showPathEditor(false);
     else if (!$('v3Video').hidden) showVideo(false);
     else if (!$('v3Opts').hidden) showOpts(false);
     else close();
@@ -1054,8 +1064,8 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
   // screen at 30 a second, made into an MP4 (video.js), then shared or saved.
   const FPS = 30, REC_MAX = 120;
   const vid = { panel: $('v3Video'), btn: $('v3VideoBtn'), timer: 0, samples: null, path: null, preview: 0, back: null, cancel: false, blob: null, name: '', url: '' };
-  const snap = (V = view) => ({ target: V.target.slice(), dist: V.dist, yaw: V.yaw, pitch: V.pitch });
-  const setView = (V) => { view.target = V.target.slice(); view.dist = V.dist; view.yaw = V.yaw; view.pitch = V.pitch; };
+  const snap = (V = view) => ({ target: V.target.slice(), dist: V.dist, yaw: V.yaw, pitch: V.pitch, fov: V.fov || FOV });
+  const setView = (V) => { view.target = V.target.slice(); view.dist = V.dist; view.yaw = V.yaw; view.pitch = V.pitch; view.fov = V.fov || FOV; };
   function showVideo(on) {
     vid.panel.hidden = !on;
     vid.btn.setAttribute('aria-expanded', String(on)); vid.btn.classList.toggle('on', on);
@@ -1067,26 +1077,35 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
   $('vidClose').addEventListener('click', () => showVideo(false));
   /** The panel's note: what the move chosen does, and from where. */
   function videoNote() {
-    const k = $('vidMove').value, mine = k === 'mine';
+    const k = $('vidMove').value, mine = k === 'mine' || k === 'path';
     $('vidDirRow').hidden = mine; $('vidSecsRow').hidden = mine;
-    $('vidNote').textContent = mine
+    $('vidPathEdit').textContent = k === 'path' ? '✎ Edit the camera path' : '✎ Edit as a camera path';
+    $('vidNote').textContent = k === 'path'
+      ? (pe.keys.length >= 2 ? `Your camera path: ${pe.keys.length} points, ${pathSecs().toFixed(1)} s.` : 'Make a camera path: Edit the camera path, then add points along it.')
+      : k === 'mine'
       ? (vid.path ? `Your moves, ${vid.path.secs.toFixed(1)} s, smoothed. Record again to replace them.` : 'Press Record, move round the model as you like, then Stop.')
-      : 'It starts from the view now: move the model to where it should start first.';
+      : 'It starts from the view now: move the model to where it should start first. Edit as a camera path to change it point by point.';
   }
   $('vidMove').addEventListener('change', () => {
     const k = $('vidMove').value;
     if (MOVES[k]?.secs) $('vidSecs').value = String(MOVES[k].secs);
     videoNote();
+    if (k === 'path' && pe.keys.length < 2) showPathEditor(true);
   });
   /** The move chosen: { secs, at(s) → a view, loop (an orbit: the last frame not the first again) }. */
   function videoPath() {
-    const k = $('vidMove').value;
+    const k = $('vidMove').value, fov = view.fov || FOV;
+    if (k === 'path') {
+      if (pe.keys.length < 2) throw new Error('The camera path needs two points or more: Edit the camera path.');
+      const P = pathOf();
+      return { secs: P.secs, at: (s) => { const c = P.at(s); return viewFrom(c.eye, c.target, c.fov); }, loop: false };
+    }
     if (k === 'mine') {
       if (!vid.path) throw new Error('Record your moves first (the Record button).');
-      return { secs: vid.path.secs, at: (s) => vid.path.at(s), loop: false };
+      return { secs: vid.path.secs, at: (s) => ({ ...vid.path.at(s), fov }), loop: false };
     }
     const secs = +$('vidSecs').value, f = cameraPath(k, snap(), +$('vidDir').value);
-    return { secs, at: (s) => f(Math.min(1, s / secs)), loop: k === 'orbit' };
+    return { secs, at: (s) => ({ ...f(Math.min(1, s / secs)), fov }), loop: k === 'orbit' };
   }
 
   // a preview: the move played on the screen (a touch stops it), then back to where it started
@@ -1263,12 +1282,313 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
   });
   $('vidAgain').addEventListener('click', () => { videoUI('setup'); $('vidPlay').removeAttribute('src'); });
 
+  // ---------------- camera paths ----------------
+  // A shot made of points: at each, where the camera is, what it looks at and its lens, at a time.
+  // The camera glides through them on a smooth curve (video.js shotPath). The bar's timeline looks
+  // through the camera at any moment; move the view there (or zoom) and ＋ keeps it as a point.
+  // Overview steps back to show the path drawn over the model. Points are kept in the map's own
+  // coordinates (with the project), the view's at use.
+  const pe = { open: false, keys: [], t: 0, look: true, moved: false, ease: 'glide', play: 0, back: null, vfov: FOV }; // (vfov: the video's lens now)
+  const NEAR_KEY = 0.08; // (s: a point this close to the time shown is the point shown)
+  const org = () => model?.origin || [0, 0];
+  const toLocal = (p) => [p[0] - org()[0], p[1] - org()[1], p[2]];
+  const toMap = (p) => [p[0] + org()[0], p[1] + org()[1], p[2]];
+  const localKeys = () => pe.keys.map((k) => ({ t: k.t, eye: toLocal(k.eye), target: toLocal(k.target), fov: k.fov }));
+  const pathOf = () => (pe.keys.length ? shotPath(localKeys(), { ease: pe.ease }) : null);
+  const pathSecs = () => (pe.keys.length ? pe.keys.at(-1).t : 0);
+  const keyAt = (t) => pe.keys.findIndex((k) => Math.abs(k.t - t) <= NEAR_KEY);
+  // The viewfinder: while the path is edited the screen shows a little more than the video, the
+  // video's frame marked on it; the points keep the video's lens (k: the screen's height over the frame's).
+  const VID_ASPECT = { '16:9': 16 / 9, '9:16': 9 / 16, '1:1': 1, cinema: 2.39 };
+  function guide() {
+    const w = canvas.clientWidth || 1, h = canvas.clientHeight || 1, a = VID_ASPECT[$('vidShape').value] || w / h;
+    const rw = a >= w / h ? w : h * a, rh = a >= w / h ? w / a : h;
+    return { x: (w - rw) / 2, y: (h - rh) / 2, w: rw, h: rh, k: h / rh };
+  }
+  const screenFov = (f, k = guide().k) => Math.min(2.6, 2 * Math.atan(k * Math.tan(f / 2)));
+  /** The view through the path's camera at time t (as the screen shows it, the video's frame inside). */
+  function pathView(t) { const c = pathOf().at(t); pe.vfov = c.fov; return viewFrom(c.eye, c.target, screenFov(c.fov)); }
+  function pathMoved() { if (pe.look && !pe.moved) { pe.moved = true; pathUI(); } }
+  function sortKeys() { pe.keys.sort((a, b) => a.t - b.t); const t0 = pe.keys[0]?.t || 0; if (t0) pe.keys.forEach((k) => { k.t -= t0; }); }
+
+  function pathUI() {
+    const secs = pathSecs(), n = pe.keys.length, ki = keyAt(pe.t), atEnd = n > 0 && pe.t >= secs - NEAR_KEY;
+    $('pathTime').value = String(secs ? Math.round((pe.t / secs) * 1000) : 0);
+    $('pathTime').disabled = n < 2;
+    $('pathT').textContent = `${pe.t.toFixed(1)} / ${secs.toFixed(1)} s`;
+    $('pathTicks').innerHTML = secs ? pe.keys.map((k, i) => `<i style="left:${(k.t / secs) * 100}%" class="${i === ki ? 'on' : ''}"></i>`).join('') : '';
+    // ＋ adds a point (at the end: carries the shot on to the view now); Update moves the one shown
+    $('pathAdd').hidden = !pe.look;
+    $('pathAdd').textContent = n === 0 ? '＋ First point' : '＋ Point here';
+    $('pathAdd').disabled = !(n === 0 || (pe.moved && (ki < 0 || atEnd)));
+    $('pathSet').hidden = !(pe.look && ki >= 0 && pe.moved);
+    $('pathSet').textContent = `✓ Update point ${ki + 1}`;
+    $('pathDel').disabled = ki < 0;
+    $('pathPlay').disabled = n < 2;
+    $('pathPlay').textContent = pe.play ? '❚❚' : '▶';
+    $('pathOverview').textContent = pe.look ? 'Overview' : 'Camera view';
+    $('pathOverview').disabled = n < 1;
+    $('pathZoomRow').hidden = !pe.look;
+    const mm = mmOfFov(pe.vfov);
+    $('pathZoom').value = String(Math.round((Math.log(mm / 14) / Math.log(200 / 14)) * 1000));
+    $('pathMM').textContent = `${Math.round(mm)} mm`;
+    $('pathEase').value = pe.ease;
+    const sel = $('pathSecs'), opts = [5, 8, 10, 15, 20, 30, 45, 60];
+    if (!opts.some((v) => Math.abs(v - secs) < 0.05) && secs > 0) opts.push(+secs.toFixed(1));
+    sel.innerHTML = opts.sort((a, b) => a - b).map((v) => `<option value="${v}"${Math.abs(v - secs) < 0.05 ? ' selected' : ''}>${v} s</option>`).join('');
+    sel.disabled = n < 2; $('pathEven').disabled = n < 3; $('pathClear').disabled = !n;
+    $('pathHint').textContent = !n ? 'Move the view to where the shot starts (zoom with the lens), then ＋ First point.'
+      : !pe.look ? 'The path seen from outside: the numbers are its points. Tap one to look through the camera there.'
+      : n === 1 ? 'Now move the view to where the camera goes next, then ＋ Point here.'
+      : pe.moved ? (atEnd ? `＋ carries the shot on to here; Update moves point ${ki + 1} here instead.` : ki >= 0 ? `Update moves point ${ki + 1} here.` : `＋ puts a point here, at ${pe.t.toFixed(1)} s.`)
+      : 'Drag the timeline to look along the shot; move the view or zoom anywhere on it, then ＋. ▶ plays it.';
+    drawPathOverlay();
+  }
+  function showPathEditor(on) {
+    stopPathPlay();
+    pe.open = on;
+    $('v3Path').hidden = !on;
+    els.root.classList.toggle('v3-pathing', on);
+    barSize();
+    if (on) {
+      showVideo(false); showOpts(false);
+      pe.back = snap(); pe.look = true; pe.moved = false;
+      $('pathShape').value = $('vidShape').value;
+      if (pe.keys.length) { pe.t = Math.min(pe.t, pathSecs()); setView(pathView(pe.t)); }
+      else { pe.t = 0; pe.vfov = FOV; view.fov = screenFov(FOV); } // (a new path: the video's lens the view's usual one)
+      pathUI(); draw();
+    } else {
+      // (back to the view from before, with the usual lens)
+      if (pe.back) setView(pe.back);
+      draw(); drawPathOverlay();
+      $('vidPathOpt').disabled = pe.keys.length < 2;
+      if (pe.keys.length >= 2) $('vidMove').value = 'path';
+      showVideo(true);
+    }
+  }
+  /** Look along the path at time t (or, in the overview, put its camera mark there). */
+  function pathSeek(t) {
+    pe.t = Math.min(pathSecs(), Math.max(0, t));
+    if (pe.look && pe.keys.length) { setView(pathView(pe.t)); pe.moved = false; }
+    pathUI(); draw();
+  }
+  $('pathTime').addEventListener('input', (e) => {
+    stopPathPlay();
+    const secs = pathSecs();
+    let t = (+e.target.value / 1000) * secs;
+    // (near a point: onto it)
+    const k = pe.keys.find((q) => Math.abs(q.t - t) < secs * 0.02);
+    if (k) t = k.t;
+    pathSeek(t);
+  });
+  $('pathAdd').addEventListener('click', () => {
+    const V = snap(), key = { t: 0, eye: toMap(viewEye(V)), target: toMap(V.target), fov: pe.vfov };
+    if (pe.keys.length && !pe.moved) return;
+    const secs = pathSecs();
+    if (!pe.keys.length) key.t = 0;
+    else if (pe.t >= secs - NEAR_KEY) {
+      // (carried on past the end: the time it takes at an easy pace for how far the camera moved)
+      const last = pe.keys.at(-1), d = Math.hypot(...key.eye.map((v, j) => v - last.eye[j])) + 0.5 * Math.hypot(...key.target.map((v, j) => v - last.target[j]));
+      const zoomed = Math.abs(Math.log(mmOfFov(key.fov) / mmOfFov(last.fov)));
+      key.t = secs + Math.min(6, Math.max(1.5, d / Math.max(1, (model?.span || 100) * 0.15) + zoomed * 1.5));
+    } else key.t = pe.t;
+    pe.keys.push(key);
+    sortKeys();
+    pe.t = key.t; pe.moved = false;
+    pathUI();
+  });
+  $('pathSet').addEventListener('click', () => {
+    const ki = keyAt(pe.t);
+    if (ki < 0) return;
+    const V = snap();
+    pe.keys[ki] = { t: pe.keys[ki].t, eye: toMap(viewEye(V)), target: toMap(V.target), fov: pe.vfov };
+    pe.t = pe.keys[ki].t; pe.moved = false;
+    pathUI();
+  });
+  $('pathDel').addEventListener('click', () => {
+    const ki = keyAt(pe.t);
+    if (ki < 0) return;
+    pe.keys.splice(ki, 1);
+    sortKeys();
+    pathSeek(Math.min(pe.t, pathSecs()));
+  });
+  $('pathZoom').addEventListener('input', (e) => {
+    stopPathPlay();
+    const mm = 14 * Math.pow(200 / 14, +e.target.value / 1000);
+    pe.vfov = fovOfMM(mm); view.fov = screenFov(pe.vfov);
+    $('pathMM').textContent = `${Math.round(mm)} mm`;
+    pathMoved(); draw();
+  });
+  $('pathEase').addEventListener('change', (e) => { pe.ease = e.target.value; pathSeek(pe.t); });
+  $('pathSecs').addEventListener('change', (e) => {
+    const secs = pathSecs(), to = +e.target.value;
+    if (!(secs > 0) || !(to > 0)) return;
+    pe.keys.forEach((k) => { k.t *= to / secs; });
+    pathSeek(pe.t * (to / secs));
+  });
+  $('pathEven').addEventListener('click', () => {
+    const ki = keyAt(pe.t);
+    pe.keys = evenTimes(pe.keys);
+    pathSeek(ki >= 0 ? pe.keys[ki].t : pe.t);
+  });
+  $('pathClear').addEventListener('click', () => {
+    if (!confirm('Clear the camera path?')) return;
+    pe.keys = []; pe.t = 0; pe.look = true; pe.moved = false;
+    pathUI(); draw();
+  });
+  $('pathDone').addEventListener('click', () => showPathEditor(false));
+  $('pathMoreBtn').addEventListener('click', () => {
+    const on = $('pathMore').hidden;
+    $('pathMore').hidden = !on; $('pathMoreBtn').setAttribute('aria-expanded', String(on)); barSize();
+  });
+  // the video's shape (the frame marked on the screen): the lens of the video kept
+  $('pathShape').addEventListener('change', (e) => {
+    $('vidShape').value = e.target.value;
+    if (pe.look) view.fov = screenFov(pe.vfov);
+    pathUI(); draw();
+  });
+  // (the model above the bar while the path is edited: the middle of the picture is the middle of what shows)
+  function barSize() {
+    const h = pe.open ? $('v3Path').offsetHeight : 0;
+    els.root.style.setProperty('--v3-pathbar', `${h}px`);
+  }
+  // (the frame on the screen changes with the bar's height: the video's lens kept)
+  new ResizeObserver(() => { if (pe.open) { barSize(); if (pe.look) view.fov = screenFov(pe.vfov, guideAfter()); draw(); } }).observe($('v3Path'));
+  // (the guide once the canvas has taken the new bar height: reckoned from the root's size)
+  function guideAfter() {
+    const w = canvas.clientWidth || 1, h = Math.max(1, els.root.clientHeight - (pe.open ? $('v3Path').offsetHeight : 0)), a = VID_ASPECT[$('vidShape').value] || w / h;
+    return h / (a >= w / h ? w / a : h);
+  }
+  $('pathOverview').addEventListener('click', () => {
+    stopPathPlay();
+    if (!pe.look) { pe.look = true; pathSeek(pe.t); return; }
+    pe.look = false; pe.moved = false;
+    // (the whole path and what it looks at in view, from above and to one side)
+    const L = localKeys(), pts = L.flatMap((k) => [k.eye, k.target]);
+    const lo = [0, 1, 2].map((j) => Math.min(...pts.map((p) => p[j]))), hi = [0, 1, 2].map((j) => Math.max(...pts.map((p) => p[j])));
+    const c = lo.map((v, j) => (v + hi[j]) / 2), r = Math.max(model.span * 0.3, Math.hypot(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]) / 2);
+    const aspect = canvas.clientWidth / Math.max(1, canvas.clientHeight) || 1;
+    setView({ target: c, dist: (r * 1.25) / (Math.tan(FOV / 2) * Math.min(1, aspect)), yaw: view.yaw, pitch: (55 * Math.PI) / 180, fov: FOV });
+    pathUI(); draw();
+  });
+  function stopPathPlay() {
+    if (!pe.play) return;
+    pe.play = 0;
+    if ($('pathPlay')) $('pathPlay').textContent = '▶';
+  }
+  $('pathPlay').addEventListener('click', () => {
+    if (pe.play) { stopPathPlay(); pathUI(); return; }
+    if (pe.keys.length < 2) return;
+    const secs = pathSecs(), start = pe.t >= secs - 1e-6 ? 0 : pe.t, t0 = performance.now(), id = (pe.seq = (pe.seq || 0) + 1);
+    pe.play = id; pe.moved = false;
+    const step = () => {
+      if (pe.play !== id || !open) return;
+      const t = start + (performance.now() - t0) / 1000;
+      pe.t = Math.min(secs, t);
+      if (pe.look) setView(pathView(pe.t));
+      pathUI(); draw();
+      if (t >= secs) { stopPathPlay(); pathUI(); return; }
+      requestAnimationFrame(step);
+    };
+    pathUI();
+    requestAnimationFrame(step);
+  });
+  // a touch on the model stops playing; in the overview a tap on a point looks through it
+  let tapAt = null;
+  canvas.addEventListener('pointerdown', (ev) => { if (pe.open) { stopPathPlay(); tapAt = [ev.offsetX, ev.offsetY]; } });
+  canvas.addEventListener('pointerup', (ev) => {
+    if (!pe.open || !tapAt || Math.hypot(ev.offsetX - tapAt[0], ev.offsetY - tapAt[1]) > 8) return;
+    tapAt = null;
+    if (pe.look) return;
+    const hit = pathMarks().find((m) => Math.hypot(m.x - ev.offsetX, m.y - ev.offsetY) < 22);
+    if (hit) { pe.look = true; pathSeek(pe.keys[hit.i].t); }
+  });
+
+  /** Where the path's points are on the screen now (css px): [{ i, x, y }]. */
+  function pathMarks() {
+    if (!model || !pe.keys.length) return [];
+    const w = canvas.clientWidth, h = canvas.clientHeight, { vp } = viewMatrix(view, w, h);
+    return localKeys().map((k, i) => { const p = project(vp, k.eye, w, h); return p && { i, ...p }; }).filter(Boolean);
+  }
+  function project(m, p, w, h) {
+    const cw = m[3] * p[0] + m[7] * p[1] + m[11] * p[2] + m[15];
+    if (!(cw > 1e-3)) return null;
+    const x = (m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12]) / cw, y = (m[1] * p[0] + m[5] * p[1] + m[9] * p[2] + m[13]) / cw;
+    return { x: (x * 0.5 + 0.5) * w, y: (0.5 - y * 0.5) * h };
+  }
+  /** The path drawn over the model while it is edited (on the screen only, never in the video). */
+  function drawPathOverlay() {
+    const cv = $('v3PathOverlay');
+    if (!cv) return;
+    const show = pe.open && !!model && (pe.keys.length > 0 || pe.look);
+    cv.hidden = !show;
+    if (!show) return;
+    const dpr = Math.min(2, window.devicePixelRatio || 1), w = canvas.clientWidth, h = canvas.clientHeight;
+    if (cv.width !== Math.round(w * dpr) || cv.height !== Math.round(h * dpr)) { cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr); }
+    const g = cv.getContext('2d');
+    g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    g.clearRect(0, 0, w, h);
+    if (pe.look) {
+      // the video's frame: outside it dimmed, its edge and thirds marked
+      const r = guide();
+      g.fillStyle = 'rgba(0,0,0,.45)';
+      g.fillRect(0, 0, w, r.y); g.fillRect(0, r.y + r.h, w, h - r.y - r.h); g.fillRect(0, r.y, r.x, r.h); g.fillRect(r.x + r.w, r.y, w - r.x - r.w, r.h);
+      g.strokeStyle = 'rgba(255,255,255,.8)'; g.lineWidth = 1; g.strokeRect(r.x + 0.5, r.y + 0.5, r.w - 1, r.h - 1);
+      g.strokeStyle = 'rgba(255,255,255,.22)'; g.beginPath();
+      for (const f of [1 / 3, 2 / 3]) { g.moveTo(r.x + r.w * f, r.y); g.lineTo(r.x + r.w * f, r.y + r.h); g.moveTo(r.x, r.y + r.h * f); g.lineTo(r.x + r.w, r.y + r.h * f); }
+      g.stroke();
+    }
+    if (!pe.keys.length) return;
+    const { vp } = viewMatrix(view, w, h), P = pathOf(), secs = P.secs;
+    const line = (pts, style, width, dash = []) => {
+      g.strokeStyle = style; g.lineWidth = width; g.setLineDash(dash); g.beginPath();
+      let on = false;
+      for (const q of pts) { if (!q) { on = false; continue; } if (on) g.lineTo(q.x, q.y); else g.moveTo(q.x, q.y); on = true; }
+      g.stroke(); g.setLineDash([]);
+    };
+    const N = Math.max(2, Math.min(400, Math.round(secs * 20)));
+    const samples = Array.from({ length: N + 1 }, (_, i) => P.at((i / N) * secs));
+    // what it looks at (faint, dashed), then the camera's way (with a dark edge to read on any ground)
+    line(samples.map((c) => project(vp, c.target, w, h)), 'rgba(255,214,102,.55)', 1.5, [4, 5]);
+    const way = samples.map((c) => project(vp, c.eye, w, h));
+    line(way, 'rgba(0,0,0,.55)', 5);
+    line(way, '#ffffff', 2.5);
+    // the camera at the time shown (in the overview), looking where it looks
+    if (!pe.look && secs >= 0) {
+      const c = P.at(pe.t), a = project(vp, c.eye, w, h), b = project(vp, c.target, w, h);
+      if (a && b) line([a, b], 'rgba(255,214,102,.9)', 2);
+      if (a) { g.fillStyle = '#ffd666'; g.beginPath(); g.arc(a.x, a.y, 7, 0, 2 * Math.PI); g.fill(); g.strokeStyle = '#000'; g.lineWidth = 1.5; g.stroke(); }
+    }
+    // the points, numbered
+    const ki = keyAt(pe.t);
+    g.font = '600 12px system-ui, sans-serif'; g.textAlign = 'center'; g.textBaseline = 'middle';
+    for (const m of pathMarks()) {
+      g.fillStyle = m.i === ki ? '#1e88e5' : 'rgba(10,14,16,.85)';
+      g.strokeStyle = '#fff'; g.lineWidth = 2;
+      g.beginPath(); g.arc(m.x, m.y, 11, 0, 2 * Math.PI); g.fill(); g.stroke();
+      g.fillStyle = '#fff'; g.fillText(String(m.i + 1), m.x, m.y + 0.5);
+    }
+  }
+  $('vidPathEdit').addEventListener('click', () => {
+    const k = $('vidMove').value;
+    if (k !== 'path') {
+      // (a move as a path to change: its points every second and a half)
+      let P;
+      try { P = videoPath(); } catch (e) { setStatus(e.message); return; }
+      if (pe.keys.length && !confirm('Replace the camera path with this move as points?')) { showPathEditor(true); return; }
+      pe.keys = pathFromMove(P, view.fov || FOV).map((q) => ({ ...q, eye: toMap(q.eye), target: toMap(q.target) }));
+      pe.t = 0;
+    }
+    showPathEditor(true);
+  });
+
   /** How the view is set up (kept in a project file): what shows, the colours, and where it looks from. */
   function state() {
     const o = model?.origin || [0, 0];
     return {
       open, show: view.show, colour: view.colour, exag: view.exag,
-      ...(model ? { target: [view.target[0] + o[0], view.target[1] + o[1], view.target[2]], dist: view.dist, yaw: view.yaw, pitch: view.pitch } : {}),
+      ...(model ? { target: [view.target[0] + o[0], view.target[1] + o[1], view.target[2]], dist: view.dist, yaw: view.yaw, pitch: view.pitch, fov: view.fov } : {}),
+      ...(pe.keys.length ? { path: { keys: pe.keys.map((k) => ({ t: k.t, eye: k.eye.slice(), target: k.target.slice(), fov: k.fov })), ease: pe.ease } } : {}),
     };
   }
   /** Take up a saved view (state()): what shows now, where it looks from once the model is in. */
@@ -1278,6 +1598,13 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
     if (['photo', 'plain', 'height'].includes(st.colour)) { view.colour = st.colour; $('v3Colour').value = st.colour; }
     if (st.exag >= 1 && st.exag <= 5) { view.exag = st.exag; $('v3Exag').value = String(st.exag); $('v3ExagVal').textContent = `×${st.exag}`; }
     restore = Array.isArray(st.target) && [st.dist, st.yaw, st.pitch, ...st.target].every(Number.isFinite) ? st : null;
+    const ok = (k) => Number.isFinite(k?.t) && Number.isFinite(k.fov) && [k.eye, k.target].every((p) => Array.isArray(p) && p.length === 3 && p.every(Number.isFinite));
+    if (Array.isArray(st.path?.keys) && st.path.keys.every(ok)) {
+      pe.keys = st.path.keys.map((k) => ({ t: k.t, eye: k.eye.slice(), target: k.target.slice(), fov: k.fov }));
+      pe.ease = st.path.ease === 'stop' ? 'stop' : 'glide';
+      sortKeys(); pe.t = 0;
+      $('vidPathOpt').disabled = pe.keys.length < 2;
+    }
   }
 
   async function openView(st = null) {
@@ -1318,6 +1645,7 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
     if (!open) return;
     showOpts(false); $('v3Make').hidden = true;
     stopPreview(); stopRec(false); vid.cancel = true; showVideo(false);
+    if (pe.open) { pe.open = false; stopPathPlay(); $('v3Path').hidden = true; els.root.classList.remove('v3-pathing'); drawPathOverlay(); }
     open = false; loading++;
     els.root.hidden = true;
     document.body.classList.remove('v3-open');
