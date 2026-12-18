@@ -78,8 +78,6 @@ function shut() {
   current = null; project.splatFile = null;
   viewer.forget();
   document.title = 'Splat viewer · OrthoMapper';
-  const u = new URL(location.href);
-  if (u.searchParams.has('open') || u.searchParams.has('url')) { u.searchParams.delete('open'); u.searchParams.delete('url'); history.replaceState(null, '', u); }
   renderKept();
 }
 
@@ -131,7 +129,6 @@ async function showFile(blob, name, info = {}) {
   root.querySelector('#svFlip').hidden = sf.own; // (placed by the app: the right way up already)
   root.querySelector('#svShare').hidden = !galleryURL() || !!info.item?.gallery;
   document.title = `${name} · Splat viewer`;
-  if (info.link) { const u = new URL(info.link); history.replaceState(null, '', u.pathname.replace(/^.*\//, '') + u.search); }
 }
 
 async function flipCurrent() {
@@ -161,7 +158,7 @@ function saveCompact() {
 }
 
 async function copyLink() {
-  if (!current?.link) { toast('A file from this device has no link: put it in your online folder to share it.', 6000); return; }
+  if (!current?.link) { toast('A file from this device has no link: share it to the gallery (⇪ Share) to get one.', 6000); return; }
   try { await navigator.clipboard.writeText(current.link); toast('Link copied: it opens this file.'); }
   catch { prompt('The link to this file:', current.link); }
 }
@@ -361,6 +358,9 @@ $('svGalAdmin').addEventListener('change', (e) => { setAdminKey(e.target.value);
   try { await mount(); } catch (e) { report(e); }
   renderKept();
   const q = new URLSearchParams(location.search);
+  // (a shared link opens its file once; the address goes back to the list, so a reload does not
+  // download and open it again; 🔗 Link copies a link to the file shown)
+  if (['g', 'url', 'open'].some((k) => q.has(k))) { const u = new URL(location.href); for (const k of ['g', 'url', 'open']) u.searchParams.delete(k); history.replaceState(null, '', u); }
   const galNow = renderGallery();
   if (q.get('g')) {
     const g = await galNow, it = g?.items.find((i) => i.id === q.get('g'));
