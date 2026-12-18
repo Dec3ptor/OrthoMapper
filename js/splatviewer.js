@@ -1,14 +1,14 @@
-// The splat viewer page (viewer.html): lists stored splats (a GitHub or Hugging Face folder, a .json
-// list of links, files kept on this device) and opens one in the app's own 3D view (viewer3d.js:
-// the same splat drawing, sorting, tidy edges, video maker and camera paths), as the app shows a
-// splat file it opened. Nothing is placed on a map here: a file is shown upright, as it is.
+// The splat viewer page (viewer.html): lists the shared gallery and files kept on this device, and
+// opens one in the app's own 3D view (viewer3d.js: the same splat drawing, sorting, tidy edges,
+// video maker and camera paths), as the app shows a splat file it opened. Nothing is placed on a
+// map here: a file is shown upright, as it is.
 import { initViewer3d } from './viewer3d.js';
 import { read3DFile, uprightSplats, uprightMesh, splatCloud, meshTopView, surfaceOfTop, writeDotSplat } from './splatfile.js';
-import { parseSource, sourceText, intoFolder, listSource, lfsPointer, sizeText, VIEWABLE } from './splatsources.js';
+import { parseSource, sizeText, VIEWABLE } from './splatsources.js';
 import { galleryURL, setGalleryURL, adminKey, setAdminKey, listGallery, deleteGallery, shareDialog } from './gallery.js';
 
 const $ = (id) => document.getElementById(id);
-const KEY = { src: 'om.sv.src', recent: 'om.sv.recent', token: 'om.sv.token', keep: 'om.sv.keep', flip: 'om.sv.flip:', list: 'om.sv.list:' };
+const KEY = { keep: 'om.sv.keep', flip: 'om.sv.flip:' };
 const KEPT = 'om-splat-files'; // (the Cache Storage holding files kept on this device)
 const ua = navigator.userAgent || '';
 const iOS = /iPhone|iPad|iPod/.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1);
@@ -29,8 +29,8 @@ function report(e) { console.error(e); toast(e?.message || String(e), 7000); }
 const project = { mobile: iOS || /Android|Mobile/.test(ua), lowMem: (navigator.deviceMemory || 8) <= 4, splatFile: null };
 const small = () => project.mobile || project.lowMem;
 let viewer = null, root = null;
-let current = null; // the file shown: { name, blob, item, src, link }
-let src = null, listing = 0, loadCtl = null;
+let current = null; // the file shown: { name, blob, item, link }
+let loadCtl = null;
 
 // ---------------- the 3D view ----------------
 /** The app's 3D view markup, taken from its page (one copy of it, kept in step with the app). */
@@ -93,7 +93,7 @@ async function textureOf(raw) {
 
 const flipKey = (name, size) => KEY.flip + name + '|' + size;
 
-/** Show a file (its bytes in blob) in the 3D view. info: { item, src, link } for one from a list. */
+/** Show a file (its bytes in blob) in the 3D view. info: { item, link } for one from the gallery. */
 async function showFile(blob, name, info = {}) {
   setLoad(name, 'Reading the file…', 1);
   await new Promise((r) => setTimeout(r, 30));
@@ -181,7 +181,7 @@ async function keep(key, blob, meta) {
 }
 
 /** A listed file's bytes: kept on this device, else downloaded (with progress), then kept. */
-async function fetchItem(item, srcNow) {
+async function fetchItem(item) {
   if (typeof caches !== 'undefined') {
     const hit = await caches.match(keptKey(item)).catch(() => null);
     if (hit) return hit.blob();
@@ -203,30 +203,23 @@ async function fetchItem(item, srcNow) {
     return new Blob(parts);
   };
   setLoad(item.name, 'Downloading…', 0);
-  const token = ls.get(KEY.token) || '';
-  let blob = await get(item.url, item.api ? { Accept: 'application/vnd.github.raw', Authorization: `Bearer ${token}` } : {});
-  // (kept in Git LFS: the repository holds a pointer, the bytes are on GitHub's media server)
-  if (lfsPointer(new Uint8Array(await blob.slice(0, 400).arrayBuffer()))) {
-    if (!item.media) throw new Error(`${item.name} is a Git LFS pointer, not the file`);
-    try { blob = await get(item.media); } catch (e) { throw new Error(`${item.name} is stored with Git LFS, and GitHub's LFS server did not give it to this page (${e.message}). Upload it without LFS (up to 100 MB), or use a Hugging Face folder for big files.`); }
-  }
+  const blob = await get(item.url);
   loadCtl = null;
-  await keep(keptKey(item), blob, { name: item.name, from: srcNow ? sourceText(srcNow) : new URL(item.url).hostname, link: shareLink(srcNow, item) });
+  await keep(keptKey(item), blob, { name: item.name, from: item.gallery ? 'the gallery' : new URL(item.url).hostname, link: shareLink(item) });
   return blob;
 }
 
 const pageURL = () => { const u = new URL(location.href); u.search = ''; u.hash = ''; return u; };
-function shareLink(s, item) {
+function shareLink(item) {
   const u = pageURL();
-  if (item.gallery) u.searchParams.set('g', item.id);
-  else if (s && s.kind !== 'file') { u.searchParams.set('src', sourceText(s)); u.searchParams.set('open', item.name); } else u.searchParams.set('url', item.url);
+  if (item.gallery) u.searchParams.set('g', item.id); else u.searchParams.set('url', item.url);
   return u.href;
 }
 
-async function openItem(item, s = src) {
+async function openItem(item) {
   try {
-    const blob = await fetchItem(item, s);
-    await showFile(blob, item.name, { item, src: s, link: shareLink(s, item) });
+    const blob = await fetchItem(item);
+    await showFile(blob, item.name, { item, link: shareLink(item) });
   } catch (e) { setLoad(null); if (e.name !== 'AbortError') report(e); } finally { loadCtl = null; }
 }
 
@@ -240,10 +233,6 @@ async function openLocal(f) {
 }
 
 // ---------------- the list ----------------
-const store = { get: (k) => { try { return JSON.parse(ls.get(KEY.list + k) || 'null'); } catch { return null; } }, set: (k, v) => ls.set(KEY.list + k, JSON.stringify(v)) };
-
-function note(t, bad = false) { const n = $('svNote'); n.textContent = t; n.classList.toggle('bad', bad); }
-
 function fileRow(item, onOpen, onX = null, sub = '', extra = []) {
   const li = document.createElement('li');
   li.className = 'sv-file' + (item.kind === 'dir' ? ' dir' : '');
@@ -254,70 +243,6 @@ function fileRow(item, onOpen, onX = null, sub = '', extra = []) {
   if (onX) { const x = document.createElement('button'); x.className = 'sv-x'; x.textContent = '✕'; x.title = onX.title || 'Remove from this device'; x.setAttribute('aria-label', `${x.title}: ${item.name}`); x.addEventListener('click', onX); li.append(x); }
   return li;
 }
-
-function crumbs(s) {
-  const c = $('svCrumbs');
-  c.replaceChildren();
-  if (!s || s.kind === 'json') return;
-  const top = document.createElement('button');
-  top.textContent = `${s.owner}/${s.repo}`;
-  top.addEventListener('click', () => list({ ...s, path: '' }));
-  c.append(top);
-  const parts = s.path ? s.path.split('/') : [];
-  parts.forEach((p, k) => {
-    const sep = document.createElement('span'); sep.textContent = '/';
-    const b = document.createElement('button'); b.textContent = p;
-    b.addEventListener('click', () => list({ ...s, path: parts.slice(0, k + 1).join('/') }));
-    c.append(sep, b);
-  });
-}
-
-function recent() { try { const r = JSON.parse(ls.get(KEY.recent) || '[]'); return Array.isArray(r) ? r.filter((x) => typeof x === 'string') : []; } catch { return []; } }
-function fillRecent() { $('svSrcList').replaceChildren(...recent().map((x) => Object.assign(document.createElement('option'), { value: x }))); }
-function remember(s) {
-  const t = sourceText(s);
-  ls.set(KEY.src, t);
-  ls.set(KEY.recent, JSON.stringify([t, ...recent().filter((x) => x !== t)].slice(0, 8)));
-  fillRecent();
-}
-
-/** List a source's folder (or open a source that is one file). Returns the items. */
-async function list(s, { quiet = false } = {}) {
-  if (!s) return [];
-  if (s.kind === 'file') { $('svFiles').replaceChildren(); note(''); await openItem({ name: s.name, url: s.url, key: '' }, null); return []; }
-  const my = ++listing;
-  src = s;
-  $('svSrc').value = sourceText(s);
-  crumbs(s);
-  note('Listing…');
-  try {
-    const { items, note: why } = await listSource(s, { token: s.kind === 'github' ? ls.get(KEY.token) || '' : '', store });
-    if (my !== listing) return [];
-    remember(s);
-    const files = items.filter((i) => i.kind === 'file');
-    const ul = $('svFiles');
-    ul.replaceChildren(...items.map((i) => i.kind === 'dir'
-      ? fileRow(i, () => list(intoFolder(s, i.name)), null, 'folder')
-      : fileRow(i, () => openItem(i, s), null, [sizeText(i.size), /\.glb$/i.test(i.name) ? 'splats or a model' : /\.splat$/i.test(i.name) ? 'splats (compact)' : 'splats or a model'].filter(Boolean).join(' · '))));
-    note(why || (files.length ? '' : items.length ? 'No splat files here (.ply, .splat or .glb): open a folder.' : emptyHelp(s)));
-    return items;
-  } catch (e) {
-    if (my !== listing) return [];
-    $('svFiles').replaceChildren();
-    note(e.message + (quiet && s.kind === 'github' ? ' ' + emptyHelp(s) : ''), !quiet);
-    return [];
-  }
-}
-const emptyHelp = (s) => s.kind === 'github'
-  ? `Add splat files to ${s.path ? `the ${s.path} folder of ` : ''}${s.owner}/${s.repo} on GitHub (Add file → Upload files: the browser takes smaller files than git, which takes up to 100 MB a file; Save compact (.splat) in the 3D view makes big ones about a third of the size).`
-  : 'This folder has no splat files yet.';
-
-$('svSrcForm').addEventListener('submit', (e) => {
-  e.preventDefault();
-  const s = parseSource($('svSrc').value);
-  if (!s) { note('Type a GitHub folder (owner/repo/folder), or paste a GitHub or Hugging Face folder\'s address, or a link to a .json list or a file.', true); return; }
-  list(s);
-});
 
 // ---------------- the shared gallery ----------------
 let gal = null, galListing = 0, shareNext = false; // (the gallery's last list: { items, maxFile, ... })
@@ -343,7 +268,7 @@ async function renderGallery() {
         try { await deleteGallery(i.id); toast('Deleted from the gallery.'); renderGallery(); } catch (e) { report(e); }
       };
       del.title = 'Delete from the gallery';
-      const li = fileRow(it, () => openItem(it, null), i.mine || admin ? del : null,
+      const li = fileRow(it, () => openItem(it), i.mine || admin ? del : null,
         [sizeText(i.size), when(i.t), i.mine ? 'shared from this device' : ''].filter(Boolean).join(' · '),
         [{ ic: '↗', cls: 'sv-use', title: 'Open in OrthoMapper (place it on the map, plan flights round it, fly the simulator)', fn: () => inApp(i) }]);
       if (i.title) { li.querySelector('.sv-name b').textContent = i.title; li.querySelector('.sv-name span').textContent = `${i.name} · ${li.querySelector('.sv-name span').textContent}`; }
@@ -367,7 +292,7 @@ async function shareCurrent() {
     maxFile: gal?.maxFile || 0,
   });
   if (!r) return;
-  current.link = shareLink(null, { gallery: true, id: r.id });
+  current.link = shareLink({ gallery: true, id: r.id });
   toast(`Shared to the gallery: ${r.name}. You can delete it from this device.`, 6000);
   renderGallery();
 }
@@ -420,32 +345,20 @@ $('svGalURL').value = galleryURL();
 $('svGalURL').addEventListener('change', (e) => { setGalleryURL(e.target.value); renderGallery(); });
 $('svGalAdmin').value = adminKey();
 $('svGalAdmin').addEventListener('change', (e) => { setAdminKey(e.target.value); renderGallery(); });
-$('svToken').value = ls.get(KEY.token) || '';
-$('svToken').addEventListener('change', (e) => { ls.set(KEY.token, e.target.value.trim() || null); if (src?.kind === 'github') list(src); });
 
 // ---------------- start ----------------
 (async () => {
   try { await mountViewer(); } catch (e) { report(e); }
-  fillRecent();
   renderKept();
   const q = new URLSearchParams(location.search);
   const galNow = renderGallery();
   if (q.get('g')) {
     const g = await galNow, it = g?.items.find((i) => i.id === q.get('g'));
-    if (it) openItem({ ...it, gallery: true }, null); else toast(g ? 'That splat is no longer in the gallery.' : 'The gallery could not be reached.', 6000);
+    if (it) openItem({ ...it, gallery: true }); else toast(g ? 'That splat is no longer in the gallery.' : 'The gallery could not be reached.', 6000);
   }
+  // (a link to one file: viewer.html?url=…)
   const direct = q.get('url') && parseSource(q.get('url'));
-  if (direct?.kind === 'file') { await list(direct); return; }
-  // (your own folder: only one asked for, in the link or used here before; else folded away)
-  const s = parseSource(q.get('src') || '') || parseSource(ls.get(KEY.src) || '');
-  if (s) $('svOwn').open = true;
-  if (!s) { note('Type where your splats are, or open a file from this device.'); return; }
-  const items = await list(s, { quiet: !q.get('src') && !ls.get(KEY.src) });
-  const want = q.get('open');
-  if (want) {
-    const it = items.find((i) => i.kind === 'file' && i.name === want);
-    if (it) openItem(it, s); else toast(`${want} is not in ${sourceText(s)}.`);
-  }
+  if (direct?.kind === 'file') openItem({ name: direct.name, url: direct.url, key: '' });
 })();
 
 if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) navigator.serviceWorker.register('sw.js').catch(() => {});
