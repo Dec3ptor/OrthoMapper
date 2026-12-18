@@ -418,7 +418,10 @@ export function splatModel(project, quality = 'standard', onProgress = () => {},
   // (another quality asked for while one trains: after it, never two at once)
   const before = c?.p ? c.p.catch(() => {}) : Promise.resolve();
   run.p = before.then(() => trainModel(project, quality, (what, f, preview) => { for (const fn of run.listeners) fn(what, f, preview); })).then((res) => {
-    if ((project.scan || project.recon) === run.r) ((project.cache3d ||= {}).splats ||= {})[key] = { r: run.r, res, cap, short };
+    if ((project.scan || project.recon) === run.r) {
+      ((project.cache3d ||= {}).splats ||= {})[key] = { r: run.r, res, cap, short };
+      if (key === 'adaptive' && project.backupSplats) return project.backupSplats(res).then(() => res);
+    }
     return res;
   });
   (project.cache3d ||= {}).splatRun = run;

@@ -361,7 +361,7 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
       if (making?.what === 'full') making = null;
       if (my !== loading || !open) return;
       const { mesh, tex } = M;
-      if (G && model?.mesh === mesh && model?.tex?.canvas === tex.canvas) { describe(); draw(); return; }
+      if (G && model?.mesh === mesh && model?.tex?.canvas === tex.canvas) { if (view.show === 'splats' && !G.splats) loadSplats(); describe(); draw(); return; }
       freeGPU();
       // heights: the ground (2%) for exaggeration, and the colour ramp's span
       const zs = new Float32Array(Math.min(mesh.nv, 20000));
@@ -1299,7 +1299,19 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
   /** Free the GPU copies (a new map). */
   function forget() { freeGPU(); splatting = making = null; model = null; }
 
-  return { open: openView, close, forget, state, get isOpen() { return open; } };
+  // Release the duplicated rendering buffers while the archive is written.
+  // The project still owns the trained arrays and the camera stays in place.
+  function pauseForSave() {
+    if (!G?.splats || videoBusy || making) return;
+    const g = G;
+    dropSplats(g.splats);
+    g.splats = null;
+    if (open) { showOpts(false); draw(); }
+    return () => {
+      if (open && G === g && view.show === 'splats') loadSplats();
+    };
+  }
+  return { open: openView, close, forget, pauseForSave, state, get isOpen() { return open; } };
 }
 
 export { DETAIL };

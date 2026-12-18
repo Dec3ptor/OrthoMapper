@@ -589,6 +589,7 @@ export class Project {
     P.size = on ? 1 : this.poolSize;
     P.memBudget = this.memMB * (on ? 0.2 : this.mobile ? 0.3 : 0.45);
     P.retire.clear();
+    if (on || this.mobile) P.retire.set('splat', 1);
     const retire = on ? [['prep', 1], ['render', 1], ['crop', 1], ['preview', 2], ['match', 8], ['shift', 8], ['seamSamples', 8], ['fillGaps', 16], ['pyramid', 32]]
       : this.mobile ? [['prep', 4], ['render', 3], ['crop', 4]] : [];
     for (const [t, n] of retire) P.retire.set(t, n);

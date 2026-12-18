@@ -179,3 +179,20 @@ test('project: a file that is not a project is refused clearly', async () => {
   await assert.rejects(loadProject({ store: new TileStore() }, blob), /not a project file/);
   await assert.rejects(loadProject({ store: new TileStore() }, new Blob(['hello world, not a zip at all'])), /not a zip/);
 });
+
+test('mobile ZIP writer bounds writes and matches the regular archive exactly', async () => {
+  const bytes = new Uint8Array(3 * 1024 * 1024 + 73);
+  for (let i=0;i<bytes.length;i++) bytes[i]=i%251;
+  const entries = [{name:'bin/0',data:bytes.subarray(5)}, {name:'blob/0',data:new Blob([bytes])}, {name:'empty',data:new Uint8Array()}];
+  const opts = { date:new Date(2026,1,1), force64:true };
+  const normal = await writeZipParts(entries,opts);
+  const chunks = [];
+  const size = await writeZipParts(entries, { ...opts, lowMemory:true, writable:{
+    async write(part) {
+      assert.ok((part.size ?? part.byteLength)<=1024*1024);
+      chunks.push(part);
+    }
+  }});
+  assert.equal(size, normal.size);
+  assert.deepEqual(new Uint8Array(await new Blob(chunks).arrayBuffer()),new Uint8Array(await normal.arrayBuffer()));
+});

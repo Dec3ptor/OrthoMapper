@@ -15,6 +15,7 @@ import { readAreaFile } from './mission/wpml.js';
 import { initViewer3d } from './viewer3d.js';
 import { dropModel, resolveMethod, fullCloud, stayAwake, splatKeyName, splatModel, splatMade, splatKey as splatKeyOf } from './model3d.js';
 import { scanOf, readStrayScan } from './scanio.js';
+import { backupSplats, projectKey, recoveryInfo, readRecovery, clearRecovery } from './splatRecovery.js';
 import { writeSplatPLY } from './splat.js';
 import { saveProject, loadProject } from './projectfile.js';
 import { canRemember, recentProjects, rememberProject, forgetProject, fileOf } from './recent.js';
@@ -38,7 +39,7 @@ L.control.scale({ imperial: false, maxWidth: 160 }).addTo(map);
 const logLines = [];
 const CRUMB = 'om.buildRunning', LOWMEM = 'om.lowMem', PROC = 'om.processing', PHOTOCAP = 'om.photoCap'; // see crumbCheck
 // shown in each build's log and in the report after a crash, to tell which version of the app ran
-const APP_VERSION = '2026-12-17-surface';
+const APP_VERSION = '2026-12-18-recovery';
 let project = newProject();
 let viewer3d = null; // the 3D view (set up further down)
 let preset = localStorage.getItem('om.preset') || 'high';
@@ -56,6 +57,18 @@ function newProject() {
   p.processing = localStorage.getItem(PROC) || 'auto';
   p.photoCap = +(localStorage.getItem(PHOTOCAP) || 0) || 0;
   p.splatShorten = false;
+  p.backupSplats = async res => {
+    if (!(p.mobile || p.lowMem) || !res.n) return;
+    try {
+      const info = await backupSplats(p, res);
+      res.recoveredAt = info.saved;
+      displayRecovery(info);
+      addLog('Finished splats backed up on this device.', 'ok');
+    } catch (err) {
+      console.warn('Splat backup failed', err);
+      toast('Local backup unavailable. Download the splats before saving the full project.', 9000);
+    }
+  };
   $('workerCount').textContent = p.poolSize;
   return p;
 }
@@ -538,7 +551,7 @@ const SFPLACE = 'om.splatPlace:';
 const isSplatFile = (f) => /\.(glb|splat|spz|ply)$/i.test(f.name);
 let sfLayer = null, sfPlacing = null; // (the map's picture of the splats; the placing going on: { upright, top, canvas })
 const sfKey = (sf) => SFPLACE + sf.name + '|' + sf.n;
-async function openSplatFile(file) {
+async function openSplatFile(file, recovered = null) {
   if (busy) { toast('Wait for the current step to finish, or cancel it.'); return; }
   if ((project.map || project.ds) && !confirm(`Open ${file.name}? The project open now is closed (save it first to keep it).`)) return;
   startOver();
@@ -551,7 +564,7 @@ async function openSplatFile(file) {
     st.textContent = `Reading ${file.name} (${fmt(file.size / 1048576, 0)} MB)…`;
     await new Promise((r) => setTimeout(r, 30));
     const { read3DFile } = await import('./splatfile.js');
-    const raw = read3DFile(await file.arrayBuffer(), file.name), mesh = raw.kind === 'mesh';
+    const raw = recovered || read3DFile(await file.arrayBuffer(), file.name), mesh = raw.kind === 'mesh';
     if (mesh ? !raw.mesh.nt : !raw.n) throw new Error(`There are no ${mesh ? 'triangles' : 'splats'} in this file`);
     const sf = { name: file.name, file, raw, kind: raw.kind, n: mesh ? raw.mesh.nt : raw.n, sh: !!raw.H, own: !!raw.frame, frame: raw.frame || null, placed: null, place: null };
     project.splatFile = sf;
@@ -1832,12 +1845,22 @@ async function saveProjectFile(say = setProjectStatus) {
   if (busy) { toast('Wait for the current step to finish, or cancel it.'); return; }
   if (!project.ds) { toast('Add photos first.'); return; }
   const name = (project.opened?.name?.replace(/\.omproj(\.zip)?$/i, '') || X.baseName(project)) + '.omproj';
-  const target = await pickSaveTarget(name);
-  if (target === false) return;
+  if (project.cache3d?.splatRun && !project.cache3d.splatRun.done) { toast('Wait for the new splats to finish saving locally.'); return; }
   setBusy(true);
+  $('v3Save').disabled = true;
+  let resume;
   const t0 = performance.now();
   try {
-    const r = await saveProject(project, projectUI(), (what, f) => say(`${what}… ${Math.round(f * 100)}%`));
+    const target = await pickSaveTarget(name);
+    if (target === false) return;
+    const ui = projectUI();
+    if (project.mobile || project.lowMem) {
+      project.pool.recycle();
+      resume = viewer3d.pauseForSave();
+      say('Preparing project file…');
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    const r = await saveProject(project, ui, (what, f) => say(`${what}… ${Math.round(f * 100)}%`));
     if (r.classes.length) console.warn('Project file: kept as plain data:', r.classes.join(', '));
     say('Saving the file…');
     if (target) { const w = await target.createWritable(); await w.write(r.blob); await w.close(); rememberProject(target).then(renderRecent); } else X.download(r.blob, name);
@@ -1845,7 +1868,8 @@ async function saveProjectFile(say = setProjectStatus) {
     const msg = `Saved ${target?.name || name}: ${fmt(r.size / 1048576, 1)} MB, ${fmt(r.tiles)} map tiles${has.length ? `, ${has.join(', ')}` : ''}, in ${fmt((performance.now() - t0) / 1000, 1)} s. Open it again with Open project (the photos are not in it).`;
     addLog(msg, 'ok');
     say(msg);
-  } catch (e) { report(e); say(''); } finally { setBusy(false); }
+  } catch (e) { report(e); say('Save failed. Your open project is still available.'); }
+  finally { $('v3Save').disabled = false; setBusy(false); resume?.(); }
 }
 async function openProjectFile(file, handle = null) {
   if (busy) { toast('Wait for the current step to finish, or cancel it.'); return; }
@@ -1911,6 +1935,41 @@ $('pickProject').addEventListener('click', async (e) => {
   } catch (err) { if (err.name !== 'AbortError') report(err); }
 });
 /** Recent project files (where the browser lets the app remember them): one click to open again. */
+function displayRecovery(info) {
+  $('splatRecovery').hidden = !info;
+  if (info) $('recoveryInfo').textContent = `Last local backup · ${fmt(info.n)} splats · ${new Date(info.saved).toLocaleString()}. Open the matching project first to restore them into it.`;
+}
+recoveryInfo().then(displayRecovery).catch(() => {});
+$('clearRecovery').onclick = async () => {
+  if (busy || !confirm('Remove the latest splat backup from this browser? Your project files are unchanged.')) return;
+  try { await clearRecovery(); displayRecovery(null); } catch (err) { report(err); }
+};
+$('recoverSplats').onclick = async () => {
+  if (busy || (project.cache3d?.splatRun && !project.cache3d.splatRun.done)) return;
+  setBusy(true);
+  try {
+    const { info, res } = await readRecovery();
+    if (info.key && info.key === await projectKey(project)) {
+      const cache = (project.cache3d ||= {}).splats ||= {};
+      if (cache.adaptive && cache.adaptive.res.recoveredAt !== info.saved &&
+          !confirm('Replace the open Adaptive splats with the local backup? Saved files are unchanged.')) return;
+      cache.adaptive = { r: project.recon, res, short: 0, cap: project.photoCap || 0 };
+      project.savedQuality = 'adaptive';
+      project.splatShorten = false;
+      viewer3d.forget();
+      await viewer3d.open({ show: 'splats' });
+    } else {
+      if (project.ds || project.scan || project.splatFile) {
+        toast('Open the matching project first or start a new project to recover the splats on their own.', 8000);
+        return;
+      }
+      const file = new File([writeSplatPLY(res.S, res.n, { H: res.H })], 'Recovered.ply');
+      setBusy(false);
+      await openSplatFile(file, { ...res, kind: 'splats', name: file.name, frame: info.frame || null, up: 'z' });
+      if (project.splatFile?.placed) await viewer3d.open();
+    }
+  } catch (err) { report(err); } finally { setBusy(false); }
+};
 async function renderRecent() {
   const box = $('recentProjects'), list = await recentProjects();
   box.hidden = !list.length;

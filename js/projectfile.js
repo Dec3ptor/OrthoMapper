@@ -155,9 +155,9 @@ const getU64 = (dv, at) => dv.getUint32(at, true) + dv.getUint32(at + 4, true) *
 /**
  * A stored zip (zip64 past 4 GB or 65 535 entries) from entries [{ name, data: Uint8Array | Blob }].
  * Blobs are read once for their CRC and then joined by reference (a map's tiles on the device's
- * storage are not copied into memory). onProgress(fraction). Returns a Blob.
+ * storage are not copied into memory). onProgress(fraction). Returns a Blob, or the byte count when writing to a stream.
  */
-export async function writeZipParts(entries, { mime = 'application/zip', date = new Date(), onProgress = () => {}, force64 = false } = {}) {
+export async function writeZipParts(entries, { mime = 'application/zip', date = new Date(), onProgress = () => {}, force64 = false, writable = null, lowMemory = false } = {}) {
   const enc = new TextEncoder();
   const time = (date.getHours() << 11) | (date.getMinutes() << 5) | (date.getSeconds() >> 1);
   const day = ((date.getFullYear() - 1980) << 9) | ((date.getMonth() + 1) << 5) | date.getDate();
@@ -168,14 +168,20 @@ export async function writeZipParts(entries, { mime = 'application/zip', date = 
   const work = async () => {
     for (let k = next++; k < entries.length; k = next++) {
       const d = entries[k].data;
-      const bytes = isBlob(d) ? new Uint8Array(await d.arrayBuffer()) : d;
-      if (bytes.length >= U32) throw new Error(`${entries[k].name} is too big for the project file (4 GB a part)`);
-      crcs[k] = crc32Update(0, bytes);
-      done += bytes.length;
-      if (done - last > total / 100) { last = done; onProgress(done / total); await new Promise((r) => setTimeout(r, 0)); }
+      const size = d.size ?? d.byteLength;
+      if (size >= U32) throw new Error(`${entries[k].name} is too big for the project file (4 GB a part)`);
+      const block = lowMemory ? 2 ** 20 : Math.max(size, 1);
+      let crc = 0;
+      for (let pos = 0; pos < size; pos += block) {
+        const bytes = isBlob(d) ? new Uint8Array(await d.slice(pos,pos+block).arrayBuffer()) : d.subarray(pos,pos+block);
+        crc = crc32Update(crc, bytes);
+        done += bytes.length;
+        if (done - last > total / 100) { last = done; onProgress(done / total * (writable ? 0.5 : 1)); await new Promise((r) => setTimeout(r, 0)); }
+      }
+      crcs[k] = crc;
     }
   };
-  await Promise.all(Array.from({ length: 8 }, work));
+  await Promise.all(Array.from({ length: lowMemory ? 1 : 8 }, work));
   const parts = [], central = [];
   let offset = 0;
   entries.forEach((e, k) => {
@@ -212,6 +218,32 @@ export async function writeZipParts(entries, { mime = 'application/zip', date = 
   end.setUint32(12, Math.min(cdSize, U32), true); end.setUint32(16, Math.min(offset, U32), true);
   if (zip64) { end.setUint16(8, 0xffff, true); end.setUint16(10, 0xffff, true); end.setUint32(12, U32, true); end.setUint32(16, U32, true); }
   tail.push(new Uint8Array(end.buffer));
+  if (writable) {
+    // Group headers and small tiles. Large binary arrays go straight to
+    // storage in bounded writes instead of copying the entire project.
+    let pending = [], bytes = 0, written = 0;
+    const flush = async () => {
+      if (!bytes) return;
+      await writable.write(new Blob(pending));
+      written += bytes;
+      onProgress(0.5 + 0.5 * Math.min(1, written / total));
+      pending = []; bytes = 0;
+    };
+    const limit = 2 ** 20;
+    for (const part of [...parts, ...central, ...tail]) {
+      const size = part.size ?? part.byteLength;
+      if (bytes + size > limit) await flush();
+      if (size <= limit) { pending.push(part); bytes += size; continue; }
+      for (let i = 0; i < size; i += limit) {
+        const chunk = isBlob(part) ? part.slice(i,i+limit) : part.subarray(i,i+limit);
+        await writable.write(chunk);
+        written += chunk.size ?? chunk.byteLength;
+        onProgress(0.5 + 0.5 * Math.min(1, written / total));
+      }
+    }
+    await flush();
+    return written;
+  }
   onProgress(1);
   return new Blob([...parts, ...central, ...tail], { type: mime });
 }
@@ -365,7 +397,24 @@ export async function saveProject(project, ui = {}, onProgress = () => {}) {
   }
   for (const [key, b] of tiles) entries.push({ name: `tiles/${key}.${TILE_EXT[b.type] || 'bin'}`, data: b });
   // (not application/zip: Safari would add .zip to the name)
-  const blob = await writeZipParts(entries, { mime: 'application/octet-stream', onProgress: (f) => onProgress('Writing the project file', f) });
+  const lowMemory = !!(project.mobile || project.lowMem);
+  const options = { mime: 'application/octet-stream', lowMemory, onProgress: f => onProgress('Writing the project file', f) };
+  const temp = lowMemory && await temporaryArchive();
+  let blob;
+  if (temp) {
+    try {
+      const size = await writeZipParts(entries, { ...options, writable: temp.writer });
+      await temp.writer.close();
+      blob = await temp.handle.getFile();
+      if (blob.size !== size) throw Error('Incomplete project file');
+    } catch (err) {
+      await temp.writer.abort().catch(() => {});
+      await temp.remove();
+      throw Error('Could not write the project to device storage. Check available space. ' + err.message);
+    }
+    // Give the browser time to consume the file-backed download URL.
+    setTimeout(temp.remove, 180000);
+  } else blob = await writeZipParts(entries, options);
   return { blob, classes, tiles: tiles.length, size: blob.size };
 }
 
@@ -433,4 +482,43 @@ export async function loadProject(project, file, onProgress = () => {}) {
   project.opened = { name: file.name, saved: head.saved };
   onProgress('Opened', 1);
   return { ui: ui || {}, head };
+}
+
+// Use a private scratch file on phones where file-backed downloads are available.
+async function temporaryArchive() {
+  let remove;
+  try {
+    const root = await navigator.storage.getDirectory();
+    const dir = await root.getDirectoryHandle('om-save-temp', { create: true });
+    for await (const key of dir.keys()) {
+      if (Number(key.split('-')[0]) < Date.now() - 86400000) await dir.removeEntry(key).catch(() => {});
+    }
+    const name = Date.now() + '-' + crypto.randomUUID() + '.omproj';
+    const handle = await dir.getFileHandle(name, { create: true });
+    remove = () => dir.removeEntry(name).catch(() => {});
+    const writer = handle.createWritable ? await handle.createWritable() : await workerWriter(name);
+    return { writer, handle, remove };
+  } catch {
+    await remove?.();
+    return null;
+  }
+}
+
+// Transfer only private copies. The source arrays still belong to the project.
+async function workerWriter(name) {
+  const worker = new Worker(new URL('./archiveWriter.js', import.meta.url), { type: 'module' });
+  const send = (data, transfer = []) => new Promise((resolve, reject) => {
+    worker.onerror = e => reject(new Error(e.message || 'Archive worker failed'));
+    worker.onmessage = e => e.data ? reject(new Error(e.data)) : resolve();
+    worker.postMessage(data, transfer);
+  });
+  try { await send({name}); } catch (err) { worker.terminate(); throw err; }
+  return {
+    async write(part) {
+      const bytes = isBlob(part) ? await part.arrayBuffer() : part.slice().buffer;
+      await send(bytes, [bytes]);
+    },
+    async close() { try { await send({close:true}); } finally { worker.terminate(); } },
+    async abort() { worker.terminate(); }
+  };
 }
