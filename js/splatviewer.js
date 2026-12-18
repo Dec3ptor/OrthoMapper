@@ -8,7 +8,7 @@ import { parseSource, sizeText, VIEWABLE } from './splatsources.js';
 import { galleryURL, setGalleryURL, adminKey, setAdminKey, listGallery, deleteGallery, shareDialog, setPicture, canChange } from './gallery.js';
 
 const $ = (id) => document.getElementById(id);
-const KEY = { keep: 'om.sv.keep', flip: 'om.sv.flip:' };
+const KEY = { flip: 'om.sv.flip:' };
 const KEPT = 'om-splat-files'; // (the Cache Storage holding files kept on this device)
 const PICS = 'om-splat-pics'; // (their pictures, under the same keys)
 const ua = navigator.userAgent || '';
@@ -181,7 +181,7 @@ $('svLoadCancel').addEventListener('click', () => { loadCtl?.abort(); setLoad(nu
 /** Where a listed file is kept on this device (the Cache Storage key: changes with the file). */
 const keptKey = (item) => item.url + (item.url.includes('?') ? '&' : '?') + 'omkept=' + encodeURIComponent(item.key || '');
 const keptLocal = (f) => new URL(`kept/${encodeURIComponent(f.name)}?size=${f.size}&t=${f.lastModified || 0}`, location.href).href;
-const canKeep = () => typeof caches !== 'undefined' && $('svKeep').checked;
+const canKeep = () => typeof caches !== 'undefined';
 
 async function keep(key, blob, meta) {
   if (!canKeep()) return;
@@ -443,9 +443,10 @@ async function renderKept() {
   })));
   const total = entries.reduce((a, e) => a + (e.m.size || 0), 0);
   info.textContent = entries.length ? `${entries.length} kept, ${sizeText(total)}: they open without downloading, offline too.` : '';
+  $('svForget').hidden = !entries.length;
 }
 $('svForget').addEventListener('click', async () => {
-  if (typeof caches === 'undefined') return;
+  if (typeof caches === 'undefined' || !confirm('Forget every file kept on this device? (Shared ones stay in the gallery.)')) return;
   await caches.delete(KEPT); await caches.delete(PICS);
   renderKept(); if (gal) { gal.kept = new Set(); drawGallery(); }
   toast('Kept files forgotten.');
@@ -459,13 +460,12 @@ for (const el of [$('svDrop'), document.body]) {
   el.addEventListener('drop', (e) => { e.preventDefault(); $('svDrop').classList.remove('over'); const f = e.dataTransfer?.files?.[0]; if (f) openLocal(f); });
 }
 
-// ---------------- settings ----------------
-$('svKeep').checked = ls.get(KEY.keep) !== '0';
-$('svKeep').addEventListener('change', (e) => ls.set(KEY.keep, e.target.checked ? null : '0'));
-$('svGalURL').value = galleryURL();
-$('svGalURL').addEventListener('change', (e) => { setGalleryURL(e.target.value); renderGallery(); });
-$('svGalAdmin').value = adminKey();
-$('svGalAdmin').addEventListener('change', (e) => { setAdminKey(e.target.value); renderGallery(); });
+// ---------------- the gallery's keeper ----------------
+// (no settings on the page: the keeper opens viewer.html?keeper once on their device and types the
+// gallery's ADMIN_KEY; another gallery can be tried with ?gallery=<its address>)
+const showKeeper = () => { $('svKeeper').hidden = !adminKey(); };
+$('svKeeperOff').addEventListener('click', () => { setAdminKey(null); showKeeper(); drawGallery(); toast('Keeper mode is off on this device.'); });
+showKeeper();
 
 // ---------------- start ----------------
 (async () => {
@@ -474,7 +474,13 @@ $('svGalAdmin').addEventListener('change', (e) => { setAdminKey(e.target.value);
   const q = new URLSearchParams(location.search);
   // (a shared link opens its file once; the address goes back to the list, so a reload does not
   // download and open it again; 🔗 Link copies a link to the file shown)
-  if (['g', 'url', 'open'].some((k) => q.has(k))) { const u = new URL(location.href); for (const k of ['g', 'url', 'open']) u.searchParams.delete(k); history.replaceState(null, '', u); }
+  const once = ['g', 'url', 'open', 'keeper', 'gallery'];
+  if (once.some((k) => q.has(k))) { const u = new URL(location.href); for (const k of once) u.searchParams.delete(k); history.replaceState(null, '', u); }
+  if (q.has('gallery')) setGalleryURL(q.get('gallery'));
+  if (q.has('keeper')) {
+    const k = prompt('The gallery keeper\'s key (the Worker\'s ADMIN_KEY), to delete any upload and set its picture on this device:', adminKey());
+    if (k !== null) { setAdminKey(k); showKeeper(); if (k.trim()) toast('Keeper mode is on for this device.'); }
+  }
   const galNow = renderGallery();
   if (q.get('g')) {
     const g = await galNow, it = g?.items.find((i) => i.id === q.get('g'));

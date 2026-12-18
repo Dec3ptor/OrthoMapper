@@ -969,8 +969,12 @@ an R2 bucket. R2's free allowance is 10 GB stored, with no charge for downloads.
 it: files up to 95 MB (`MAX_FILE_MB`), uploads stop at 9.5 GB in all (`MAX_TOTAL_GB`), 10 uploads a
 day from one address (`UPLOADS_PER_DAY`), uploads only from your site's pages (`ALLOWED_ORIGINS`),
 and a file must really be a .ply, .splat or .glb. Whoever shares a splat can delete it from the
-device they shared it from; you can delete any with the keeper's key (`ADMIN_KEY`, typed in the
-viewer's Settings). Because anyone can upload, check the gallery now and then.
+device they shared it from; you can delete any, and set any picture, with the keeper's key
+(`ADMIN_KEY`): open `viewer.html?keeper` once on your device and type it (it is kept there; **Turn
+off** under the gallery forgets it). Because anyone can upload, check the gallery now and then.
+
+The page has no settings: files opened are kept on the device (each card's ✕ removes one, **Forget
+all** every one), and another gallery can be tried with `viewer.html?gallery=<its address>`.
 
 Setting it up (the Cloudflare dashboard, a phone's browser will do):
 
@@ -984,8 +988,8 @@ Setting it up (the Cloudflare dashboard, a phone's browser will do):
 4. In **Settings → Variables and secrets**, add `ADMIN_KEY` as a **Secret** (a long random phrase
    only you know), and `ALLOWED_ORIGINS` as text: `https://<user>.github.io`.
 5. Copy the Worker's address (`https://splat-gallery.<account>.workers.dev`). Put it in
-   `js/gallery.js` (`GALLERY_URL`) so every visitor gets the gallery; until then, paste it into the
-   viewer's Settings (Shared gallery address) to try it on your own device.
+   `js/gallery.js` (`GALLERY_URL`) so every visitor gets the gallery; until then, open
+   `viewer.html?gallery=<the address>` to try it on your own device.
 
 Updating the Worker (for instance to take the cards' pictures): open the Worker, **Edit code**,
 replace everything with the new `cloud/gallery-worker.js`, and **Deploy**. Its settings and bucket

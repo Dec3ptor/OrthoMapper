@@ -7,9 +7,6 @@ body.sv { display: flex; flex-direction: column; height: 100%; height: 100dvh; o
 .sv-note.bad { color: var(--bad); }
 .sv-drop { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; border: 2px dashed var(--line); border-radius: 10px; padding: 12px; transition: background .15s, border-color .15s; }
 .sv-drop.over { background: #e0f2f1; border-color: var(--accent); }
-.sv-row { display: flex; gap: 8px; align-items: flex-start; margin: 10px 0; font-size: 14px; }
-.sv-token input { font-family: ui-monospace, monospace; }
-#svSettings summary { cursor: pointer; }
 .sv-load { position: fixed; inset: 0; z-index: 3500; display: grid; place-items: center; background: rgba(10, 20, 22, .55); }
 .sv-load-box { width: min(420px, 90vw); display: grid; gap: 8px; background: var(--paper); border-radius: 14px; padding: 16px; box-shadow: 0 8px 30px rgba(0,0,0,.3); }
 .sv-load-box b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -64,3 +61,6 @@ body.sv { display: flex; flex-direction: column; height: 100%; height: 100dvh; o
 .sv-ghost { aspect-ratio: 4 / 3.9; background: linear-gradient(100deg, rgba(255,255,255,.10) 30%, rgba(255,255,255,.22) 50%, rgba(255,255,255,.10) 70%) 0 0 / 300% 100%; box-shadow: none; animation: sv-shine 1.4s linear infinite; }
 @keyframes sv-shine { to { background-position: -150% 0; } }
 @media (prefers-reduced-motion: reduce) { .sv-tile, .sv-pic img, .sv-ghost { transition: none; animation: none; } }
+.sv-link { border: 0; background: none; padding: 4px 2px; color: var(--accent); font-weight: 600; font-size: 14px; text-decoration: underline; text-underline-offset: 2px; }
+.sv-hero .sv-link { color: #fff; }
+.sv-keeper { margin: 0; padding: 8px 12px; border-radius: 10px; background: rgba(255,255,255,.12); color: #fff; }
