@@ -656,3 +656,6 @@ main[data-view="split"] .map-workspace { display:flex; }
 .gal-prog { display: grid; gap: 4px; }
 .gal-fill { height: 100%; width: 0; background: var(--accent); transition: width .15s; }
 .gal-btns { justify-content: flex-end; gap: 8px; }
+.gal-pic { margin: 0; display: grid; gap: 4px; }
+.gal-pic img { width: 100%; aspect-ratio: 4 / 3; object-fit: cover; border-radius: 10px; background: #1b2427; }
+.gal-pic figcaption { color: var(--ink2); }

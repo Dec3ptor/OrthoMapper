@@ -5,11 +5,12 @@
 import { initViewer3d } from './viewer3d.js';
 import { read3DFile, uprightSplats, uprightMesh, splatCloud, meshTopView, surfaceOfTop, writeDotSplat } from './splatfile.js';
 import { parseSource, sizeText, VIEWABLE } from './splatsources.js';
-import { galleryURL, setGalleryURL, adminKey, setAdminKey, listGallery, deleteGallery, shareDialog } from './gallery.js';
+import { galleryURL, setGalleryURL, adminKey, setAdminKey, listGallery, deleteGallery, shareDialog, setPicture, canChange } from './gallery.js';
 
 const $ = (id) => document.getElementById(id);
 const KEY = { keep: 'om.sv.keep', flip: 'om.sv.flip:' };
 const KEPT = 'om-splat-files'; // (the Cache Storage holding files kept on this device)
+const PICS = 'om-splat-pics'; // (their pictures, under the same keys)
 const ua = navigator.userAgent || '';
 const iOS = /iPhone|iPad|iPod/.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1);
 const fmt = (n, d = 0) => (n == null || !isFinite(n) ? '–' : Number(n).toLocaleString(undefined, { maximumFractionDigits: d, minimumFractionDigits: d }));
@@ -52,7 +53,7 @@ async function mountViewer() {
   const btn = (id, ic, tx, title) => { const b = document.createElement('button'); b.id = id; b.className = 'sv-v3btn'; b.title = title; b.innerHTML = `<span aria-hidden="true">${ic}</span> <span class="tx">${tx}</span>`; return b; };
   const close = el.querySelector('#v3Close');
   close.setAttribute('aria-label', 'Back to the list');
-  close.before(btn('svShare', '⇪', 'Share', 'Share it to the gallery, for anyone to open'), btn('svFlip', '⇅', 'Flip', 'Upside down? Turn it over (remembered for this file)'), btn('svLink', '🔗', 'Link', 'Copy a link that opens this file'));
+  close.before(btn('svShare', '⇪', 'Share', 'Share it to the gallery, for anyone to open'), btn('svPicture', '📷', 'Picture', 'Use this view as its picture in the gallery'), btn('svFlip', '⇅', 'Flip', 'Upside down? Turn it over (remembered for this file)'), btn('svLink', '🔗', 'Link', 'Copy a link that opens this file'));
   el.querySelector('#v3Share')?.remove(); // (here: Share at the top)
   const savePly = el.querySelector('#v3SavePly');
   savePly.textContent = 'Save compact (.splat)';
@@ -67,6 +68,7 @@ async function mountViewer() {
   el.querySelector('#svFlip').addEventListener('click', flipCurrent);
   el.querySelector('#svLink').addEventListener('click', copyLink);
   el.querySelector('#svShare').addEventListener('click', shareCurrent);
+  el.querySelector('#svPicture').addEventListener('click', () => pictureCurrent());
   // (closed: back to the list, the GPU's copies freed)
   new MutationObserver(() => { if (el.hidden && current) shut(); }).observe(el, { attributes: true, attributeFilter: ['hidden'] });
   // (in the page only once all is set up, so a failure can be tried again from the start)
@@ -79,6 +81,7 @@ function shut() {
   viewer.forget();
   document.title = 'Splat viewer · OrthoMapper';
   renderKept();
+  if (gal) keptKeys().then((k) => { gal.kept = k; drawGallery(); });
 }
 
 /** A model's texture: { canvas, data, w, h (at most 2048 a side, for the picture from above) }, or null. */
@@ -128,6 +131,8 @@ async function showFile(blob, name, info = {}) {
   root.querySelector('#svTitle').textContent = name;
   root.querySelector('#svFlip').hidden = sf.own; // (placed by the app: the right way up already)
   root.querySelector('#svShare').hidden = !galleryURL() || !!info.item?.gallery;
+  root.querySelector('#svPicture').hidden = !(info.item?.gallery && canChange(info.item.id));
+  afterShown(current);
   document.title = `${name} · Splat viewer`;
 }
 
@@ -226,7 +231,7 @@ function shareLink(item) {
 async function openItem(item) {
   try {
     const blob = await fetchItem(item);
-    await showFile(blob, item.name, { item, link: shareLink(item) });
+    await showFile(blob, item.name, { item, link: shareLink(item), kept: keptKey(item) });
   } catch (e) { setLoad(null); if (e.name !== 'AbortError') report(e); } finally { loadCtl = null; }
 }
 
@@ -234,61 +239,118 @@ async function openLocal(f) {
   if (!VIEWABLE.test(f.name)) { toast('Open a .ply, .splat or .glb file.'); return; }
   try {
     await keep(keptLocal(f), f, { name: f.name, from: 'this device' });
-    await showFile(f, f.name, {});
+    await showFile(f, f.name, { kept: keptLocal(f) });
     if (shareNext) { shareNext = false; shareCurrent(); }
   } catch (e) { setLoad(null); report(e); }
 }
 
-// ---------------- the list ----------------
-function fileRow(item, onOpen, onX = null, sub = '', extra = []) {
+// ---------------- cards (the gallery's and this device's) ----------------
+const ago = (t) => {
+  const s = (Date.now() - t) / 1000;
+  if (!(t > 0)) return '';
+  if (s < 90) return 'just now';
+  if (s < 3600) return `${Math.round(s / 60)} min ago`;
+  if (s < 86400) return `${Math.round(s / 3600)} h ago`;
+  if (s < 86400 * 7) { const d = Math.round(s / 86400); return d === 1 ? 'yesterday' : `${d} days ago`; }
+  const d = new Date(t);
+  return d.toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: d.getFullYear() === new Date().getFullYear() ? undefined : 'numeric' });
+};
+const kindOf = (name) => (/\.(\w+)$/.exec(name)?.[1] || '').toUpperCase();
+/** A colour of its own for a card with no picture yet (from its name). */
+const hueOf = (s) => { let h = 7; for (const c of String(s)) h = (h * 31 + c.charCodeAt(0)) % 360; return h; };
+
+/**
+ * A card: its picture (or a coloured stand-in), the kind and size on it, the title and a line under
+ * it. acts: [{ ic, title, fn, cls }] small buttons on the picture.
+ */
+function card({ title, name, size, pic = '', line = '', badges = [], acts = [], onOpen }) {
   const li = document.createElement('li');
-  li.className = 'sv-file' + (item.kind === 'dir' ? ' dir' : '');
-  const ic = item.kind === 'dir' ? '📁' : /\.glb$/i.test(item.name) ? '◆' : '✦';
-  li.innerHTML = `<button class="sv-open"><span class="sv-ic" aria-hidden="true">${ic}</span><span class="sv-name"><b>${esc(item.name)}</b><span>${esc(sub)}</span></span></button>`;
-  li.querySelector('.sv-open').addEventListener('click', onOpen);
-  for (const e of extra) { const b = document.createElement('button'); b.className = 'sv-x ' + (e.cls || ''); b.textContent = e.ic; b.title = e.title; b.setAttribute('aria-label', `${e.title}: ${item.name}`); b.addEventListener('click', e.fn); li.append(b); }
-  if (onX) { const x = document.createElement('button'); x.className = 'sv-x'; x.textContent = '✕'; x.title = onX.title || 'Remove from this device'; x.setAttribute('aria-label', `${x.title}: ${item.name}`); x.addEventListener('click', onX); li.append(x); }
+  li.className = 'sv-tile';
+  li.style.setProperty('--h', hueOf(name));
+  li.innerHTML = `<button class="sv-tile-open" aria-label="Open ${esc(title)}">
+      <span class="sv-pic"><span class="sv-ph" aria-hidden="true"><span>${/\.glb$/i.test(name) ? '◆' : '✦'}</span></span></span>
+      <span class="sv-chips"><span class="sv-chip">${esc(kindOf(name))} · ${esc(sizeText(size))}</span>${badges.map((b) => `<span class="sv-chip ${b.cls || ''}">${esc(b.text)}</span>`).join('')}</span>
+      <span class="sv-cap"><b>${esc(title)}</b><span>${esc(line)}</span></span>
+    </button>
+    <span class="sv-acts"></span>`;
+  if (pic) {
+    const img = new Image();
+    img.alt = ''; img.loading = 'lazy'; img.decoding = 'async';
+    img.addEventListener('load', () => li.classList.add('has-pic'));
+    img.addEventListener('error', () => img.remove());
+    img.src = pic;
+    li.querySelector('.sv-pic').prepend(img);
+  }
+  li.querySelector('.sv-tile-open').addEventListener('click', onOpen);
+  const box = li.querySelector('.sv-acts');
+  for (const a of acts) {
+    const b = document.createElement('button');
+    b.className = 'sv-act ' + (a.cls || ''); b.textContent = a.ic; b.title = a.title;
+    b.setAttribute('aria-label', `${a.title}: ${title}`);
+    b.addEventListener('click', (e) => { e.stopPropagation(); a.fn(); });
+    box.append(b);
+  }
   return li;
 }
 
 // ---------------- the shared gallery ----------------
 let gal = null, galListing = 0, shareNext = false; // (the gallery's last list: { items, maxFile, ... })
-const when = (t) => { const d = new Date(t); return isNaN(d) ? '' : d.toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: d.getFullYear() === new Date().getFullYear() ? undefined : 'numeric' }); };
 /** Opens in OrthoMapper itself: placed on the map, planned round, flown in the simulator. */
 const inApp = (i) => { const u = new URL('./', location.href); u.searchParams.set('splat', i.url); u.searchParams.set('name', i.name); location.href = u.href; };
 
+async function keptKeys() {
+  if (typeof caches === 'undefined') return new Set();
+  try { return new Set((await (await caches.open(KEPT)).keys()).map((r) => r.url)); } catch { return new Set(); }
+}
+
+function drawGallery() {
+  if (!gal) return;
+  const q = $('svGalFind').value.trim().toLowerCase(), admin = !!adminKey(), kept = gal.kept || new Set();
+  const items = gal.items.filter((i) => !q || `${i.title} ${i.name}`.toLowerCase().includes(q));
+  $('svGalList').replaceChildren(...items.map((i) => {
+    const it = { ...i, gallery: true };
+    const acts = [{ ic: '↗', cls: 'sv-use', title: 'Open in OrthoMapper (place it on the map, plan flights round it, fly the simulator)', fn: () => inApp(i) }];
+    if (i.mine || admin) acts.push({ ic: '✕', title: 'Delete from the gallery', fn: async () => {
+      if (!confirm(`Delete ${i.title || i.name} from the gallery, for everyone?`)) return;
+      try { await deleteGallery(i.id); toast('Deleted from the gallery.'); renderGallery(); } catch (e) { report(e); }
+    } });
+    const badges = [];
+    if (i.mine) badges.push({ text: 'Yours', cls: 'mine' });
+    if (kept.has(keptKey(it))) badges.push({ text: '✓ Saved', cls: 'kept' });
+    return card({ title: i.title || i.name.replace(/\.\w+$/, '').replace(/[_-]+/g, ' '), name: i.name, size: i.size, pic: i.thumb, line: ago(i.t), badges, acts, onOpen: () => openItem(it) });
+  }));
+  const gn = $('svGalNote');
+  gn.classList.remove('bad');
+  gn.textContent = !gal.items.length ? 'Nothing shared yet: be the first (Share a splat…).'
+    : !items.length ? `Nothing called “${$('svGalFind').value.trim()}”.`
+      : `${gal.items.length} shared · ${sizeText(gal.used)} of ${sizeText(gal.maxTotal)} used`;
+  $('svGalFind').hidden = gal.items.length < 7 && !q;
+}
+
 async function renderGallery() {
-  const base = galleryURL(), card = $('svGallery'), gn = $('svGalNote');
-  card.hidden = !base;
+  const base = galleryURL(), sec = $('svGallery'), gn = $('svGalNote');
+  sec.hidden = !base;
   if (!base) return null;
   const my = ++galListing;
-  gn.textContent = 'Listing…'; gn.classList.remove('bad');
+  if (!gal) { gn.textContent = 'Listing…'; $('svGalList').replaceChildren(...Array.from({ length: 4 }, () => Object.assign(document.createElement('li'), { className: 'sv-tile sv-ghost' }))); }
+  gn.classList.remove('bad');
   try {
-    const g = await listGallery(base);
+    const [g, kept] = await Promise.all([listGallery(base), keptKeys()]);
     if (my !== galListing) return gal;
-    gal = g;
-    const admin = !!adminKey();
-    $('svGalList').replaceChildren(...g.items.map((i) => {
-      const it = { ...i, gallery: true };
-      const del = async () => {
-        if (!confirm(`Delete ${i.title || i.name} from the gallery, for everyone?`)) return;
-        try { await deleteGallery(i.id); toast('Deleted from the gallery.'); renderGallery(); } catch (e) { report(e); }
-      };
-      del.title = 'Delete from the gallery';
-      const li = fileRow(it, () => openItem(it), i.mine || admin ? del : null,
-        [sizeText(i.size), when(i.t), i.mine ? 'shared from this device' : ''].filter(Boolean).join(' · '),
-        [{ ic: '↗', cls: 'sv-use', title: 'Open in OrthoMapper (place it on the map, plan flights round it, fly the simulator)', fn: () => inApp(i) }]);
-      if (i.title) { li.querySelector('.sv-name b').textContent = i.title; li.querySelector('.sv-name span').textContent = `${i.name} · ${li.querySelector('.sv-name span').textContent}`; }
-      return li;
-    }));
-    gn.textContent = g.items.length ? `${g.items.length} shared · ${sizeText(g.used)} of ${sizeText(g.maxTotal)} used` : 'Nothing shared yet: be the first (Share a splat…).';
-    return g;
+    gal = { ...g, kept };
+    drawGallery();
+    return gal;
   } catch (e) {
     if (my !== galListing) return gal;
+    if (!gal) $('svGalList').replaceChildren();
     gn.textContent = e.message; gn.classList.add('bad');
     return null;
   }
 }
+$('svGalFind').addEventListener('input', drawGallery);
+
+/** The view as it is now, for the gallery's picture (null when it cannot be had). */
+const viewPicture = (w = 640, h = 480) => (viewer?.snapshot ? viewer.snapshot(w, h) : Promise.resolve(null));
 
 async function shareCurrent() {
   if (!current || !galleryURL()) return;
@@ -296,12 +358,27 @@ async function shareCurrent() {
   const r = await shareDialog({
     name: current.name, blob: current.blob,
     compact: splats ? () => writeDotSplat(P.S, P.n) : null, compactSize: splats ? 32 * P.n : 0,
-    maxFile: gal?.maxFile || 0,
+    maxFile: gal?.maxFile || 0, picture: () => viewPicture(),
   });
   if (!r) return;
   current.link = shareLink({ gallery: true, id: r.id });
+  current.item = { ...r, gallery: true, mine: true };
+  root.querySelector('#svShare').hidden = true;
+  root.querySelector('#svPicture').hidden = false;
   toast(`Shared to the gallery: ${r.name}. You can delete it from this device.`, 6000);
   renderGallery();
+}
+/** Make the view as it is now the gallery's picture of the file shown (its uploader or the keeper). */
+async function pictureCurrent(quiet = false) {
+  const it = current?.item;
+  if (!it?.gallery || !canChange(it.id)) return;
+  const b = await viewPicture();
+  if (!b) { if (!quiet) toast('The picture could not be taken (wait until it is drawn).'); return; }
+  try {
+    const u = await setPicture(it.id, b);
+    if (!quiet) toast(u ? 'The gallery shows this view as its picture now.' : 'This gallery takes no pictures yet (its Worker needs updating: see the README).', 6000);
+    if (u) { it.thumb = u; renderGallery(); }
+  } catch (e) { if (!quiet) report(e); }
 }
 $('svShareNew').addEventListener('click', () => {
   if (current) { shareCurrent(); return; }
@@ -309,33 +386,70 @@ $('svShareNew').addEventListener('click', () => {
 });
 $('svGalRefresh').addEventListener('click', () => renderGallery());
 
+/**
+ * Once the file is drawn: its picture for this device's card, and for a gallery upload of this
+ * device's with none yet, the gallery's.
+ */
+async function afterShown(shown) {
+  // (drawn, and nothing more being drawn: the splats in and sorted)
+  const settled = () => !!root && +(root.dataset.drawn || 0) > 0 && !root.dataset.drawing;
+  await new Promise((r) => setTimeout(r, 500));
+  for (let k = 0; k < 40 && current === shown && !settled(); k++) await new Promise((r) => setTimeout(r, 250));
+  if (current !== shown || root?.hidden) return;
+  if (shown.kept && typeof caches !== 'undefined') {
+    // (the picture is of this file even if it is closed meanwhile: kept, and its card shown again)
+    const b = await viewPicture(480, 360);
+    if (b) {
+      try { await (await caches.open(PICS)).put(shown.kept, new Response(b, { headers: { 'content-type': 'image/jpeg' } })); } catch { /* no room: no picture */ }
+      if (current !== shown) renderKept();
+    }
+  }
+  if (current === shown && shown.item?.gallery && !shown.item.thumb && canChange(shown.item.id)) pictureCurrent(true);
+}
+
 // ---------------- kept on this device ----------------
+let picURLs = [];
 async function renderKept() {
   const ul = $('svSaved'), info = $('svSavedNote');
   if (typeof caches === 'undefined') { info.textContent = ''; return; }
   let entries = [];
+  const pics = await caches.open(PICS).catch(() => null);
   try {
     const c = await caches.open(KEPT);
     for (const req of await c.keys()) {
       const r = await c.match(req);
       let m = {};
       try { m = JSON.parse(decodeURIComponent(r?.headers.get('x-meta') || '')); } catch { /* ignore */ }
-      entries.push({ req, m });
+      const p = await pics?.match(req.url).catch(() => null);
+      entries.push({ req, m, pic: p ? URL.createObjectURL(await p.blob()) : '' });
     }
   } catch { return; }
+  for (const u of picURLs) URL.revokeObjectURL(u);
+  picURLs = entries.map((e) => e.pic).filter(Boolean);
   entries.sort((a, b) => (b.m.t || 0) - (a.m.t || 0));
-  ul.replaceChildren(...entries.map(({ req, m }) => fileRow({ name: m.name || 'splats', kind: 'file' }, async () => {
-    try {
-      const r = await caches.match(req);
-      if (!r) { renderKept(); return; }
-      const blob = await r.blob();
-      await showFile(blob, m.name || 'splats', { link: m.link || null });
-    } catch (e) { setLoad(null); report(e); }
-  }, async () => { const c = await caches.open(KEPT); await c.delete(req); renderKept(); }, [sizeText(m.size), m.from ? `from ${m.from}` : ''].filter(Boolean).join(' · '))));
+  ul.replaceChildren(...entries.map(({ req, m, pic }) => card({
+    title: (m.name || 'splats').replace(/\.\w+$/, '').replace(/[_-]+/g, ' '), name: m.name || 'splats', size: m.size || 0, pic,
+    line: [m.from ? `from ${m.from}` : '', ago(m.t)].filter(Boolean).join(' · '),
+    acts: [{ ic: '✕', title: 'Remove from this device', fn: async () => { await (await caches.open(KEPT)).delete(req); await pics?.delete(req.url).catch(() => {}); renderKept(); if (gal) { gal.kept = await keptKeys(); drawGallery(); } } }],
+    onOpen: async () => {
+      try {
+        const r = await caches.match(req);
+        if (!r) { renderKept(); return; }
+        const blob = await r.blob(), id = /[?&]g=([^&]+)/.exec(m.link || '')?.[1];
+        const it = id && gal?.items.find((i) => i.id === id);
+        await showFile(blob, m.name || 'splats', { link: m.link || null, kept: req.url, ...(it ? { item: { ...it, gallery: true } } : {}) });
+      } catch (e) { setLoad(null); report(e); }
+    },
+  })));
   const total = entries.reduce((a, e) => a + (e.m.size || 0), 0);
-  info.textContent = entries.length ? `${entries.length} kept, ${sizeText(total)}.` : '';
+  info.textContent = entries.length ? `${entries.length} kept, ${sizeText(total)}: they open without downloading, offline too.` : '';
 }
-$('svForget').addEventListener('click', async () => { if (typeof caches === 'undefined') return; await caches.delete(KEPT); renderKept(); toast('Kept files forgotten.'); });
+$('svForget').addEventListener('click', async () => {
+  if (typeof caches === 'undefined') return;
+  await caches.delete(KEPT); await caches.delete(PICS);
+  renderKept(); if (gal) { gal.kept = new Set(); drawGallery(); }
+  toast('Kept files forgotten.');
+});
 
 // ---------------- files from this device ----------------
 $('svPick').addEventListener('change', (e) => { const f = e.target.files[0]; e.target.value = ''; if (f) openLocal(f); });

@@ -40,7 +40,7 @@ L.control.scale({ imperial: false, maxWidth: 160 }).addTo(map);
 const logLines = [];
 const CRUMB = 'om.buildRunning', LOWMEM = 'om.lowMem', PROC = 'om.processing', PHOTOCAP = 'om.photoCap'; // see crumbCheck
 // shown in each build's log and in the report after a crash, to tell which version of the app ran
-const APP_VERSION = '2026-12-18-no-reopen';
+const APP_VERSION = '2026-12-18-gallery-cards';
 let project = newProject();
 let viewer3d = null; // the 3D view (set up further down)
 let preset = localStorage.getItem('om.preset') || 'high';
@@ -1771,7 +1771,8 @@ $('v3Share').addEventListener('click', async () => {
   if (busy) return;
   const sf = project.splatFile;
   try {
-    if (sf?.kind === 'mesh') { if (await shareDialog({ name: sf.name, blob: sf.file })) toast('Shared to the gallery: open it in the Splat viewer.', 6000); return; }
+    const picture = () => viewer3d?.snapshot?.(640, 480) ?? null;
+    if (sf?.kind === 'mesh') { if (await shareDialog({ name: sf.name, blob: sf.file, picture })) toast('Shared to the gallery: open it in the Splat viewer.', 6000); return; }
     let S, n, name;
     if (sf?.placed?.S) { ({ S, n } = sf.placed); name = sf.name; }
     else {
@@ -1780,7 +1781,7 @@ $('v3Share').addEventListener('click', async () => {
       name = `${(project.scan?.name || 'site').replace(/[^\w.-]+/g, '_')}_${new Date().toISOString().slice(0, 10)}.splat`;
     }
     const { writeDotSplat } = await import('./splatfile.js');
-    const r = await shareDialog({ name, blob: null, compact: () => writeDotSplat(S, n), compactSize: 32 * n });
+    const r = await shareDialog({ name, blob: null, compact: () => writeDotSplat(S, n), compactSize: 32 * n, picture });
     if (r) { addLog(`Shared ${r.name} to the gallery (${fmt(r.size / 1048576, 1)} MB).`, 'ok'); toast('Shared to the gallery: open it in the Splat viewer.', 6000); }
   } catch (e) { report(e); }
 });

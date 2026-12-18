@@ -10,7 +10,7 @@
 <link rel="icon" href="icons/icon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="icons/icon-192.png">
 <link rel="stylesheet" href="css/app.css">
-<link rel="stylesheet" href="css/viewer.css?v=2026-12-18b">
+<link rel="stylesheet" href="css/viewer.css?v=2026-12-18d">
 </head>
 <body class="sv">
 <header class="sv-bar">
@@ -18,22 +18,28 @@
   <a class="sv-app" href="./">OrthoMapper ›</a>
 </header>
 <main class="sv-main">
-  <section class="card sv-card" id="svGallery" aria-labelledby="svGalTitle" hidden>
-    <h2 id="svGalTitle">Shared gallery <button class="sv-x sv-refresh" id="svGalRefresh" title="List again" aria-label="List the gallery again">⟳</button></h2>
-    <p class="small muted">Splats people have shared: anyone can open them, and share their own.</p>
-    <div class="row wrap"><button class="btn primary" id="svShareNew">⇪ Share a splat…</button></div>
+  <section class="sv-sec sv-hero" id="svGallery" aria-labelledby="svGalTitle" hidden>
+    <div class="sv-head">
+      <div><h2 id="svGalTitle">Shared gallery</h2>
+        <p class="small sv-sub">Splats and 3D models people have shared. Tap one to fly round it.</p></div>
+      <div class="sv-head-btns">
+        <button class="sv-round" id="svGalRefresh" title="List again" aria-label="List the gallery again">⟳</button>
+        <button class="btn primary" id="svShareNew">⇪ Share a splat…</button>
+      </div>
+    </div>
+    <input id="svGalFind" class="sv-find" type="search" placeholder="Find in the gallery" aria-label="Find in the gallery" autocomplete="off" hidden>
+    <ul id="svGalList" class="sv-grid" aria-label="Shared splats"></ul>
     <p id="svGalNote" class="small sv-note" role="status" aria-live="polite"></p>
-    <ul id="svGalList" class="sv-files" aria-label="Shared splats"></ul>
   </section>
 
-  <section class="card sv-card" aria-labelledby="svLocalTitle">
-    <h2 id="svLocalTitle">On this device</h2>
+  <section class="sv-sec" aria-labelledby="svLocalTitle">
+    <div class="sv-head"><div><h2 id="svLocalTitle">On this device</h2>
+      <p id="svSavedNote" class="small sv-sub"></p></div></div>
+    <ul id="svSaved" class="sv-grid" aria-label="Kept on this device"></ul>
     <div id="svDrop" class="sv-drop">
-      <label class="btn primary">Open a file… <input type="file" id="svPick" hidden></label>
+      <label class="btn">Open a file… <input type="file" id="svPick" hidden></label>
       <span class="small muted">or drop one here: .ply, .splat or .glb splats, or a .glb or .ply model</span>
     </div>
-    <ul id="svSaved" class="sv-files" aria-label="Kept on this device"></ul>
-    <p id="svSavedNote" class="small muted"></p>
   </section>
 
   <details class="card sv-card" id="svSettings">
@@ -54,6 +60,6 @@
 <!-- the 3D view, as in the app (index.html's #view3d, put here when the page starts) -->
 <div id="view3dSlot"></div>
 
-<script type="module" src="js/splatviewer.js?v=2026-12-18c"></script>
+<script type="module" src="js/splatviewer.js?v=2026-12-18d"></script>
 </body>
 </html>

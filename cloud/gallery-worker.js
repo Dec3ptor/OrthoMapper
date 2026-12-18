@@ -11,10 +11,13 @@
 //   UPLOADS_PER_DAY  uploads a day from one address (default 10)
 //
 // Routes: GET /list · POST /upload (the file as the body; x-file-name, x-title) · GET /f/<id>/<name>
-// (the file) · DELETE /f/<id> (x-delete-key: the uploader's key, or ADMIN_KEY).
+// (the file) · DELETE /f/<id> (x-delete-key: the uploader's key, or ADMIN_KEY) · POST /t/<id> (its
+// preview picture, a JPEG, PNG or WebP of at most 400 KB, as the body; x-delete-key as for deleting)
+// · GET /t/<id> (the picture).
 
 const VIEWABLE = /\.(ply|splat|glb)$/i;
 const DAY = 86400000;
+const MAX_THUMB = 400 * 1024;
 
 export default {
   async fetch(request, env, ctx) {
@@ -27,6 +30,9 @@ export default {
       const m = /^\/f\/([a-z0-9]{6,40})(?:\/([^/]+))?$/.exec(path);
       if (m && (request.method === 'GET' || request.method === 'HEAD')) return await download(request, env, m[1], cors);
       if (m && request.method === 'DELETE') return await remove(request, env, ctx, m[1], cors);
+      const t = /^\/t\/([a-z0-9]{6,40})$/.exec(path);
+      if (t && (request.method === 'GET' || request.method === 'HEAD')) return await thumb(request, env, t[1], cors);
+      if (t && request.method === 'POST') return await setThumb(request, env, ctx, t[1], cors);
       return json({ error: 'Not found' }, 404, cors);
     } catch (e) {
       return json({ error: `The gallery failed: ${e?.message || e}` }, 500, cors);
@@ -75,6 +81,18 @@ async function all(env) {
   return out;
 }
 
+/** The preview pictures: id → when each was set (to tell a new one from the old). */
+async function allThumbs(env) {
+  const out = new Map();
+  let cursor;
+  do {
+    const page = await env.BUCKET.list({ prefix: 't/', cursor, limit: 1000 });
+    for (const o of page.objects) out.set(o.key.slice(2), +new Date(o.uploaded) || 1);
+    cursor = page.truncated ? page.cursor : undefined;
+  } while (cursor);
+  return out;
+}
+
 const listCacheKey = (request) => new Request(new URL('/list', request.url).href);
 const edgeCache = () => (typeof caches !== 'undefined' && caches.default ? caches.default : null);
 
@@ -82,10 +100,13 @@ async function list(request, env, ctx, cors) {
   const cache = edgeCache(), ck = listCacheKey(request);
   const hit = cache && (await cache.match(ck));
   if (hit) { const r = new Response(hit.body, hit); for (const [k, v] of Object.entries(cors)) r.headers.set(k, v); return r; }
-  const L = limits(env), items = (await all(env)).sort((a, b) => b.t - a.t);
+  const L = limits(env), items = (await all(env)).sort((a, b) => b.t - a.t), thumbs = await allThumbs(env);
   const used = items.reduce((s, i) => s + i.size, 0);
   const body = {
-    items: items.map((i) => ({ id: i.id, name: i.name, title: i.title, size: i.size, t: i.t, url: `/f/${i.id}/${encodeURIComponent(i.name)}` })),
+    items: items.map((i) => ({
+      id: i.id, name: i.name, title: i.title, size: i.size, t: i.t, url: `/f/${i.id}/${encodeURIComponent(i.name)}`,
+      ...(thumbs.has(i.id) ? { thumb: `/t/${i.id}?v=${thumbs.get(i.id)}` } : {}),
+    })),
     used, maxTotal: L.maxTotal, maxFile: L.maxFile, perDay: L.perDay,
   };
   const res = new Response(JSON.stringify(body), { headers: { ...cors, 'content-type': 'application/json; charset=utf-8', 'cache-control': 'public, max-age=20' } });
@@ -166,11 +187,49 @@ async function remove(request, env, ctx, id, cors) {
   const key = request.headers.get('x-delete-key') || '';
   const o = await find(env, id);
   if (!o) return json({ error: 'Not in the gallery (deleted already?)' }, 404, cors);
-  const admin = !!env.ADMIN_KEY && key.length > 0 && key === env.ADMIN_KEY;
-  if (!admin && !(key && (await sha(key)) === o.customMetadata?.del)) return json({ error: 'Only the uploader (on the device they uploaded from) or the gallery\'s keeper can delete this.' }, 403, cors);
+  if (!(await mayChange(env, o, key))) return json({ error: 'Only the uploader (on the device they uploaded from) or the gallery\'s keeper can delete this.' }, 403, cors);
   await env.BUCKET.delete(o.key);
+  await env.BUCKET.delete(`t/${id}`);
   await forgetList(request, ctx);
   return json({ deleted: id }, 200, cors);
+}
+
+/** The key is the uploader's (its hash kept with the upload) or the keeper's. */
+async function mayChange(env, o, key) {
+  if (env.ADMIN_KEY && key && key === env.ADMIN_KEY) return true;
+  return !!key && (await sha(key)) === o.customMetadata?.del;
+}
+
+/** What a picture's first bytes say it is: a JPEG, PNG or WebP, else ''. */
+function pictureType(b) {
+  if (b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return 'image/jpeg';
+  if (b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47) return 'image/png';
+  if (String.fromCharCode(...b.slice(0, 4)) === 'RIFF' && String.fromCharCode(...b.slice(8, 12)) === 'WEBP') return 'image/webp';
+  return '';
+}
+
+async function setThumb(request, env, ctx, id, cors) {
+  const list = origins(env), origin = request.headers.get('origin') || '';
+  if (!list.includes('*') && !list.includes(origin)) return json({ error: 'Pictures are taken only from the OrthoMapper pages.' }, 403, cors);
+  const o = await find(env, id);
+  if (!o) return json({ error: 'Not in the gallery (deleted?)' }, 404, cors);
+  if (!(await mayChange(env, o, request.headers.get('x-delete-key') || ''))) return json({ error: 'Only the uploader (on the device they uploaded from) or the gallery\'s keeper can change its picture.' }, 403, cors);
+  const size = +request.headers.get('content-length');
+  if (Number.isFinite(size) && size > MAX_THUMB) return json({ error: 'The picture is too big (400 KB at most).' }, 413, cors);
+  const bytes = new Uint8Array(await request.arrayBuffer());
+  if (!bytes.length || bytes.length > MAX_THUMB) return json({ error: 'The picture is empty or too big (400 KB at most).' }, 413, cors);
+  const type = pictureType(bytes);
+  if (!type) return json({ error: 'Send a JPEG, PNG or WebP picture.' }, 400, cors);
+  await env.BUCKET.put(`t/${id}`, bytes, { httpMetadata: { contentType: type } });
+  await forgetList(request, ctx);
+  return json({ id, thumb: `/t/${id}?v=${Date.now()}` }, 201, cors);
+}
+
+async function thumb(request, env, id, cors) {
+  const obj = request.method === 'HEAD' ? await env.BUCKET.head(`t/${id}`) : await env.BUCKET.get(`t/${id}`);
+  if (!obj) return json({ error: 'No picture' }, 404, cors);
+  const headers = { ...cors, 'content-type': obj.httpMetadata?.contentType || 'image/jpeg', 'x-content-type-options': 'nosniff', 'cache-control': 'public, max-age=86400', 'content-length': String(obj.size) };
+  return new Response(request.method === 'HEAD' ? null : obj.body, { status: 200, headers });
 }
 
 const mb = (b) => `${(b / 1048576).toFixed(b >= 104857600 ? 0 : 1)} MB`;

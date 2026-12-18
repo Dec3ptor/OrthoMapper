@@ -16,18 +16,20 @@ export const setAdminKey = (k) => ls.set(KEY.admin, String(k || '').trim() || nu
 function keys() { try { return JSON.parse(ls.get(KEY.keys) || '{}') || {}; } catch { return {}; } }
 /** The delete key for an upload shared from this device, or ''. */
 export const myKey = (id) => keys()[id] || '';
+/** This device may change (or delete) the upload: it shared it, or holds the keeper's key. */
+export const canChange = (id) => !!(myKey(id) || adminKey());
 const keepKey = (id, k) => { const all = keys(); if (k) all[id] = k; else delete all[id]; ls.set(KEY.keys, JSON.stringify(all)); };
 
 const abs = (base, u) => new URL(u, base + '/').href;
 
-/** The gallery's list: { items: [{ id, name, title, size, t, url, key, mine }], used, maxTotal, maxFile, perDay }. */
+/** The gallery's list: { items: [{ id, name, title, size, t, url, thumb (a picture's link, or none), key, mine }], used, maxTotal, maxFile, perDay }. */
 export async function listGallery(base = galleryURL(), fetchFn = fetch) {
   if (!base) throw new Error('No gallery is set up');
   let r;
   try { r = await fetchFn(base + '/list', { cache: 'no-cache' }); } catch { throw new Error('The gallery could not be reached (offline?)'); }
   const j = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(j.error || `The gallery answered ${r.status}`);
-  const items = (j.items || []).map((i) => ({ ...i, kind: 'file', url: abs(base, i.url), key: i.id, mine: !!myKey(i.id) }));
+  const items = (j.items || []).map((i) => ({ ...i, kind: 'file', url: abs(base, i.url), thumb: i.thumb ? abs(base, i.thumb) : '', key: i.id, mine: !!myKey(i.id) }));
   return { items, used: j.used || 0, maxTotal: j.maxTotal || 0, maxFile: j.maxFile || 0, perDay: j.perDay || 0 };
 }
 
@@ -69,13 +71,29 @@ export async function deleteGallery(id, base = galleryURL(), fetchFn = fetch) {
   return true;
 }
 
+/**
+ * Set an upload's preview picture (a JPEG, PNG or WebP blob of at most 400 KB), with this device's
+ * key for it or the keeper's. Resolves to its link, or '' when the gallery takes no pictures (an
+ * older Worker).
+ */
+export async function setPicture(id, picture, base = galleryURL(), fetchFn = fetch) {
+  const key = myKey(id) || adminKey();
+  if (!key || !picture) return '';
+  const r = await fetchFn(`${base}/t/${encodeURIComponent(id)}`, { method: 'POST', headers: { 'x-delete-key': key, 'content-type': picture.type || 'image/jpeg' }, body: picture });
+  if (r.status === 404 || r.status === 405) return ''; // (the Worker from before pictures, or the upload is gone)
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.error || `The gallery answered ${r.status}`);
+  return abs(base, j.thumb);
+}
+
 const mb = (b) => (b >= 1048576 ? `${(b / 1048576).toFixed(b >= 104857600 ? 0 : 1)} MB` : `${Math.max(1, Math.round(b / 1024))} KB`);
 
 /**
  * Ask what to share and share it: { name, blob (the file as it is), compact: () => Blob (a .splat
- * copy) | null, compactSize, maxFile }. Resolves to the upload, or null when not shared.
+ * copy) | null, compactSize, maxFile, picture: () => Promise<Blob | null> (the gallery's preview: the
+ * 3D view as it is) }. Resolves to the upload, or null when not shared.
  */
-export function shareDialog({ name, blob = null, make = null, compact = null, compactSize = 0, maxFile = 0 }) {
+export function shareDialog({ name, blob = null, make = null, compact = null, compactSize = 0, maxFile = 0, picture = null }) {
   return new Promise((resolve) => {
     const d = document.createElement('dialog');
     d.className = 'gal-dialog';
@@ -84,6 +102,7 @@ export function shareDialog({ name, blob = null, make = null, compact = null, co
     d.innerHTML = `<form method="dialog" class="gal-form">
       <h2>Share to the gallery</h2>
       <p class="small">Everyone who opens the gallery can see and download it. Splats show real places: share only what you are happy for anyone to see.</p>
+      <figure class="gal-pic" hidden><img alt="The gallery's picture of it"><figcaption class="small">The gallery's picture: the view as you see it now (turn it first to change it)</figcaption></figure>
       <label class="field">Title <input name="title" maxlength="80" autocomplete="off"></label>
       ${compact ? `<label class="gal-row"><input type="checkbox" name="compact"> <span>Share a compact copy (.splat, ${mb(compactSize)}${blob ? ` instead of ${mb(size)}` : ''}): quicker to open; without the angle-dependent colour</span></label>` : ''}
       <p class="small gal-warn" hidden></p>
@@ -99,8 +118,14 @@ export function shareDialog({ name, blob = null, make = null, compact = null, co
       warn.textContent = `This is ${mb(s)}: the gallery takes up to ${mb(maxFile)} a file.${cb && !cb.checked ? ' Share the compact copy.' : ''}`;
     };
     cb?.addEventListener('change', check); check();
-    let ctl = null, done = false;
-    const finish = (v) => { if (done) return; done = true; ctl?.abort(); d.close(); d.remove(); resolve(v); };
+    let ctl = null, done = false, pic = null, picURL = '';
+    const finish = (v) => { if (done) return; done = true; ctl?.abort(); d.close(); d.remove(); if (picURL) URL.revokeObjectURL(picURL); resolve(v); };
+    // (the picture, taken as the dialog opens: shown here, sent once the file is in)
+    Promise.resolve(picture?.()).then((b) => {
+      if (!b || done) return;
+      pic = b; picURL = URL.createObjectURL(b);
+      d.querySelector('.gal-pic img').src = picURL; d.querySelector('.gal-pic').hidden = false;
+    }).catch(() => {});
     d.querySelector('[value=cancel]').addEventListener('click', () => finish(null));
     d.addEventListener('cancel', (e) => { e.preventDefault(); finish(null); });
     f.addEventListener('submit', async (e) => {
@@ -115,6 +140,10 @@ export function shareDialog({ name, blob = null, make = null, compact = null, co
         ctl = new AbortController();
         const r = await uploadGallery(body, { name: fname, title: f.elements.title.value.trim() }, (p) => { fill.style.width = `${Math.round(p * 100)}%`; pct.textContent = `${mb(p * body.size)} of ${mb(body.size)}`; }, galleryURL(), ctl.signal);
         ctl = null;
+        if (pic) {
+          pct.textContent = 'Adding its picture…';
+          try { r.thumb = await setPicture(r.id, pic); } catch { /* the file is in all the same */ }
+        }
         finish(r);
       } catch (err) {
         if (err.name === 'AbortError') return;

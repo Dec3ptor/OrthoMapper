@@ -18,10 +18,10 @@ class FakeR2 {
     let off = 0, len = e.bytes.length;
     if (range instanceof Headers) { const m = /bytes=(\d+)-(\d*)/.exec(range.get('range') || ''); if (m) { off = +m[1]; len = (m[2] ? +m[2] + 1 : e.bytes.length) - off; } }
     else if (range) { off = range.offset || 0; len = range.length ?? e.bytes.length - off; }
-    return { key, size: e.bytes.length, etag: 'e' + e.bytes.length, httpEtag: '"e"', customMetadata: e.customMetadata, range: range ? { offset: off, length: len } : undefined, body: new Response(e.bytes.slice(off, off + len)).body };
+    return { key, size: e.bytes.length, etag: 'e' + e.bytes.length, httpEtag: '"e"', httpMetadata: e.httpMetadata, customMetadata: e.customMetadata, range: range ? { offset: off, length: len } : undefined, body: new Response(e.bytes.slice(off, off + len)).body };
   }
   async get(key, o = {}) { const e = this.m.get(key); return e ? this.obj(key, e, o.range) : null; }
-  async head(key) { const e = this.m.get(key); return e ? { key, size: e.bytes.length, customMetadata: e.customMetadata } : null; }
+  async head(key) { const e = this.m.get(key); return e ? { key, size: e.bytes.length, httpMetadata: e.httpMetadata, customMetadata: e.customMetadata } : null; }
   async delete(key) { this.m.delete(key); }
   async list({ prefix = '', limit = 1000, cursor } = {}) {
     const keys = [...this.m.keys()].filter((k) => k.startsWith(prefix)).sort(), from = cursor ? +cursor : 0, page = keys.slice(from, from + Math.min(limit, 2));
@@ -106,4 +106,37 @@ test('gallery: deleting (the uploader, the keeper, nobody else)', async () => {
   // (no keeper's key set: an empty key deletes nothing)
   const env2 = mkEnv({ ADMIN_KEY: '' }), c = await (await up(env2, ply(), 'c.ply')).json();
   assert.equal((await call(env2, 'DELETE', `/f/${c.id}`, { headers: { 'x-delete-key': '' } })).status, 403);
+});
+
+test('gallery: preview pictures (the uploader or the keeper sets one; listed; gone with the upload)', async () => {
+  const env = mkEnv();
+  const j = await (await up(env, ply(500), 'site.ply')).json();
+  const jpeg = new Uint8Array(2000); jpeg.set([0xff, 0xd8, 0xff, 0xe0]);
+  const pic = (bytes, key) => call(env, 'POST', `/t/${j.id}`, { body: bytes, headers: { 'x-delete-key': key, 'content-type': 'image/jpeg' } });
+  assert.equal((await pic(jpeg, 'not-the-key')).status, 403);
+  assert.equal((await pic(new TextEncoder().encode('<svg onload=alert(1)>'.padEnd(64)), j.deleteKey)).status, 400, 'pictures only');
+  assert.equal((await pic(new Uint8Array(401 * 1024).fill(0xff), j.deleteKey)).status, 413);
+  assert.equal((await call(env, 'POST', `/t/${j.id}`, { body: jpeg, headers: { 'x-delete-key': j.deleteKey, origin: 'https://elsewhere.example' } })).status, 403, 'from the allowed site only');
+  assert.equal((await call(env, 'POST', '/t/nosuchid1', { body: jpeg, headers: { 'x-delete-key': j.deleteKey } })).status, 404);
+  assert.equal((await pic(jpeg, j.deleteKey)).status, 201);
+  let L = await (await call(env, 'GET', '/list')).json();
+  assert.match(L.items[0].thumb, new RegExp(`^/t/${j.id}\\?v=\\d+$`));
+  assert.equal(L.used, 500, 'pictures are not counted as uploads');
+  const t = await call(env, 'GET', `/t/${j.id}`);
+  assert.equal(t.status, 200);
+  assert.equal(t.headers.get('content-type'), 'image/jpeg');
+  assert.equal(t.headers.get('x-content-type-options'), 'nosniff');
+  assert.deepEqual(new Uint8Array(await t.arrayBuffer()), jpeg);
+  // the keeper can change it too; a PNG this time
+  const png = new Uint8Array(100); png.set([0x89, 0x50, 0x4e, 0x47]);
+  assert.equal((await pic(png, 'keeper-secret')).status, 201);
+  assert.equal((await call(env, 'GET', `/t/${j.id}`)).headers.get('content-type'), 'image/png');
+  // (the client's list: an absolute link to the picture)
+  const g = await listGallery('https://gallery.example.workers.dev', (u) => call(env, 'GET', new URL(u).pathname));
+  assert.match(g.items[0].thumb, /^https:\/\/gallery\.example\.workers\.dev\/t\//);
+  // deleted with its upload
+  assert.equal((await call(env, 'DELETE', `/f/${j.id}`, { headers: { 'x-delete-key': j.deleteKey } })).status, 200);
+  assert.equal((await call(env, 'GET', `/t/${j.id}`)).status, 404);
+  L = await (await call(env, 'GET', '/list')).json();
+  assert.equal(L.items.length, 0);
 });

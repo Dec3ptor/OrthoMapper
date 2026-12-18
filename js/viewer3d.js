@@ -1665,7 +1665,26 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
       if (open && G === g && view.show === 'splats') loadSplats();
     };
   }
-  return { open: openView, close, forget, pauseForSave, state, get isOpen() { return open; } };
+  /**
+   * A picture of the view as it is now, w × h (the same lens, so a wider shape shows more round the
+   * sides): a JPEG Blob, or null (no GPU yet, nothing in view, or a video being made).
+   */
+  async function snapshot(w = 640, h = 480, quality = 0.82) {
+    if (!open || !dev || !model || !G || videoBusy) return null;
+    let T = null;
+    try {
+      T = videoTargets(w, h);
+      const px = toRGBA(await renderFrame(T, { ...view, target: view.target.slice() }));
+      const c = document.createElement('canvas');
+      c.width = w; c.height = h;
+      c.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(px.buffer, px.byteOffset, w * h * 4), w, h), 0, 0);
+      const b = await new Promise((res) => c.toBlob(res, 'image/jpeg', quality));
+      c.width = c.height = 0;
+      return b;
+    } catch (e) { console.warn('No picture of the view', e); return null; } finally { T?.destroy(); }
+  }
+
+  return { open: openView, close, forget, pauseForSave, state, snapshot, get isOpen() { return open; } };
 }
 
 export { DETAIL };

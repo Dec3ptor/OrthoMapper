@@ -957,6 +957,12 @@ a splat…** in the viewer, **⇪ Share** on a file it shows, or **⇪ Share to 
 view (Options). A shared splat shows at once. **↗** on one opens it in OrthoMapper itself (placed
 on the map, for planning and the simulator), and `viewer.html?g=<id>` links straight to it.
 
+The gallery is a grid of cards, each with a picture: the 3D view as the sharer saw it when they
+shared it (shown in the share window; turn the view first to change it). The sharer, or you with the
+keeper's key, can set a new one from any view with **📷 Picture**; an upload of theirs with no
+picture gets one by itself when they open it. Files kept on the device show as cards too, with a
+picture taken when they were last opened. Past six uploads a search box shows.
+
 It runs on your own Cloudflare account: a Worker (`cloud/gallery-worker.js`, one file) in front of
 an R2 bucket. R2's free allowance is 10 GB stored, with no charge for downloads. The Worker guards
 it: files up to 95 MB (`MAX_FILE_MB`), uploads stop at 9.5 GB in all (`MAX_TOTAL_GB`), 10 uploads a
@@ -979,6 +985,10 @@ Setting it up (the Cloudflare dashboard, a phone's browser will do):
 5. Copy the Worker's address (`https://splat-gallery.<account>.workers.dev`). Put it in
    `js/gallery.js` (`GALLERY_URL`) so every visitor gets the gallery; until then, paste it into the
    viewer's Settings (Shared gallery address) to try it on your own device.
+
+Updating the Worker (for instance to take the cards' pictures): open the Worker, **Edit code**,
+replace everything with the new `cloud/gallery-worker.js`, and **Deploy**. Its settings and bucket
+stay as they are. Until then the gallery works as before, without pictures.
 
 From a computer instead: `cd cloud && npx wrangler r2 bucket create splat-gallery && npx wrangler
 secret put ADMIN_KEY && npx wrangler deploy` (with `cloud/wrangler.toml`).
