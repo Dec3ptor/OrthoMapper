@@ -945,8 +945,10 @@ the same splat drawing and sorting, Edges (tidy), Points, video maker and camera
 shown upright, as it is (⇅ Flip turns it over, remembered per file); nothing is placed on a map.
 
 It opens splats (.ply, .splat, .glb) from the shared gallery (below), from this device (Open a
-file…, or drop one), or from a link to one file (`viewer.html?url=…`). Opened files are kept on the
-device (Cache Storage) and open again without downloading, offline too. **🔗 Link** copies a link
+file…, or drop one), or from a link to one file (`viewer.html?url=…`). A file opened from the gallery
+or a link is kept on the device by itself (Cache Storage) and opens from there next time, without
+downloading, offline too; the ones used longest ago go past 30 files or 2 GB (or half the room the
+browser gives the page). **🔗 Link** copies a link
 that opens the file. **Save compact (.splat)** (in Options) writes a copy at 32 bytes a splat, about
 a third of a .ply (the angle-dependent colour is left out). It is written y down, as 3D Gaussian
 splatting's own frame, so other splat viewers show it upright, and this one sets it upright again.
@@ -961,8 +963,7 @@ on the map, for planning and the simulator), and `viewer.html?g=<id>` links stra
 The gallery is a grid of cards, each with a picture: the 3D view as the sharer saw it when they
 shared it (shown in the share window; turn the view first to change it). The sharer, or you with the
 keeper's key, can set a new one from any view with **📷 Picture**; an upload of theirs with no
-picture gets one by itself when they open it. Files kept on the device show as cards too, with a
-picture taken when they were last opened. Past six uploads a search box shows.
+picture gets one by itself when they open it. Past six uploads a search box shows.
 
 It runs on your own Cloudflare account: a Worker (`cloud/gallery-worker.js`, one file) in front of
 an R2 bucket. R2's free allowance is 10 GB stored, with no charge for downloads. The Worker guards
@@ -973,8 +974,7 @@ device they shared it from; you can delete any, and set any picture, with the ke
 (`ADMIN_KEY`): open `viewer.html?keeper` once on your device and type it (it is kept there; **Turn
 off** under the gallery forgets it). Because anyone can upload, check the gallery now and then.
 
-The page has no settings: files opened are kept on the device (each card's ✕ removes one, **Forget
-all** every one), and another gallery can be tried with `viewer.html?gallery=<its address>`.
+The page has no settings. Another gallery can be tried with `viewer.html?gallery=<its address>`.
 
 Setting it up (the Cloudflare dashboard, a phone's browser will do):
 

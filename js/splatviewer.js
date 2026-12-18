@@ -10,7 +10,6 @@ import { galleryURL, setGalleryURL, adminKey, setAdminKey, listGallery, deleteGa
 const $ = (id) => document.getElementById(id);
 const KEY = { flip: 'om.sv.flip:' };
 const KEPT = 'om-splat-files'; // (the Cache Storage holding files kept on this device)
-const PICS = 'om-splat-pics'; // (their pictures, under the same keys)
 const ua = navigator.userAgent || '';
 const iOS = /iPhone|iPad|iPod/.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1);
 const fmt = (n, d = 0) => (n == null || !isFinite(n) ? '–' : Number(n).toLocaleString(undefined, { maximumFractionDigits: d, minimumFractionDigits: d }));
@@ -80,8 +79,6 @@ function shut() {
   current = null; project.splatFile = null;
   viewer.forget();
   document.title = 'Splat viewer · OrthoMapper';
-  renderKept();
-  if (gal) keptKeys().then((k) => { gal.kept = k; drawGallery(); });
 }
 
 /** A model's texture: { canvas, data, w, h (at most 2048 a side, for the picture from above) }, or null. */
@@ -178,25 +175,49 @@ function setLoad(name, text = '', f = 0) {
 }
 $('svLoadCancel').addEventListener('click', () => { loadCtl?.abort(); setLoad(null); });
 
+// Files opened from the gallery (or a link) are kept on this device by themselves, and open from
+// there the next time (no download, offline too). The ones used longest ago go once they pass
+// KEEP_MAX in all (or half the room the browser gives the page) or KEEP_FILES files.
 /** Where a listed file is kept on this device (the Cache Storage key: changes with the file). */
 const keptKey = (item) => item.url + (item.url.includes('?') ? '&' : '?') + 'omkept=' + encodeURIComponent(item.key || '');
-const keptLocal = (f) => new URL(`kept/${encodeURIComponent(f.name)}?size=${f.size}&t=${f.lastModified || 0}`, location.href).href;
-const canKeep = () => typeof caches !== 'undefined';
+const KEEP_MAX = 2 * 1024 ** 3, KEEP_FILES = 30, USED = 'om.sv.used';
+const usedTimes = () => { try { return JSON.parse(ls.get(USED) || '{}') || {}; } catch { return {}; } };
+function markUsed(key, gone = false) { const u = usedTimes(); if (gone) delete u[key]; else u[key] = Date.now(); ls.set(USED, JSON.stringify(u)); }
 
-async function keep(key, blob, meta) {
-  if (!canKeep()) return;
+async function keep(key, blob) {
+  if (typeof caches === 'undefined') return;
   try {
     const c = await caches.open(KEPT);
-    await c.put(key, new Response(blob, { headers: { 'content-type': 'application/octet-stream', 'x-meta': encodeURIComponent(JSON.stringify({ ...meta, size: blob.size, t: Date.now() })) } }));
+    await c.put(key, new Response(blob, { headers: { 'content-type': 'application/octet-stream', 'x-size': String(blob.size) } }));
+    markUsed(key);
     navigator.storage?.persist?.().catch(() => {});
-  } catch (e) { console.warn('Could not keep the file on this device', e); toast('Not kept on this device (no room): it is shown all the same.'); }
+    await tidyKept(key);
+  } catch (e) { console.warn('Could not keep the file on this device', e); }
+}
+/** Room kept: the files used longest ago go (never the one just kept). */
+async function tidyKept(now) {
+  const c = await caches.open(KEPT), used = usedTimes();
+  const est = await navigator.storage?.estimate?.().catch(() => null);
+  const max = Math.min(KEEP_MAX, est?.quota ? est.quota / 2 : KEEP_MAX);
+  const all = [];
+  for (const req of await c.keys()) {
+    if (req.url.includes('/kept/')) { await c.delete(req); continue; } // (files from this device, kept by an older version)
+    const r = await c.match(req);
+    all.push({ req, size: +(r?.headers.get('x-size') || 0) || (await r.blob()).size, t: used[req.url] || 0 });
+  }
+  all.sort((a, b) => b.t - a.t);
+  let total = 0, k = 0;
+  for (const e of all) {
+    total += e.size; k++;
+    if (e.req.url !== now && (total > max || k > KEEP_FILES)) { await c.delete(e.req); markUsed(e.req.url, true); }
+  }
 }
 
 /** A listed file's bytes: kept on this device, else downloaded (with progress), then kept. */
 async function fetchItem(item) {
   if (typeof caches !== 'undefined') {
     const hit = await caches.open(KEPT).then((c) => c.match(keptKey(item))).catch(() => null); // (this cache only: the pictures are kept under the same keys)
-    if (hit) return hit.blob();
+    if (hit) { markUsed(keptKey(item)); return hit.blob(); }
   }
   loadCtl = new AbortController();
   const get = async (url, headers = {}) => {
@@ -217,7 +238,7 @@ async function fetchItem(item) {
   setLoad(item.name, 'Downloading…', 0);
   const blob = await get(item.url);
   loadCtl = null;
-  await keep(keptKey(item), blob, { name: item.name, from: item.gallery ? 'the gallery' : new URL(item.url).hostname, link: shareLink(item) });
+  await keep(keptKey(item), blob);
   return blob;
 }
 
@@ -231,15 +252,14 @@ function shareLink(item) {
 async function openItem(item) {
   try {
     const blob = await fetchItem(item);
-    await showFile(blob, item.name, { item, link: shareLink(item), kept: keptKey(item) });
+    await showFile(blob, item.name, { item, link: shareLink(item) });
   } catch (e) { setLoad(null); if (e.name !== 'AbortError') report(e); } finally { loadCtl = null; }
 }
 
 async function openLocal(f) {
   if (!VIEWABLE.test(f.name)) { toast('Open a .ply, .splat or .glb file.'); return; }
   try {
-    await keep(keptLocal(f), f, { name: f.name, from: 'this device' });
-    await showFile(f, f.name, { kept: keptLocal(f) });
+    await showFile(f, f.name, {});
     if (shareNext) { shareNext = false; shareCurrent(); }
   } catch (e) { setLoad(null); report(e); }
 }
@@ -298,14 +318,9 @@ let gal = null, galListing = 0, shareNext = false; // (the gallery's last list: 
 /** Opens in OrthoMapper itself: placed on the map, planned round, flown in the simulator. */
 const inApp = (i) => { const u = new URL('./', location.href); u.searchParams.set('splat', i.url); u.searchParams.set('name', i.name); location.href = u.href; };
 
-async function keptKeys() {
-  if (typeof caches === 'undefined') return new Set();
-  try { return new Set((await (await caches.open(KEPT)).keys()).map((r) => r.url)); } catch { return new Set(); }
-}
-
 function drawGallery() {
   if (!gal) return;
-  const q = $('svGalFind').value.trim().toLowerCase(), admin = !!adminKey(), kept = gal.kept || new Set();
+  const q = $('svGalFind').value.trim().toLowerCase(), admin = !!adminKey();
   const items = gal.items.filter((i) => !q || `${i.title} ${i.name}`.toLowerCase().includes(q));
   $('svGalList').replaceChildren(...items.map((i) => {
     const it = { ...i, gallery: true };
@@ -316,7 +331,6 @@ function drawGallery() {
     } });
     const badges = [];
     if (i.mine) badges.push({ text: 'Yours', cls: 'mine' });
-    if (kept.has(keptKey(it))) badges.push({ text: '✓ Saved', cls: 'kept' });
     return card({ title: i.title || i.name.replace(/\.\w+$/, '').replace(/[_-]+/g, ' '), name: i.name, size: i.size, pic: i.thumb, line: ago(i.t), badges, acts, onOpen: () => openItem(it) });
   }));
   const gn = $('svGalNote');
@@ -335,9 +349,9 @@ async function renderGallery() {
   if (!gal) { gn.textContent = 'Listing…'; $('svGalList').replaceChildren(...Array.from({ length: 4 }, () => Object.assign(document.createElement('li'), { className: 'sv-tile sv-ghost' }))); }
   gn.classList.remove('bad');
   try {
-    const [g, kept] = await Promise.all([listGallery(base), keptKeys()]);
+    const g = await listGallery(base);
     if (my !== galListing) return gal;
-    gal = { ...g, kept };
+    gal = g;
     drawGallery();
     return gal;
   } catch (e) {
@@ -387,8 +401,8 @@ $('svShareNew').addEventListener('click', () => {
 $('svGalRefresh').addEventListener('click', () => renderGallery());
 
 /**
- * Once the file is drawn: its picture for this device's card, and for a gallery upload of this
- * device's with none yet, the gallery's.
+ * Once the file is drawn: for a gallery upload of this device (or any, for the keeper) with no
+ * picture yet, the view as its gallery picture.
  */
 async function afterShown(shown) {
   // (drawn, and nothing more being drawn: the splats in and sorted)
@@ -396,61 +410,8 @@ async function afterShown(shown) {
   await new Promise((r) => setTimeout(r, 500));
   for (let k = 0; k < 40 && current === shown && !settled(); k++) await new Promise((r) => setTimeout(r, 250));
   if (current !== shown || root?.hidden) return;
-  if (shown.kept && typeof caches !== 'undefined') {
-    // (the picture is of this file even if it is closed meanwhile: kept, and its card shown again)
-    const b = await viewPicture(480, 360);
-    if (b) {
-      try { await (await caches.open(PICS)).put(shown.kept, new Response(b, { headers: { 'content-type': 'image/jpeg' } })); } catch { /* no room: no picture */ }
-      if (current !== shown) renderKept();
-    }
-  }
   if (current === shown && shown.item?.gallery && !shown.item.thumb && canChange(shown.item.id)) pictureCurrent(true);
 }
-
-// ---------------- kept on this device ----------------
-let picURLs = [];
-async function renderKept() {
-  const ul = $('svSaved'), info = $('svSavedNote');
-  if (typeof caches === 'undefined') { info.textContent = ''; return; }
-  let entries = [];
-  const pics = await caches.open(PICS).catch(() => null);
-  try {
-    const c = await caches.open(KEPT);
-    for (const req of await c.keys()) {
-      const r = await c.match(req);
-      let m = {};
-      try { m = JSON.parse(decodeURIComponent(r?.headers.get('x-meta') || '')); } catch { /* ignore */ }
-      const p = await pics?.match(req.url).catch(() => null);
-      entries.push({ req, m, pic: p ? URL.createObjectURL(await p.blob()) : '' });
-    }
-  } catch { return; }
-  for (const u of picURLs) URL.revokeObjectURL(u);
-  picURLs = entries.map((e) => e.pic).filter(Boolean);
-  entries.sort((a, b) => (b.m.t || 0) - (a.m.t || 0));
-  ul.replaceChildren(...entries.map(({ req, m, pic }) => card({
-    title: (m.name || 'splats').replace(/\.\w+$/, '').replace(/[_-]+/g, ' '), name: m.name || 'splats', size: m.size || 0, pic,
-    line: [m.from ? `from ${m.from}` : '', ago(m.t)].filter(Boolean).join(' · '),
-    acts: [{ ic: '✕', title: 'Remove from this device', fn: async () => { await (await caches.open(KEPT)).delete(req); await pics?.delete(req.url).catch(() => {}); renderKept(); if (gal) { gal.kept = await keptKeys(); drawGallery(); } } }],
-    onOpen: async () => {
-      try {
-        const r = await (await caches.open(KEPT)).match(req);
-        if (!r) { renderKept(); return; }
-        const blob = await r.blob(), id = /[?&]g=([^&]+)/.exec(m.link || '')?.[1];
-        const it = id && gal?.items.find((i) => i.id === id);
-        await showFile(blob, m.name || 'splats', { link: m.link || null, kept: req.url, ...(it ? { item: { ...it, gallery: true } } : {}) });
-      } catch (e) { setLoad(null); report(e); }
-    },
-  })));
-  const total = entries.reduce((a, e) => a + (e.m.size || 0), 0);
-  info.textContent = entries.length ? `${entries.length} kept, ${sizeText(total)}: they open without downloading, offline too.` : '';
-  $('svForget').hidden = !entries.length;
-}
-$('svForget').addEventListener('click', async () => {
-  if (typeof caches === 'undefined' || !confirm('Forget every file kept on this device? (Shared ones stay in the gallery.)')) return;
-  await caches.delete(KEPT); await caches.delete(PICS);
-  renderKept(); if (gal) { gal.kept = new Set(); drawGallery(); }
-  toast('Kept files forgotten.');
-});
 
 // ---------------- files from this device ----------------
 $('svPick').addEventListener('change', (e) => { const f = e.target.files[0]; e.target.value = ''; if (f) openLocal(f); });
@@ -470,7 +431,9 @@ showKeeper();
 // ---------------- start ----------------
 (async () => {
   try { await mount(); } catch (e) { report(e); }
-  renderKept();
+  // (pictures of kept files, from an older version: no longer used)
+  if (typeof caches !== 'undefined') caches.delete('om-splat-pics').catch(() => {});
+  tidyKept('').catch(() => {});
   const q = new URLSearchParams(location.search);
   // (a shared link opens its file once; the address goes back to the list, so a reload does not
   // download and open it again; 🔗 Link copies a link to the file shown)
