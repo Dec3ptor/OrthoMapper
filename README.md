@@ -948,7 +948,8 @@ It opens splats (.ply, .splat, .glb) from the shared gallery (below), from this 
 file…, or drop one), or from a link to one file (`viewer.html?url=…`). Opened files are kept on the
 device (Cache Storage) and open again without downloading, offline too. **🔗 Link** copies a link
 that opens the file. **Save compact (.splat)** (in Options) writes a copy at 32 bytes a splat, about
-a third of a .ply (the angle-dependent colour is left out).
+a third of a .ply (the angle-dependent colour is left out). It is written y down, as 3D Gaussian
+splatting's own frame, so other splat viewers show it upright, and this one sets it upright again.
 
 ## Shared splat gallery
 

@@ -3,7 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { parseSource, sourceText, intoFolder, pagesSource, listSource, lfsPointer, sizeText } from '../js/splatsources.js';
-import { writeDotSplat, readDotSplat, readSplatFile } from '../js/splatfile.js';
+import { writeDotSplat, readDotSplat, readSplatFile, transformSplats, upRotation, guessUp, uprightSplats } from '../js/splatfile.js';
 import { SF, sigmoid } from '../js/splat.js';
 
 test('sources: GitHub short form, page addresses and files', () => {
@@ -125,8 +125,10 @@ test('compact .splat: written and read back (32 bytes a splat, most visible firs
   }
   const blob = writeDotSplat(S, n), buf = await blob.arrayBuffer();
   assert.equal(buf.byteLength, 32 * n);
-  const r = readDotSplat(buf);
-  assert.equal(r.n, n);
+  const raw = readDotSplat(buf);
+  assert.equal(raw.n, n);
+  // (written y down, as 3D Gaussian splatting's frame; turned back here: z up)
+  const r = { n, S: transformSplats(raw.S, n, null, upRotation(1, -1)).S };
   // (each splat found again, by its middle, with its size, colour, opacity and turn)
   const byPos = new Map();
   for (let i = 0; i < n; i++) byPos.set([0, 1, 2].map((a) => S[SF * i + a].toFixed(4)).join(), i);
@@ -145,4 +147,30 @@ test('compact .splat: written and read back (32 bytes a splat, most visible firs
   }
   // (and as a file: by its name)
   assert.equal(readSplatFile(buf, 'site.splat').n, n);
+});
+
+test('a compact copy of a sloping site opens the right way up', async () => {
+  // a site on a slope, z up: ground rising 12 m across it, roofs and trees 3 to 8 m above it, so
+  // the heights are spread evenly (the ground does not show as the low end)
+  let seed = 3;
+  const rnd = () => ((seed = (seed * 16807) % 2147483647) / 2147483647);
+  const n = 6000, S = new Float32Array(SF * n);
+  for (let i = 0; i < n; i++) {
+    const o = SF * i, x = rnd() * 60 - 30, y = rnd() * 60 - 30, ground = (y / 30) * 6;
+    S[o] = x; S[o + 1] = y; S[o + 2] = ground + (i % 2 ? 3 + rnd() * 5 : 0);
+    S[o + 3] = 3; S[o + 4] = S[o + 5] = S[o + 6] = Math.log(0.2); S[o + 8] = 1; S[o + 12] = 0.5;
+  }
+  const raw = readSplatFile(await writeDotSplat(S, n).arrayBuffer(), 'site.splat');
+  assert.deepEqual(guessUp(raw.S, raw.n), upRotation(1, -1), 'y down: the way it was written');
+  const u = uprightSplats(raw);
+  // (the roofs above the ground again: off the slope's line, the ground is the low end, all at one height)
+  let sy = 0, sz = 0, syy = 0, syz = 0;
+  for (let i = 0; i < n; i++) { const y = u.S[SF * i + 1], z = u.S[SF * i + 2]; sy += y; sz += z; syy += y * y; syz += y * z; }
+  const a = (n * syz - sy * sz) / (n * syy - sy * sy), b = (sz - a * sy) / n;
+  const res = [...Array(n).keys()].map((i) => u.S[SF * i + 2] - (a * u.S[SF * i + 1] + b)).sort((p, q) => p - q);
+  assert.ok(res[Math.floor(0.45 * n)] - res[Math.floor(0.05 * n)] < 0.5, 'the ground lowest');
+  assert.ok(res[Math.floor(0.95 * n)] - res[Math.floor(0.55 * n)] > 2, 'the roofs above it');
+  // the same site written by an older version (z up) is taken as z up, not upside down
+  const zUp = new Float32Array(S);
+  assert.deepEqual(guessUp(zUp, n), [1, 0, 0, 0, 1, 0, 0, 0, 1]);
 });

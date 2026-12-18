@@ -57,7 +57,7 @@ async function mountViewer() {
   el.querySelector('#v3Share')?.remove(); // (here: Share at the top)
   const savePly = el.querySelector('#v3SavePly');
   savePly.textContent = 'Save compact (.splat)';
-  savePly.title = 'A copy about a third of the size (32 bytes a splat; without the angle-dependent colour): small enough to upload to GitHub in the browser';
+  savePly.title = 'A copy about a third of the size (32 bytes a splat; without the angle-dependent colour), in the .splat form other splat viewers open';
   viewer = initViewer3d({
     els: { root: el }, getProject: () => project, fmt, report,
     detail: { get: () => 'medium', set() {} }, method: { get: () => 'auto', set() {} },

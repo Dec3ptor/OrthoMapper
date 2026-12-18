@@ -199,7 +199,12 @@ export function readDotSplat(buf) {
  * third of a .ply's size (the angle-dependent colour and the place on the Earth are left out).
  * Most visible first (opacity × size), as other viewers expect. Returns a Blob.
  */
+/** The compact .splat's frame from this app's (rows, 9): x east, y down, z north. */
+export const DOT_SPLAT_FRAME = [1, 0, 0, 0, 0, -1, 0, 1, 0];
 export function writeDotSplat(S, n) {
+  // (written y down, as 3D Gaussian splatting's frame: other viewers show it upright; read again, it
+  // is set upright by guessUp)
+  const qr = quatOf(DOT_SPLAT_FRAME);
   const order = new Uint32Array(n), w = new Float32Array(n);
   for (let i = 0; i < n; i++) { const o = SF * i; order[i] = i; w[i] = sigmoid(S[o + 3]) * Math.exp(S[o + 4] + S[o + 5] + S[o + 6]); }
   order.sort((a, b) => w[b] - w[a]);
@@ -207,10 +212,11 @@ export function writeDotSplat(S, n) {
   const b8 = (v) => Math.max(0, Math.min(255, Math.round(v)));
   for (let k = 0; k < n; k++) {
     const o = SF * order[k], p = 32 * k;
-    for (let a = 0; a < 3; a++) { dv.setFloat32(p + 4 * a, S[o + a], true); dv.setFloat32(p + 12 + 4 * a, Math.exp(S[o + 4 + a]), true); u8[p + 24 + a] = b8(S[o + 12 + a] * 255); }
+    dv.setFloat32(p, S[o], true); dv.setFloat32(p + 4, -S[o + 2], true); dv.setFloat32(p + 8, S[o + 1], true);
+    for (let a = 0; a < 3; a++) { dv.setFloat32(p + 12 + 4 * a, Math.exp(S[o + 4 + a]), true); u8[p + 24 + a] = b8(S[o + 12 + a] * 255); }
     u8[p + 27] = b8(sigmoid(S[o + 3]) * 255);
-    const L = Math.hypot(S[o + 8], S[o + 9], S[o + 10], S[o + 11]) || 1;
-    for (let a = 0; a < 4; a++) u8[p + 28 + a] = b8((S[o + 8 + a] / L) * 128 + 128);
+    const q = qmul(qr, [S[o + 8], S[o + 9], S[o + 10], S[o + 11]]), L = Math.hypot(...q) || 1, sg = q[0] < 0 ? -1 : 1;
+    for (let a = 0; a < 4; a++) u8[p + 28 + a] = b8((sg * q[a] / L) * 128 + 128);
   }
   return new Blob([buf], { type: 'application/octet-stream' });
 }
@@ -267,9 +273,14 @@ function quant(a, t) { const s = Float32Array.from(a).sort(); return s.length ? 
 export function guessUp(S, n) {
   const step = Math.max(1, Math.floor(n / 50000)), xs = [[], [], []];
   for (let i = 0; i < n; i += step) for (let a = 0; a < 3; a++) xs[a].push(S[SF * i + a]);
-  const st = xs.map((v) => { const lo = quant(v, 0.05), md = quant(v, 0.5), hi = quant(v, 0.95); return { range: hi - lo, up: md - lo < hi - md ? 1 : -1 }; });
-  const a = st.reduce((b, s, i) => (s.range < st[b].range ? i : b), 0), sgn = st[a].up;
-  return upRotation(a, sgn);
+  const st = xs.map((v) => { const lo = quant(v, 0.05), md = quant(v, 0.5), hi = quant(v, 0.95); return { range: hi - lo, below: md - lo, above: hi - md }; });
+  const a = st.reduce((b, s, i) => (s.range < st[b].range ? i : b), 0), { below, above } = st[a];
+  // most of it near one end: that end is the ground. Else (a sloping site, roofs and trees as high
+  // as the ground is low) the usual way: z up (this app, drone mapping tools), y down (3D Gaussian
+  // splatting's COLMAP frame, and so most .splat and .ply files).
+  const k = (above + 1e-9) / (below + 1e-9), clear = k > 2 ? 1 : k < 0.5 ? -1 : 0;
+  const usual = a === 2 ? 1 : a === 1 ? -1 : 0;
+  return upRotation(a, clear || usual || (below < above ? 1 : -1));
 }
 /** The rotation (rows, 9) taking axis a (0 x, 1 y, 2 z) with sign s to +z, the others kept right-handed. */
 export function upRotation(a, s) {
