@@ -781,16 +781,17 @@ const gauss = (rnd) => Math.sqrt(-2 * Math.log(1 - rnd())) * Math.cos(2 * Math.P
  * write (Float32Array, 3 per splat; the splats' own when null); turn: angle (radians, about z) and k:
  * scale from the splats' frame to the file's.
  */
-export function writeSplatPLY(S, n, { P = null, turn = 0, k = 1, comments = [], H = null } = {}) {
+export function writeSplatPLY(S, n, { P = null, position = null, turn = 0, k = 1, comments = [], H = null } = {}) {
   const names = ['x', 'y', 'z', 'nx', 'ny', 'nz', 'f_dc_0', 'f_dc_1', 'f_dc_2', ...(H ? Array.from({ length: 9 }, (_, j) => `f_rest_${j}`) : []), 'opacity', 'scale_0', 'scale_1', 'scale_2', 'rot_0', 'rot_1', 'rot_2', 'rot_3'];
   const head = ['ply', 'format binary_little_endian 1.0', ...comments.map((c) => 'comment ' + c.replace(/[\r\n]/g, ' ')), `element vertex ${n}`,
     ...names.map((p) => `property float ${p}`), 'end_header', ''].join('\n');
-  const np = names.length, hb = new TextEncoder().encode(head), out = new Float32Array(np * n);
+  const np = names.length, hb = new TextEncoder().encode(head), block = Math.min(n, 8192), out = new Float32Array(np * block), parts = [hb];
   const cw = Math.cos(turn / 2), sw = Math.sin(turn / 2), lk = Math.log(k), Ht = H && turn ? turnSH(H, n, turn) : H;
   const body = H ? new Float32Array(17) : out;
   for (let i = 0; i < n; i++) {
-    const o = i * SF, b = H ? 0 : 17 * i;
-    body[b] = P ? P[3 * i] : S[o]; body[b + 1] = P ? P[3 * i + 1] : S[o + 1]; body[b + 2] = P ? P[3 * i + 2] : S[o + 2];
+    const o = i * SF, row = i % block, b = H ? 0 : 17 * row;
+    if (position) position(i, body, b);
+    else { body[b] = P ? P[3 * i] : S[o]; body[b + 1] = P ? P[3 * i + 1] : S[o + 1]; body[b + 2] = P ? P[3 * i + 2] : S[o + 2]; }
     body[b + 6] = (S[o + 12] - 0.5) / SH0; body[b + 7] = (S[o + 13] - 0.5) / SH0; body[b + 8] = (S[o + 14] - 0.5) / SH0;
     body[b + 9] = S[o + 3];
     body[b + 10] = S[o + 4] + lk; body[b + 11] = S[o + 5] + lk; body[b + 12] = S[o + 6] + lk;
@@ -798,12 +799,14 @@ export function writeSplatPLY(S, n, { P = null, turn = 0, k = 1, comments = [], 
     const w = S[o + 8], x = S[o + 9], y = S[o + 10], z = S[o + 11];
     body[b + 13] = cw * w - sw * z; body[b + 14] = cw * x - sw * y; body[b + 15] = cw * y + sw * x; body[b + 16] = cw * z + sw * w;
     if (H) {
-      const q = np * i;
+      const q = np * row;
       out.set(body.subarray(0, 9), q); out.set(body.subarray(9, 17), q + 18);
       for (let ch = 0; ch < 3; ch++) for (let j = 0; j < 3; j++) out[q + 9 + 3 * ch + j] = Ht[HF * i + 4 * j + ch];
     }
+    // Snapshot a bounded block, then reuse the same array for the next rows.
+    if (row + 1 === block || i + 1 === n) parts.push(new Blob([out.subarray(0, np * (row + 1))]));
   }
-  return new Blob([hb, out.buffer], { type: 'application/octet-stream' });
+  return new Blob(parts, { type: 'application/octet-stream' });
 }
 
 /** The angle term's mean directions baked in (in place): each colour less Σ_k h_k Ȳ_k, Ȳ then 0. */

@@ -369,3 +369,19 @@ test('shorten along the line of sight: needles seen end on shortened, the photos
   const round = []; for (let k = 0; k < 6; k++) { const a = k, C = [10 * Math.cos(a), 10 * Math.sin(a), 6]; const z = C.map((c) => -c / Math.hypot(...C)); let x = [z[1], -z[0], 0]; x = x.map((c) => c / Math.hypot(z[1], z[0])); round.push({ f: 500, cx: 250, cy: 200, w: 500, h: 400, R: [...x, z[1] * x[2] - z[2] * x[1], z[2] * x[0] - z[0] * x[2], z[0] * x[1] - z[1] * x[0], ...z], C }); }
   assert.equal(shortenSplats(one([0.02, 0.02, 1]), 1, round).shortened, 0, 'seen from the side, its length is kept');
 });
+
+test('chunked PLY retains positions and colour coefficients across block boundaries',async()=>{
+  const n=16401,S=new Float32Array(SF*n),H=new Float32Array(HF*n);
+  for(let i=0;i<n;i++){S[SF*i+3]=i;H[HF*i]=i+1;}
+  const position=(i,b,k)=>{b[k]=i+2;b[k+1]=i+3;b[k+2]=-i;};
+  for(const coeffs of [null,H]){
+    const file=writeSplatPLY(S,n,{position,H:coeffs});
+    const result=readSplatPLY(await file.arrayBuffer());
+    assert.equal(result.n,n);
+    for(let i=0;i<n;i++){
+      assert.equal(result.S[i*SF],i+2);
+      assert.equal(result.S[i*SF+3],i);
+      if(coeffs)assert.equal(result.H[i*HF],i+1);
+    }
+  }
+});

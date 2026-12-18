@@ -420,12 +420,16 @@ export function splatModel(project, quality = 'standard', onProgress = () => {},
   run.p = before.then(() => trainModel(project, quality, (what, f, preview) => { for (const fn of run.listeners) fn(what, f, preview); })).then((res) => {
     if ((project.scan || project.recon) === run.r) {
       ((project.cache3d ||= {}).splats ||= {})[key] = { r: run.r, res, cap, short };
-      if (key === 'adaptive' && project.backupSplats) return project.backupSplats(res).then(() => res);
     }
     return res;
   });
   (project.cache3d ||= {}).splatRun = run;
-  run.p.then(() => { run.done = true; }, () => { run.done = true; if (project.cache3d?.splatRun === run) project.cache3d.splatRun = null; });
+  const release = () => {
+    run.done = true;
+    run.listeners.clear();
+    if (project.cache3d?.splatRun === run) project.cache3d.splatRun = null;
+  };
+  run.p.then(release, release);
   return run.p;
 }
 
@@ -492,7 +496,7 @@ async function trainModel(project, quality, onProgress) {
   const awake = stayAwake();
   let res;
   try {
-    res = await project.pool.run('splat', { previewLimit: project.liveSplatPreview === true ? (small ? 32768 : 98304) : 0, views, pts: init, init, side, steps, maxN, extent, box, budget, adaptive: !!Q.adaptive, surface: !!Q.surface, prune: !!Q.prune, errGrow: !!Q.errGrow, depth: project.splatDepth ?? (scan && Q.adaptive ? 0.25 : Q.depth ?? 0), sh: !!(project.splatSH ?? Q.sh), crop: project.splatCrop !== false, shorten: project.splatShorten === true ? SHORTEN : project.splatShorten || null }, [], (p) => {
+    res = await project.pool.run('splat', { decodedBudget: small ? Math.min(budget, 64 * MB) : budget, previewLimit: project.liveSplatPreview === true ? (small ? 32768 : 98304) : 0, views, pts: init, init, side, steps, maxN, extent, box, budget, adaptive: !!Q.adaptive, surface: !!Q.surface, prune: !!Q.prune, errGrow: !!Q.errGrow, depth: project.splatDepth ?? (scan && Q.adaptive ? 0.25 : Q.depth ?? 0), sh: !!(project.splatSH ?? Q.sh), crop: project.splatCrop !== false, shorten: project.splatShorten === true ? SHORTEN : project.splatShorten || null }, [], (p) => {
       const label = `Training the Gaussian splats (${Q.label.toLowerCase()})`;
       if (typeof p === 'number') onProgress(label, p);
       else if (p?.preview) onProgress(label, p.f, p.preview);

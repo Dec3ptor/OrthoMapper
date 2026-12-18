@@ -1,5 +1,4 @@
-// Keep the last completed mobile Adaptive run, independently of the project ZIP.
-// A single IndexedDB transaction preserves the previous copy if the write fails.
+// Read or remove backups made by the earlier automatic backup release.
 import { SF, HF } from './splat.js';
 
 export async function projectKey(p) {
@@ -32,21 +31,6 @@ async function access(mode, start) {
 
 export const recoveryInfo = () => access('readonly', store => store.get('info'));
 export const clearRecovery = () => access('readwrite', store => store.clear());
-
-export async function backupSplats(p, res) {
-  const { S, H, n, loss } = res;
-  const info = { key: await projectKey(p), frame: p.ds?.frame, n, loss, saved: Date.now(), sh: !!H };
-  // IndexedDB copies the entire underlying buffer of a subarray. Keep only
-  // the active records, without the GPU trainer's unused capacity.
-  const active = (v, length) => v.buffer.byteLength === length*4 ? v : v.slice(0,length);
-  await access('readwrite', store => {
-    store.clear();
-    store.put(info, 'info');
-    store.put(active(S, n*SF), 'S');
-    if (H) store.put(active(H, n*HF), 'H');
-  });
-  return info;
-}
 
 export async function readRecovery() {
   const { info, S, H } = await access('readonly', store => {

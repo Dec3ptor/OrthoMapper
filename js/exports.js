@@ -385,13 +385,12 @@ export async function exportSplats(project, { quality = 'standard' } = {}, onPro
   // the grid's turn and scale here (a metre east in the frame, in the grid)
   f(mx + 1, my, 0, o);
   const turn = Math.atan2(o[1] - n0, o[0] - e0), k = Math.hypot(o[0] - e0, o[1] - n0);
-  const P = new Float32Array(3 * n);
-  for (let i = 0; i < n; i++) {
+  const position = (i, body, b) => {
     f(S[i * SF], S[i * SF + 1], S[i * SF + 2], o);
-    P[3 * i] = o[0] - E0; P[3 * i + 1] = o[1] - N0; P[3 * i + 2] = o[2];
-  }
+    body[b] = o[0] - E0; body[b + 1] = o[1] - N0; body[b + 2] = o[2];
+  };
   const notes = coordNotes(zone, south, abs, [E0, N0]);
-  const blob = writeSplatPLY(S, n, { P, turn, k, H: H || null, comments: ['Gaussian splats from OrthoMapper', ...notes, 'axes: x east, y north, z up'] });
+  const blob = writeSplatPLY(S, n, { position, turn, k, H: H || null, comments: ['Gaussian splats from OrthoMapper', ...notes, 'axes: x east, y north, z up'] });
   download(blob, `${baseName(project)}_gaussian_splats_utm${zone}${south ? 'S' : 'N'}.ply`);
   return { n, size: blob.size, zone, south, epsg, offset: [E0, N0], abs };
 }

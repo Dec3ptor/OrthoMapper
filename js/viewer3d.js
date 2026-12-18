@@ -638,6 +638,7 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
     if (!model) return;
     const m = model.mesh, P = model.points, Z = view.show === 'splats' ? G?.splats : null;
     liveToggle.disabled = making?.what === 'splats';
+    $('v3SavePly').hidden = !Z || !!making;
     $('v3Rebuild').hidden = Z?.skey !== 'adaptive' || !!getProject().splatFile || !!making;
     $('surfaceViews').hidden = !Z?.surface;
     let what;
@@ -1029,6 +1030,11 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
   $('v3Reset').addEventListener('click', reset);
   $('v3Compass').addEventListener('click', () => { view.yaw = 0; draw(); });
   $('v3Download').addEventListener('click', () => onDownload((t) => setStatus(t), view.show));
+  $('v3SavePly').addEventListener('click', () => {
+    if (!G?.splats || making || view.show !== 'splats') return;
+    showOpts(false);
+    onDownload(setStatus, 'splats');
+  });
   $('v3Save')?.addEventListener('click', () => onSave?.((t) => setStatus(t)));
   $('v3Close').addEventListener('click', () => close());
 

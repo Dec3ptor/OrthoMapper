@@ -97,7 +97,7 @@ async function depth3d({ ref, nbs, halve = 0, dmin, dmax, zlo, zhi, minScore, ma
  * Gaussian splats (splat.js, gpusplat.js): each photo scaled to at most `side` pixels, undistorted
  * and masked to where the points are, the first splats from the points, then training on the GPU.
  */
-async function splat({ previewLimit = 0, views, pts, init, side, steps, maxN, extent, box, budget = Infinity, adaptive = false, surface = false, prune = false, errGrow = false, depth = 0, sh = false, crop = true, shorten = null }, progress) {
+async function splat({ previewLimit = 0, views, pts, init, side, steps, maxN, extent, box, budget = Infinity, decodedBudget = budget, adaptive = false, surface = false, prune = false, errGrow = false, depth = 0, sh = false, crop = true, shorten = null }, progress) {
   // the photos as they are while all fit the budget; else each kept as a JPEG and its mask, made
   // whole when its turn comes (the last ones used kept, up to the budget)
   // (each photo cropped to the area's window, splat.js cropWindow, then scaled to the size: the
@@ -130,7 +130,7 @@ async function splat({ previewLimit = 0, views, pts, init, side, steps, maxN, ex
     if (!c) return scaleIntrinsics(v.K, Math.min(1, side / Math.max(v.K.w, v.K.h)));
     return scaleIntrinsics({ ...v.K, w: c.cw, h: c.ch, cx: v.K.cx - c.sx, cy: v.K.cy - c.sy }, Math.min(1, side / Math.max(c.cw, c.ch)));
   });
-  const store = Ks.reduce((a, K) => a + K.w * K.h * 4, 0) > budget ? new PhotoStore(budget) : null;
+  const store = Ks.reduce((a, K) => a + K.w * K.h * 4, 0) > budget ? new PhotoStore(decodedBudget) : null;
   // (three photos decoded at a time where memory allows: a drone photo takes a while to decode)
   const t0 = performance.now();
   let ready = 0;

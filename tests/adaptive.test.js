@@ -66,6 +66,8 @@ test('adaptive phone scan uses depth, keeps its own cache and respects manual de
   await splatModel(p,'adaptive');
   assert.ok(args.adaptive && args.depth>0 && args.errGrow);
   assert.equal(args.previewLimit,0);
+  assert.equal(args.decodedBudget,64*1024*1024);
+  assert.equal(p.cache3d.splatRun,null);
   p.liveSplatPreview=true;
   await splatModel(p,'adaptive',undefined,true);
   assert.equal(args.previewLimit,32768);
