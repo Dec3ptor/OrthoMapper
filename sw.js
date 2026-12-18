@@ -1,5 +1,5 @@
 // Offline app shell: cache-first for the app's own files; map tiles and everything else go to the network.
-const CACHE = 'orthomapper-v90-gallery-cards';
+const CACHE = 'orthomapper-v91-kept-fix';
 const SHELL = [
   './', 'index.html', 'viewer.html', 'css/app.css', 'css/viewer.css', 'js/splatviewer.js', 'js/splatsources.js', 'js/gallery.js', 'manifest.webmanifest', 'icons/icon.svg', 'icons/icon-192.png',
   'vendor/leaflet/leaflet.js', 'vendor/leaflet/leaflet.css',
@@ -22,5 +22,5 @@ self.addEventListener('fetch', (e) => {
   e.respondWith(fetch(req).then((r) => {
     if (r.ok) { const copy = r.clone(); caches.open(CACHE).then((c) => c.put(e.request, copy)); }
     return r;
-  }).catch(() => caches.match(e.request, { ignoreSearch: true })));
+  }).catch(() => caches.open(CACHE).then((c) => c.match(e.request, { ignoreSearch: true }))));
 });

@@ -195,7 +195,7 @@ async function keep(key, blob, meta) {
 /** A listed file's bytes: kept on this device, else downloaded (with progress), then kept. */
 async function fetchItem(item) {
   if (typeof caches !== 'undefined') {
-    const hit = await caches.match(keptKey(item)).catch(() => null);
+    const hit = await caches.open(KEPT).then((c) => c.match(keptKey(item))).catch(() => null); // (this cache only: the pictures are kept under the same keys)
     if (hit) return hit.blob();
   }
   loadCtl = new AbortController();
@@ -433,7 +433,7 @@ async function renderKept() {
     acts: [{ ic: '✕', title: 'Remove from this device', fn: async () => { await (await caches.open(KEPT)).delete(req); await pics?.delete(req.url).catch(() => {}); renderKept(); if (gal) { gal.kept = await keptKeys(); drawGallery(); } } }],
     onOpen: async () => {
       try {
-        const r = await caches.match(req);
+        const r = await (await caches.open(KEPT)).match(req);
         if (!r) { renderKept(); return; }
         const blob = await r.blob(), id = /[?&]g=([^&]+)/.exec(m.link || '')?.[1];
         const it = id && gal?.items.find((i) => i.id === id);
