@@ -4,7 +4,7 @@
 // splat file it opened. Nothing is placed on a map here: a file is shown upright, as it is.
 import { initViewer3d } from './viewer3d.js';
 import { read3DFile, uprightSplats, uprightMesh, splatCloud, meshTopView, surfaceOfTop, writeDotSplat } from './splatfile.js';
-import { parseSource, sourceText, intoFolder, pagesSource, listSource, lfsPointer, sizeText, VIEWABLE } from './splatsources.js';
+import { parseSource, sourceText, intoFolder, listSource, lfsPointer, sizeText, VIEWABLE } from './splatsources.js';
 import { galleryURL, setGalleryURL, adminKey, setAdminKey, listGallery, deleteGallery, shareDialog } from './gallery.js';
 
 const $ = (id) => document.getElementById(id);
@@ -436,7 +436,9 @@ $('svToken').addEventListener('change', (e) => { ls.set(KEY.token, e.target.valu
   }
   const direct = q.get('url') && parseSource(q.get('url'));
   if (direct?.kind === 'file') { await list(direct); return; }
-  const s = parseSource(q.get('src') || '') || parseSource(ls.get(KEY.src) || '') || pagesSource(location);
+  // (your own folder: only one asked for, in the link or used here before; else folded away)
+  const s = parseSource(q.get('src') || '') || parseSource(ls.get(KEY.src) || '');
+  if (s) $('svOwn').open = true;
   if (!s) { note('Type where your splats are, or open a file from this device.'); return; }
   const items = await list(s, { quiet: !q.get('src') && !ls.get(KEY.src) });
   const want = q.get('open');

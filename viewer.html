@@ -26,8 +26,8 @@
     <ul id="svGalList" class="sv-files" aria-label="Shared splats"></ul>
   </section>
 
-  <section class="card sv-card" aria-labelledby="svSrcTitle">
-    <h2 id="svSrcTitle">Your splats online</h2>
+  <details class="card sv-card" id="svOwn">
+    <summary><b id="svSrcTitle">Your own folder</b> <span class="small muted">GitHub, Hugging Face or a link</span></summary>
     <form id="svSrcForm" class="sv-src">
       <input id="svSrc" type="text" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false" list="svSrcList" aria-label="Where your splats are"
         placeholder="owner/repo/folder, or a GitHub or Hugging Face folder's address">
@@ -38,7 +38,7 @@
     <nav id="svCrumbs" class="sv-crumbs" aria-label="Folder"></nav>
     <p id="svNote" class="small sv-note" role="status" aria-live="polite"></p>
     <ul id="svFiles" class="sv-files" aria-label="Files"></ul>
-  </section>
+  </details>
 
   <section class="card sv-card" aria-labelledby="svLocalTitle">
     <h2 id="svLocalTitle">On this device</h2>
