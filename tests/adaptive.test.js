@@ -73,3 +73,14 @@ test('adaptive phone scan uses depth, keeps its own cache and respects manual de
   assert.equal(args.depth,0);
   assert.ok(splatMade(p,'adaptive',false) && splatMade(p,'adaptive',true));
 });
+
+test('rebuild bypasses a saved result but failure keeps it available', async()=>{
+  const cloud={n:1,xyz:new Float32Array(3),rgb:new Uint8Array(3),spacing:.1};
+  let calls=0;
+  const project={mobile:true,scan:{cloud,views:[{C:[0,0,1]}]},gpuStatus:async()=>({ok:true}),
+    pool:{run:async()=>{if(++calls===2) throw Error('cancelled');return {loss:0,n:calls};}}};
+  const first=await splatModel(project,'adaptive');
+  await assert.rejects(splatModel(project,'adaptive',undefined,true),/cancelled/);
+  assert.equal(await splatModel(project,'adaptive'),first);
+  assert.equal((await splatModel(project,'adaptive',undefined,true)).n,3);
+});

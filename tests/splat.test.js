@@ -314,6 +314,11 @@ test('crop to the area: the window round the points, with a margin; the whole ph
   xyz.push(60, 40, 100); // (a stray far off: left out)
   const pts = { xyz: Float32Array.from(xyz), n: xyz.length / 3 }, c = cropWindow(K, R, C, pts);
   assert.ok(c, 'cropped');
+  const zoom = cropWindow(K, R, C, pts, {detailSide: 400});
+  assert.ok(zoom.cw < c.cw && zoom.ch < c.ch && zoom.cw >= 400);
+  assert.ok(zoom.sx >= c.sx && zoom.sx+zoom.cw <= c.sx+c.cw);
+  assert.ok(zoom.sy >= c.sy && zoom.sy+zoom.ch <= c.sy+c.ch);
+  assert.equal(cropWindow(K,R,C,pts,{detailSide:1440}),null);
   const m = 0.05 * 4000;
   assert.ok(Math.abs(c.sx - (2098.5 - m)) < 4 && Math.abs(c.sy - (1499.5 - m)) < 4, `start ${c.sx}, ${c.sy}`);
   assert.ok(Math.abs(c.sx + c.cw - (2398.5 + m)) < 4 && Math.abs(c.sy + c.ch - (1679.5 + m)) < 4, `end ${c.sx + c.cw}, ${c.sy + c.ch}`);

@@ -1,4 +1,4 @@
-// Experimental local surface constraints for the splat worker. Coordinates are
+// Local surface constraints for the splat worker. Coordinates are
 // metres in the reconstruction frame. Unknown depth is never evidence of air.
 import { SF, eigSym3, quatFromZ, quatRot, sigmoid, logit, depthPriors } from './splat.js';
 
@@ -55,14 +55,14 @@ export function surfaceGuide(cloud, cameras) {
   const planeAt=planes(cloud.xyz,cloud.n,step);
   const cams=Array.from({length:Math.min(20,cameras.length)},(_,i)=>
     cameras[Math.round(i*(cameras.length-1)/Math.max(1,Math.min(20,cameras.length)-1))]);
-  const grids=depthPriors(cloud.xyz,cloud.n,cams,{B:12,min:5,spacing});
+  const grids=depthPriors(cloud.xyz,cloud.n,cams,{B:8,min:5,spacing,flat:0.8});
   // Sparse clouds often have too few points per small block. For those
   // views try a coarser grid, still requiring the same planarity tests.
   const coverage = g => g.d.reduce((n,v)=>n+(v>0),0)/g.d.length;
   const sparse = [];
   grids.forEach((g,i)=>{ if (coverage(g)<0.12) sparse.push(i); });
   if (sparse.length) {
-    const coarse=depthPriors(cloud.xyz,cloud.n,sparse.map(i=>cams[i]),{B:24,min:5,spacing});
+    const coarse=depthPriors(cloud.xyz,cloud.n,sparse.map(i=>cams[i]),{B:16,min:5,spacing,flat:0.8});
     sparse.forEach((i,j)=>{ if (coverage(coarse[j])>coverage(grids[i])) grids[i]=coarse[j]; });
   }
   const evidence={};
@@ -99,7 +99,7 @@ export function surfaceGuide(cloud, cameras) {
   const distance=(p,x,y,z)=>(x-p.x)*p.nx+(y-p.y)*p.ny+(z-p.z)*p.nz;
   function refine(S,n,mean,A) {
     const drop=new Uint8Array(n);
-    let removed=0, flattened=0;
+    let removed=0, flattened=0, clipped=0;
     for (let i=0;i<n;i++) {
       const o=i*SF,x=S[o],y=S[o+1],z=S[o+2];
       const p=planeAt(x,y,z), e=observe(x,y,z);
@@ -109,8 +109,34 @@ export function surfaceGuide(cloud, cameras) {
         drop[i]=1; removed++; mean[i]=0; continue;
       }
       // Give well-observed residuals priority for the recycled slots.
-      mean[i]*=e.free?0:0.5+e.score/255;
-      if (!near || !e.score || e.air) continue;
+      mean[i]*=e.free?0:1+0.4*e.score/255;
+      // observe reuses its result. Preserve the centre before testing the ends.
+      const {score,air}=e;
+      const axisMax=S[o+4]>S[o+5]?0:1;
+      const j=S[o+6]>S[o+4+axisMax]?2:axisMax;
+      const radius=Math.exp(S[o+4+j]);
+      if (score && !air && radius>2*spacing) {
+        quatRot(S[o+8],S[o+9],S[o+10],S[o+11],R);
+        const dx=2*radius*R[j],dy=2*radius*R[3+j],dz=2*radius*R[6+j];
+        const plus=observe(x+dx,y+dy,z+dz);
+        const free=plus.free, supported=plus.score>0 && !plus.air;
+        const minus=observe(x-dx,y-dy,z-dz);
+        // Trim one end only with independent free-space votes there and
+        // a measured opposite end. Keep the supported 2-sigma endpoint fixed.
+        const dir=free && minus.score && !minus.air ? -1 : minus.free && supported ? 1 : 0;
+        if (dir) {
+          const trim=Math.min(0.18,spacing/(2*radius));
+          S[o]+=dir*trim*dx; S[o+1]+=dir*trim*dy; S[o+2]+=dir*trim*dz;
+          S[o+4+j]+=Math.log1p(-trim);
+          if (A) {
+            A.fill(0,2*o,2*o+3); A.fill(0,2*o+4,2*o+7);
+            A[2*o+8+j]=A[2*o+12+j]=0;
+          }
+          clipped++;
+          continue;
+        }
+      }
+      if (!near || !score || air) continue;
       quatRot(S[o+8],S[o+9],S[o+10],S[o+11],R);
       let axis=0, alignment=0;
       for (let j=0;j<3;j++) {
@@ -120,7 +146,7 @@ export function surfaceGuide(cloud, cameras) {
       if (alignment<0.93) continue;
       // Pull gently towards the plane and limit thickness along the normal.
       // Preserve tangent detail and let subsequent training correct the fit.
-      const weight=0.35*e.score/255;
+      const weight=0.35*score/255;
       S[o]-=weight*dist*p.nx; S[o+1]-=weight*dist*p.ny; S[o+2]-=weight*dist*p.nz;
       const q=o+4+axis, excess=S[q]-Math.log(0.35*step);
       if (excess>0) {
@@ -129,7 +155,7 @@ export function surfaceGuide(cloud, cameras) {
         flattened++;
       }
     }
-    return {drop,removed,flattened};
+    return {drop,removed,flattened,clipped};
   }
 
   function finish(S,n) {

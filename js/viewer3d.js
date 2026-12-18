@@ -464,11 +464,11 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
    * with make, trained first (minutes: the card shows how far); else not at all (the card offers to
    * make them). Splats shown already stay until the new ones are in.
    */
-  function loadSplats({ make = false } = {}) {
+  function loadSplats({ make = false, rebuild = false } = {}) {
     if (!model || !G) return;
     const project = getProject(), quality = splatQuality.get(), short = splatShorten.get(), key = wantKey();
-    if (G.splats?.skey === key || splatting?.key === key) { updateCard(); return; }
-    const run = splatTraining(project), made = splatMade(project, quality, short);
+    if ((!rebuild && G.splats?.skey === key) || splatting?.key === key) { updateCard(); return; }
+    const run = splatTraining(project), made = !rebuild && splatMade(project, quality, short);
     const running = run && run.quality === quality && run.short === (short ? 1 : 0);
     if (!make && !made && !running) { updateCard(); describe(); return; }
     const g = G, origin = model.origin, job = { key };
@@ -478,7 +478,7 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
       making = { what: 'splats', key, label: splatKeyName(key).toLowerCase(), text: other ? `Waiting for the ${other.toLowerCase()} to finish` : 'Starting', f: 0, t0: performance.now() };
     }
     splatting = job;
-    job.p = splatModel(project, quality, (what, p) => { if (making?.key === key) { making.text = what.replace(/ \(.*\)$/, ''); making.f = p; updateCard(); } })
+    job.p = splatModel(project, quality, (what, p) => { if (making?.key === key) { making.text = what.replace(/ \(.*\)$/, ''); making.f = p; updateCard(); } }, rebuild)
       .then((sp) => {
         if (making?.key === key) making = null;
         // (another kind chosen meanwhile, or a new model: these are kept, shown when chosen)
@@ -589,6 +589,7 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
   function describe() {
     if (!model) return;
     const m = model.mesh, P = model.points, Z = view.show === 'splats' ? G?.splats : null;
+    $('v3Rebuild').hidden = Z?.skey !== 'adaptive' || !!getProject().splatFile || !!making;
     $('surfaceViews').hidden = !Z?.surface;
     let what;
     if (Z && model.scan?.file) what = `${model.scan.name}: ${fmt(Z.n)} splats`;
@@ -925,6 +926,10 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
   optsBtn.addEventListener('click', () => showOpts(opts.hidden));
   canvas.addEventListener('pointerdown', () => showOpts(false));
   // the card's buttons
+  $('v3Rebuild').addEventListener('click', () => {
+    showOpts(false);
+    loadSplats({ make: true, rebuild: true });
+  });
   $('v3MakeGo').addEventListener('click', () => {
     const mode = $('v3Make').dataset.mode;
     if (mode === 'splats') loadSplats({ make: true });

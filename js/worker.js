@@ -103,6 +103,16 @@ async function splat({ views, pts, init, side, steps, maxN, extent, box, budget 
   // (each photo cropped to the area's window, splat.js cropWindow, then scaled to the size: the
   // window's position taken off the principal point, the lens's distortion the same)
   const wins = views.map((v) => (crop ? cropWindow(v.K, v.R, v.C, pts) : null));
+  const originals = views.length;
+  if (adaptive && crop && steps >= 300 && originals >= 4) {
+    views = views.slice();
+    // Spread detail crops across the flight. Never replace an original view.
+    const stride = Math.max(4, Math.ceil(originals / 24));
+    for (let i = Math.floor(stride / 2); i < originals; i += stride) {
+      const v = views[i], win = cropWindow(v.K, v.R, v.C, pts, { detailSide: side });
+      if (win) { views.push(v); wins.push(win); }
+    }
+  }
   const Ks = views.map((v, i) => {
     const c = wins[i];
     if (!c) return scaleIntrinsics(v.K, Math.min(1, side / Math.max(v.K.w, v.K.h)));
@@ -121,24 +131,27 @@ async function splat({ views, pts, init, side, steps, maxN, extent, box, budget 
     bmp.close();
     const rgba = ctx.getImageData(0, 0, w, h).data;
     freeCanvas(c);
-    const view = { cam: { f: K.f, cx: K.cx, cy: K.cy, w, h, R: v.R, C: v.C }, img: prepareView(rgba, w, h, K, v.R, v.C, pts) };
+    const view = { detail: i >= originals, cam: { f: K.f, cx: K.cx, cy: K.cy, w, h, R: v.R, C: v.C }, img: prepareView(rgba, w, h, K, v.R, v.C, pts) };
     if (store) await store.pack(view);
     progress((0.03 * ++ready) / views.length);
     return view;
   });
   const { S, n } = initSplats(init, init.n);
   if (adaptive) adaptFootprints(S, n, init.spacing, init.sampleRatio);
-  const guide3d = surface ? surfaceGuide(init, prepared.map(v => v.cam)) : null;
+  // Duplicate crops are not independent camera votes.
+  const guide3d = (surface || adaptive) && originals >= 3
+    ? surfaceGuide(init, prepared.slice(0, originals).map(v => v.cam)) : null;
   const prep = performance.now() - t0;
   let last = 0;
   freeGPUCaches(); // (what earlier jobs here kept on the GPU)
   // (the depth guide: each photo's targets from the points, depth its weight; splat.js depthGuide)
   const guide = depth > 0 ? depthGuide(init.xyz, init.n, prepared.map((v) => v.cam), { spacing: init.spacing || 0.05, weight: depth }) : null;
   const r = await trainSplats(prepared, S, n, { steps, maxN, extent, box, adaptive, surface: guide3d, prune: prune ? PRUNE : null, errGrow, depth: guide, sh, shorten, onProgress: (f) => { if (f - last >= 0.01 || f === 1) { last = f; progress(0.03 + 0.97 * f); } } });
-  if (guide3d) {
+  if (surface && guide3d) {
     const data = guide3d.finish(r.S, r.n);
     r.surface = { ...data, removed: r.timing.removed || 0, flattened: r.timing.flattened || 0 };
   }
+  r.detailCrops = views.length - originals;
   r.side = Math.max(...Ks.map((K) => Math.max(K.w, K.h)));
   // (how much more detail the crops gave: the photos' pixels a metre against the whole frames scaled)
   const gain = views.map((v, i) => Ks[i].f / (v.K.f * Math.min(1, side / Math.max(v.K.w, v.K.h))));

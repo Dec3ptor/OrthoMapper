@@ -997,7 +997,7 @@ export function lossGrad(img, target, w, h, mask = null, ssim = true) {
  * small part of each photo, the same pixels hold up to several times the detail. Returns { sx, sy,
  * cw, ch } (whole pixels), or null for the whole photo (the points fill most of it, or none fall in).
  */
-export function cropWindow(K, R, C, pts, { keep = 0.7 } = {}) {
+export function cropWindow(K, R, C, pts, { keep = 0.7, detailSide = 0 } = {}) {
   const { f, cx, cy, w, h } = K, step = Math.max(1, Math.floor(pts.n / 50000)), us = [], vs = [];
   for (let i = 0; i < pts.n; i += step) {
     const dx = pts.xyz[3 * i] - C[0], dy = pts.xyz[3 * i + 1] - C[1], dz = pts.xyz[3 * i + 2] - C[2];
@@ -1013,6 +1013,17 @@ export function cropWindow(K, R, C, pts, { keep = 0.7 } = {}) {
   const sx = Math.max(0, Math.floor(q(us, 0.005) - m)), sy = Math.max(0, Math.floor(q(vs, 0.005) - m));
   const ex = Math.min(w, Math.ceil(q(us, 0.995) + m)), ey = Math.min(h, Math.ceil(q(vs, 0.995) + m));
   const cw = ex - sx, ch = ey - sy;
+  // Magnify the median projected part of the subject, keeping the same
+  // pixel budget and enough context for exposure and depth estimation.
+  if (detailSide) {
+    const span = cw * ch > keep * w * h ? Math.max(w, h) : Math.max(cw, ch);
+    if (span < 1.25 * detailSide) return null;
+    const factor = Math.max(detailSide / span, 0.67);
+    const width = Math.min(cw, Math.round(span * factor)), height = Math.min(ch, Math.round(span * factor));
+    if (Math.min(width,height) < 32) return null;
+    return { sx: Math.max(sx,Math.min(ex-width,Math.round(q(us,0.5)-width/2))),
+      sy: Math.max(sy,Math.min(ey-height,Math.round(q(vs,0.5)-height/2))), cw:width, ch:height };
+  }
   return cw * ch > keep * w * h || cw < 32 || ch < 32 ? null : { sx, sy, cw, ch };
 }
 

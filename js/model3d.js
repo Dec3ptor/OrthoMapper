@@ -381,7 +381,7 @@ export const SPLATS = {
   fine: { label: 'Fine', side: 2000, steps: 7000, maxN: 2e6, phone: { side: 1440, steps: 6000, maxN: 5e5 } },
   // Adaptive retains Fast fine's image dimensions and splat budget.
   surface: { label: 'Surface refined', adaptive: true, surface: true, side: 2000, steps: 4200, maxN: 1.5e6, init: 0.6, errGrow: true, phone: { side: 1440, steps: 3600, maxN: 3.75e5 } },
-  adaptive: { label: 'Adaptive', adaptive: true, side: 2000, steps: 4200, maxN: 1.5e6, init: 0.6, errGrow: true, phone: { side: 1440, steps: 3600, maxN: 3.75e5 } },
+  adaptive: { label: 'Adaptive', adaptive: true, depth: 0.12, side: 2000, steps: 4200, maxN: 1.5e6, init: 0.6, errGrow: true, phone: { side: 1440, steps: 3600, maxN: 3.75e5 } },
   fastfine: { label: 'Fast fine', side: 2000, steps: 4900, maxN: 1.5e6, init: 0.6, errGrow: true, phone: { side: 1440, steps: 4200, maxN: 3.75e5 } },
   finest: { label: 'Finest', side: 2800, steps: 12000, maxN: 3.5e6, phone: { side: 1800, steps: 10000, maxN: 8e5 } },
 };
@@ -398,7 +398,7 @@ const PHOTO_BUDGET = { phone: 160 * MB, other: 1024 * MB };
 export const splatKey = (quality, short) => `${quality}${short ? '+short' : ''}`;
 /** Its words: 'Fast fine splats (needles shortened)'. */
 export const splatKeyName = (key) => { const [q, sh] = key.split('+'); return `${SPLATS[q]?.label || q} splats${sh ? ' (needles shortened)' : ''}`; };
-export function splatModel(project, quality = 'standard', onProgress = () => {}) {
+export function splatModel(project, quality = 'standard', onProgress = () => {}, rebuild = false) {
   // (a splat file opened: its own splats, whatever the quality)
   if (project.splatFile?.placed) { const P = project.splatFile.placed; return Promise.resolve({ S: P.S, n: P.n, H: P.H }); }
   if (!SPLATS[quality]) quality = 'standard';
@@ -410,10 +410,10 @@ export function splatModel(project, quality = 'standard', onProgress = () => {})
   const src = project.scan || project.recon;
   const short = project.splatShorten ? 1 : 0, key = splatKey(quality, short), cap = project.photoCap || 0;
   const done = project.cache3d?.splats?.[key];
-  if (done && done.r === src && (done.cap ?? cap) === cap && (done.short ?? short) === short) return Promise.resolve(done.res);
+  if (!rebuild && done && done.r === src && (done.cap ?? cap) === cap && (done.short ?? short) === short) return Promise.resolve(done.res);
   // (one training at a time: a second ask, from the view or a download, waits for the first)
   const c = project.cache3d?.splatRun;
-  if (c && c.r === src && c.quality === quality && c.cap === cap && c.short === short) { c.listeners.add(onProgress); return c.p; }
+  if (c && !c.done && c.r === src && c.quality === quality && c.cap === cap && c.short === short) { c.listeners.add(onProgress); return c.p; }
   const run = { r: src, quality, cap, short, listeners: new Set([onProgress]) };
   // (another quality asked for while one trains: after it, never two at once)
   const before = c?.p ? c.p.catch(() => {}) : Promise.resolve();
@@ -492,6 +492,10 @@ async function trainModel(project, quality, onProgress) {
     res = await project.pool.run('splat', { views, pts: init, init, side, steps, maxN, extent, box, budget, adaptive: !!Q.adaptive, surface: !!Q.surface, prune: !!Q.prune, errGrow: !!Q.errGrow, depth: project.splatDepth ?? (scan && Q.adaptive ? 0.25 : Q.depth ?? 0), sh: !!(project.splatSH ?? Q.sh), crop: project.splatCrop !== false, shorten: project.splatShorten === true ? SHORTEN : project.splatShorten || null }, [], frac((p) => onProgress(`Training the Gaussian splats (${Q.label.toLowerCase()})`, p)), mem);
   } finally { awake(); }
   project.log?.(`Gaussian splats (${Q.label.toLowerCase()}): ${res.n.toLocaleString('en-GB')} from ${ims.length} photos at ${res.side || side} px${res.cropGain > 1.05 ? ` (cropped to the area: ${res.cropGain.toFixed(1)} times the detail of whole photos)` : ''}, ${steps} steps, mean difference ${(res.loss * 100).toFixed(1)}%, in ${((performance.now() - t0) / 1000).toFixed(0)} s${res.note ? ` (${res.note})` : res.backward === 'reduce' ? ' (by the slower way: this GPU refused the quicker one)' : ''}.`);
+  if (quality === 'adaptive' && res.timing) {
+    const t = res.timing;
+    project.log?.(`Adaptive refinement: ${t.clipped || 0} edge trims, ${t.flattened || 0} thickness adjustments, ${t.removed || 0} faint splats removed, ${res.detailCrops || 0} detail crops.`);
+  }
   if (res.surface) {
     const { removed, flattened, fill } = res.surface;
     project.log?.(`Surface refinement: ${removed} weak splats removed, ${flattened} thickness adjustments, ${fill.length / 16} optional gap fills. Confidence estimates use the sampled camera views.`);

@@ -1915,9 +1915,11 @@ export async function trainSplats(views, S0, n0, { steps = 3000, extent = 10, ma
         g.setSplats(saved.S, saved.n, saved.A, saved.H, saved.HA);
         timing.setup += performance.now() - c00;
         let order = [], lossP = null;
+        const baseViews = views.map((_, i) => i).filter(i => !views[i].detail);
+        const allViews = views.map((_, i) => i);
         for (let t = saved.t + 1; t <= steps; t++) {
           at = `step ${t} of ${steps}`;
-          if (!order.length) { order = views.map((_, i) => i); for (let i = order.length - 1; i > 0; i--) { const j = Math.floor(rnd() * (i + 1)); [order[i], order[j]] = [order[j], order[i]]; } }
+          if (!order.length) { order = (t > 0.65 * steps ? allViews : baseViews).slice(); for (let i = order.length - 1; i > 0; i--) { const j = Math.floor(rnd() * (i + 1)); [order[i], order[j]] = [order[j], order[i]]; } }
           // the centre's rate falls a hundredfold over the run
           lr[0] = lr[1] = lr[2] = lr0[0] * 0.01 ** (t / steps);
           const v = order.pop(), next = order.length ? order[order.length - 1] : -1;
@@ -1980,6 +1982,7 @@ export async function trainSplats(views, S0, n0, { steps = 3000, extent = 10, ma
                 const patch = surface.refine(S, n, mean, A);
                 timing.removed = (timing.removed || 0) + patch.removed;
                 timing.flattened = (timing.flattened || 0) + patch.flattened;
+                timing.clipped = (timing.clipped || 0) + (patch.clipped || 0);
                 if (!drop) drop = patch.drop;
                 else for (let i = 0; i < n; i++) drop[i] |= patch.drop[i];
               }

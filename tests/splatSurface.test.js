@@ -45,3 +45,20 @@ test('confidence distinguishes unsupported views and keeps inferred fills separa
   assert.equal(guide.finish(S,n).fill.length,0);
   assert.equal(surfaceGuide(cloud,[cams[0]]).finish(S,n).fill.length,0);
 });
+
+test('trim only the end crossing a measured step and preserve the other endpoint',()=>{
+  const pts=[];
+  for(let i=-75;i<=75;i++) for(let j=-45;j<=45;j++) pts.push(i*.025,j*.025,i>12?3:2);
+  const step={xyz:new Float32Array(pts),n:pts.length/3,spacing:.025};
+  const views=cams.map(c=>({...c,C:[0,c.C[0],0]}));
+  const {S,n}=sample();
+  S[4]=Math.log(.4); S.set([1,0,0,0],8);
+  const original=S.slice();
+  const r=surfaceGuide(step,views).refine(S,n,new Float32Array(n));
+  assert.equal(r.clipped,1);
+  assert.ok(S[0]<0 && S[4]<original[4]);
+  assert.ok(Math.abs(S[0]-2*Math.exp(S[4])+.8)<1e-6);
+  const unknown=surfaceGuide(cloud,[]).refine(original,n,new Float32Array(n));
+  assert.equal(unknown.clipped,0);
+  assert.equal(original[0],0);
+});
