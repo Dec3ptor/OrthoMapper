@@ -114,3 +114,17 @@ test('preview reads bounded, ordered blocks and cannot edit the training buffer'
     if (oldMode === undefined) delete globalThis.GPUMapMode; else globalThis.GPUMapMode=oldMode;
   }
 });
+
+test('initial and checkpoint previews leave the full training state intact', async()=>{
+  const {samplePreview,previewData}=await import('../js/splat.js');
+  const S=new Float32Array(17*SF);
+  for(let i=0;i<17;i++){ S[i*SF]=i; S[i*SF+7]=3; S[i*SF+8]=1; }
+  const before=S.slice();
+  for(const max of [4,17,50]){
+    const sample=samplePreview(S,17,max);
+    const D=previewData(sample,17);
+    assert.equal(D.length,Math.min(max,17)*SF);
+    assert.ok(D.every(Number.isFinite));
+    assert.deepEqual(S,before);
+  }
+});

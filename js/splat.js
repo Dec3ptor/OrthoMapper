@@ -904,6 +904,16 @@ export function splatData(S, n, origin, capacity = n) {
   return D;
 }
 
+// Never transfer or filter the trainer's live array or its recovery checkpoint.
+export function samplePreview(S, n, limit = 98304) {
+  const count = Math.min(limit, n), sample = new Float32Array(count * SF);
+  for (let i = 0; i < count; i++) {
+    const src = Math.floor(i * n / count) * SF;
+    for (let j = 0; j < SF; j++) sample[i * SF + j] = S[src + j];
+  }
+  return sample;
+}
+
 // Preview data is a private GPU snapshot. Only this copy gets coverage
 // compensation for subsampling. Training and exported colours stay untouched.
 export function previewData(S, total) {

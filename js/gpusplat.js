@@ -18,7 +18,7 @@
 // Growing and pruning happen in JavaScript (splat.js densify) every so many steps.
 
 import { gpuDevice, gpuLoss, pipelineChecked, readBack, guarded } from './gpu.js';
-import { SF, SH1, HF, densify, pruneLowest, logit, learningRates, bakeFilter, bakeSH, shortenSplats, SSIM_W, SSIM_WEIGHT } from './splat.js';
+import { samplePreview, SF, SH1, HF, densify, pruneLowest, logit, learningRates, bakeFilter, bakeSH, shortenSplats, SSIM_W, SSIM_WEIGHT } from './splat.js';
 
 const TILE = 16, QPAIRS = 64, BLOCK = 4096, SB = 2048, SLOT = 256;
 
@@ -1914,7 +1914,7 @@ export async function trainSplats(views, S0, n0, { steps = 3000, extent = 10, ma
   // the splats grow, then fading to a quarter by the end (the photos' fine detail last word)
   const depthAt = (t) => (!depth ? 0 : (depth.weight ?? 0.5) * (t <= until ? 1 : 1 - (0.75 * (t - until)) / Math.max(1, steps - until)));
   const scaleAt = (t) => { let k = !coarse ? 1 : t <= 0.1 * steps ? 4 : t <= 0.35 * steps ? 2 : 1; while (k > 1 && side / k < coarseMin) k /= 2; return k; };
-  let previewAt = 0;
+  let previewAt = 0, directPreview = true;
   let saved = { S: S0, A: null, n: n0, t: 0 }, last = { loss: 0, n: n0 }, tries = 0, savedAt = performance.now();
   // where the time goes (see timingText): GPU stages on sampled steps, waits, the work every 100 steps
   const timing = { how: '', sampled: 0, gpu: {}, steps: 0, ms: 0, setup: 0, photo: 0, back: [0, 0], grow: [0, 0], send: [0, 0], prune: [0, 0], pruned: 0 }, t00 = performance.now();
@@ -1958,11 +1958,17 @@ export async function trainSplats(views, S0, n0, { steps = 3000, extent = 10, ma
           await g.step(v, { t, lr, time: timed ? timing : null, scale: scaleAt(t), dw: depthAt(t) });
           // One snapshot in flight. Never copy optimiser or gradient buffers.
           // Skip the opacity reset while the colours recover.
-          if (onPreview && t < steps && t % 10 === 0 && t % 1000 !== 0 && g.n && performance.now() >= previewAt) {
+          if (onPreview && directPreview && t < steps && (t === 1 || t % 5 === 0) && t % 1000 !== 0 && g.n && performance.now() >= previewAt) {
             try {
               onPreview(await g.preview(98304), g.n, t);
               previewAt = performance.now() + 3000;
-            } catch { onPreview = null; } // preview unavailable: keep training
+            } catch (err) {
+              // Some devices reject an extra mapping. Reuse the ordinary
+              // checkpoint readbacks instead of permanently losing previews.
+              directPreview = false;
+              previewAt = 0;
+              console.warn('Switching to checkpoint previews', err);
+            }
           }
           if (t % 25 === 0 || t === steps) {
             // (read when the GPU gets there: the page goes on sending steps)
@@ -1973,7 +1979,8 @@ export async function trainSplats(views, S0, n0, { steps = 3000, extent = 10, ma
           const grow = t >= 300 && t <= until && t % 100 === 0, reset = t % (steps >= 6000 ? 3000 : 1000) === 0 && t <= until, cut = cuts.get(t) || 0, short = t === shortAt;
           // (kept to go on from when the GPU stops: at each growth, else every 100 steps once 20 s
           // have gone by since the last; a read-back of all the splats is slow on a big run)
-          const checkpoint = t % 100 === 0 && performance.now() - savedAt > 20000;
+          const checkpoint = (t % 100 === 0 && performance.now() - savedAt > 20000) ||
+            (onPreview && !directPreview && t % 25 === 0 && performance.now() >= previewAt);
           // Reuse two growth checkpoints. Leave the final 40% for fitting
           // the photos after the geometry correction.
           const refine = surface && grow && (t === at100(0.4) || t === Math.floor(until / 100) * 100);
@@ -1995,6 +2002,10 @@ export async function trainSplats(views, S0, n0, { steps = 3000, extent = 10, ma
             c0 = performance.now();
             const s = await g.splats();
             let { S, A, n, H, HA } = s;
+            if (onPreview && n && t < steps && performance.now() >= previewAt) {
+              onPreview(samplePreview(S, n), n, t);
+              previewAt = performance.now() + 3000;
+            }
             timing.back[0] += performance.now() - c0; timing.back[1]++;
             if (grow || cut) {
               c0 = performance.now();

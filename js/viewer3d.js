@@ -492,13 +492,18 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
       making = { what: 'splats', key, label: splatKeyName(key).toLowerCase(), text: other ? `Waiting for the ${other.toLowerCase()} to finish` : 'Starting', f: 0, t0: performance.now() };
     }
     splatting = job;
+    if (!made || running) { clearLive(g); draw(); }
     job.p = splatModel(project, quality, (what, p, preview) => {
       if (splatting !== job || making?.key !== key || !dev || G !== g) return;
       making.text = what.replace(/ \(.*\)$/, '');
       making.f = Math.max(making.f, p);
       if (preview && wantKey() === key) {
         try { showLive(g, origin, preview); }
-        catch { clearLive(g); }
+        catch (err) {
+          clearLive(g);
+          making.previewError = true;
+          console.warn('Could not draw live splats', err);
+        }
       }
       updateCard();
     }, rebuild || running)
@@ -597,7 +602,7 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
       $('v3MakeTitle').textContent = `Making the ${making.label}`;
       // (how long so far: a slow step still shows it is going)
       const sec = Math.round((performance.now() - (making.t0 || performance.now())) / 1000), took = sec < 60 ? `${sec} s` : `${Math.floor(sec / 60)} min ${sec % 60} s`;
-      if (live) $('v3MakeTitle').textContent = `Training · ${took}`;
+      if (live) $('v3MakeTitle').textContent = G.live.step ? `Training · ${took}` : `Preparing photos · ${took}`;
       $('v3MakeText').textContent = `${making.text}… (${took} so far) Look around meanwhile; it goes on if you close this.`;
       $('v3MakeFill').style.width = `${Math.round(making.f * 100)}%`;
       $('v3MakePct').textContent = `${Math.round(making.f * 100)}%`;
@@ -632,7 +637,9 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
     else if (model.kind === 'file') what = `${getProject().splatFile?.name || '3D model'}: ${fmt(m.nt)} triangles`;
     else what = model.kind === 'full' ? `Full 3D: ${fmt(m.nt)} triangles` : `Height map${quickInstead ? ' (quick)' : model.fromModel ? ' from the full 3D model' : ''}: ${fmt(m.nt)} triangles, ${fmt(m.step * 100)} cm grid`;
     if (view.show === 'splats' && G?.live) {
-      what = `Live preview · step ${fmt(G.live.step)} · ${fmt(G.live.total)} splats`;
+      what = !G.live.step ? `Initial splats · ${fmt(G.live.total)}` : `Live preview · step ${fmt(G.live.step)} · ${fmt(G.live.total)} splats`;
+    } else if (view.show === 'splats' && making?.what === 'splats') {
+      what = making.previewError ? 'Preview unavailable · training continues' : 'Starting new splats…';
     } else if (Z?.hidden) what += ` · ${fmt(Z.hidden)} tidied away`;
     if (making && $('v3Make').hidden && view.show === 'splats' && G?.live) what += ` · ${Math.round(making.f * 100)}%`;
     else if (making && $('v3Make').hidden) what += ` · making the ${making.label}: ${Math.round(making.f * 100)}%`;
@@ -760,7 +767,7 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
     const P = model.points, dense = P?.dense;
     u.set([dense ? P.cell * 1.4 * focal : 0, (dense ? 1.5 : 3) * px, w, h], 32);
     dev.queue.writeBuffer(ubuf, 0, u);
-    const bgc = { r: 0.09, g: 0.11, b: 0.12, a: 1 }, Z = view.show === 'splats' ? ((!sync && G.live) || G.splats) : null;
+    const bgc = { r: 0.09, g: 0.11, b: 0.12, a: 1 }, Z = view.show === 'splats' ? (!sync && making?.what === 'splats' ? G.live : G.splats) : null;
     // (a scan's splats still training: its points meanwhile, below)
     // (splats: one sample a pixel and no depth; the rest multisampled)
     const pass = Z ? enc.beginRenderPass({ colorAttachments: [{ view: tgt, clearValue: bgc, loadOp: 'clear', storeOp: 'store' }] }) : enc.beginRenderPass({
