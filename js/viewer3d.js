@@ -7,7 +7,7 @@
 // software GPU (Chrome with graphics acceleration off, or a headless browser) starts that way.
 import { hasWebGPU } from './gpu.js';
 import { model3D, modelPoints, modelSurface, resolveMethod, splatModel, splatMade, splatTraining, fullMade, splatKey, splatKeyName, SPLATS, DETAIL } from './model3d.js';
-import { SF, SH1, HF, quatRot, sigmoid, depthOrder, tidySplats } from './splat.js';
+import { SF, SH1, HF, splatData, depthOrder, tidySplats } from './splat.js';
 import { MOVES, cameraPath, recordedPath, videoSize, pickEncoder, encodeMP4, recordFrames } from './video.js';
 import { heightFn, quantile } from './surface.js';
 import { projectDSM } from './meshdsm.js';
@@ -167,20 +167,6 @@ struct SO { @builtin(position) p: vec4f, @location(0) c: vec4f, @location(1) q: 
   return vec4f(i.c.rgb * al, al);
 }
 `;
-
-/** Splats as the view draws them (SF floats each): centre less origin, opacity, Σ, ν (or 0), colour. */
-function splatData(S, n, origin, capacity = n) {
-  const D = new Float32Array(SF * capacity), Rq = new Float64Array(9);
-  for (let i = 0; i < n; i++) {
-    const o = i * SF;
-    quatRot(S[o + 8], S[o + 9], S[o + 10], S[o + 11], Rq);
-    const e = [Math.exp(S[o + 4]), Math.exp(S[o + 5]), Math.exp(S[o + 6])];
-    const M = [0, 1, 2, 3, 4, 5, 6, 7, 8].map((j) => Rq[j] * e[j % 3]);
-    const sg = (a, b) => M[3 * a] * M[3 * b] + M[3 * a + 1] * M[3 * b + 1] + M[3 * a + 2] * M[3 * b + 2];
-    D.set([S[o] - origin[0], S[o + 1] - origin[1], S[o + 2], sigmoid(S[o + 3]), sg(0, 0), sg(0, 1), sg(0, 2), sg(1, 1), sg(1, 2), sg(2, 2), S[o + 7] < 0 ? -S[o + 7] : 0, 0, S[o + 12], S[o + 13], S[o + 14], 0], o);
-  }
-  return D;
-}
 
 // ---------------- matrices (column-major, as WGSL wants) ----------------
 function perspective(fov, aspect, near, far) {
@@ -352,6 +338,7 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
   function freeGPU() {
     if (!G) return;
     G.mesh?.vb.destroy(); G.mesh?.ub.destroy(); G.mesh?.ib.destroy(); G.tex?.destroy(); G.points?.pb.destroy(); G.points?.cb.destroy(); dropSplats(G.splats);
+    clearLive(G);
     G = null;
   }
 
@@ -456,6 +443,33 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
   let fullWanted = false; // full 3D asked for (Make full 3D)
   let quickInstead = false; // full 3D chosen but not made: the height map shown meanwhile
   let fullDismissed = false, splatDismissed = false; // their offers closed
+  function splatBind(sb, ob, hb) {
+    return dev.createBindGroup({ layout: pipes.sLayout, entries: [{ binding: 0, resource: { buffer: sbuf } }, { binding: 1, resource: { buffer: sb } }, { binding: 2, resource: { buffer: ob } }, { binding: 3, resource: { buffer: hb } }] });
+  }
+
+  // Separate from the finished model so cancelling restores it instantly.
+  function clearLive(g) {
+    if (!g?.live) return;
+    dropSplats(g.live);
+    g.live = null;
+  }
+  function showLive(g, origin, frame) {
+    const { D, step, total } = frame, n = D.length / SF;
+    if (!n || !open || videoBusy || view.show !== 'splats' || document.hidden) return;
+    for (let i = 0; i < D.length; i += SF) {
+      D[i] -= origin[0]; D[i + 1] -= origin[1];
+    }
+    if (!g.live || g.live.ord.length < n) {
+      clearLive(g);
+      const ord = new Uint32Array(n);
+      const sb = buffer(D, GPUBufferUsage.STORAGE), ob = buffer(ord, GPUBufferUsage.STORAGE);
+      const hb = buffer(new Float32Array(4), GPUBufferUsage.STORAGE);
+      g.live = { sb, ob, hb, ord, scratch: {}, bind: splatBind(sb, ob, hb) };
+    } else dev.queue.writeBuffer(g.live.sb, 0, D);
+    // Force a fresh sort even when the camera hasn't moved.
+    Object.assign(g.live, { D, n, total, step, key: '' });
+    draw();
+  }
   const wantKey = () => splatKey(splatQuality.get(), splatShorten.get() ? 1 : 0);
   const base = () => (model?.kind === 'scan' ? 'points' : 'mesh');
 
@@ -467,19 +481,30 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
   function loadSplats({ make = false, rebuild = false } = {}) {
     if (!model || !G) return;
     const project = getProject(), quality = splatQuality.get(), short = splatShorten.get(), key = wantKey();
-    if ((!rebuild && G.splats?.skey === key) || splatting?.key === key) { updateCard(); return; }
+    if ((!rebuild && G.splats?.skey === key) || (splatting?.key === key && splatting.g === G)) { updateCard(); return; }
     const run = splatTraining(project), made = !rebuild && splatMade(project, quality, short);
     const running = run && run.quality === quality && run.short === (short ? 1 : 0);
     if (!make && !made && !running) { updateCard(); describe(); return; }
-    const g = G, origin = model.origin, job = { key };
-    if (!made) {
+    const g = G, origin = model.origin, job = { key, g };
+    if (!made || running) {
       progressHidden = false;
       const other = run && !running ? splatKeyName(splatKey(run.quality, run.short)) : null;
       making = { what: 'splats', key, label: splatKeyName(key).toLowerCase(), text: other ? `Waiting for the ${other.toLowerCase()} to finish` : 'Starting', f: 0, t0: performance.now() };
     }
     splatting = job;
-    job.p = splatModel(project, quality, (what, p) => { if (making?.key === key) { making.text = what.replace(/ \(.*\)$/, ''); making.f = p; updateCard(); } }, rebuild)
+    job.p = splatModel(project, quality, (what, p, preview) => {
+      if (splatting !== job || making?.key !== key || !dev || G !== g) return;
+      making.text = what.replace(/ \(.*\)$/, '');
+      making.f = Math.max(making.f, p);
+      if (preview && wantKey() === key) {
+        try { showLive(g, origin, preview); }
+        catch { clearLive(g); }
+      }
+      updateCard();
+    }, rebuild || running)
       .then((sp) => {
+        if (splatting !== job) return;
+        clearLive(g);
         if (making?.key === key) making = null;
         // (another kind chosen meanwhile, or a new model: these are kept, shown when chosen)
         if (!dev || G !== g || model?.origin !== origin || wantKey() !== key) { updateCard(); describe(); return; }
@@ -497,7 +522,7 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
         if (sp.H && n > sp.n) { angles = new Float32Array(HF * n); angles.set(sp.H); }
         const hb = buffer(angles, GPUBufferUsage.STORAGE);
         if (G.splats) dropSplats(G.splats);
-        G.splats = { skey: key, sb, ob, hb, sh: !!sp.H, n, trained: sp.n, surface: sp.surface, D, ord, scratch, key: v.key, loss: sp.loss, sorter: null, busy: false, next: null, spare: null, bind: dev.createBindGroup({ layout: pipes.sLayout, entries: [{ binding: 0, resource: { buffer: sbuf } }, { binding: 1, resource: { buffer: sb } }, { binding: 2, resource: { buffer: ob } }, { binding: 3, resource: { buffer: hb } }] }) };
+        G.splats = { skey: key, sb, ob, hb, sh: !!sp.H, n, trained: sp.n, surface: sp.surface, D, ord, scratch, key: v.key, loss: sp.loss, sorter: null, busy: false, next: null, spare: null, bind: splatBind(sb, ob, hb) };
         G.splats.S = sp.S; G.splats.masks = {};
         G.splats.alpha = new Float32Array(n);
         $('surfaceMode').value = 'accurate';
@@ -507,6 +532,8 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
         updateCard(); describe(); draw();
       })
       .catch((e) => {
+        if (splatting !== job) return;
+        clearLive(g);
         if (making?.key === key) making = null;
         updateCard(); describe(); draw();
         if (!e?.cancelled) report(e);
@@ -562,10 +589,15 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
     if (!mode) return;
     for (const [id, on] of [['v3MakeProg', mode === 'progress'], ['v3MakeCancel', mode === 'progress'], ['v3MakeGo', mode !== 'progress'], ['v3MakeAlt', mode !== 'progress']]) $(id).hidden = !on;
     card.dataset.mode = mode;
+    const live = mode === 'progress' && isS && !!G?.live;
+    card.classList.toggle('live-preview', live);
+    $('v3MakeClose').setAttribute('aria-label', mode === 'progress' ? 'Hide progress' : 'Not now');
+    $('v3MakeClose').title = mode === 'progress' ? 'Hide progress' : 'Not now';
     if (mode === 'progress') {
       $('v3MakeTitle').textContent = `Making the ${making.label}`;
       // (how long so far: a slow step still shows it is going)
       const sec = Math.round((performance.now() - (making.t0 || performance.now())) / 1000), took = sec < 60 ? `${sec} s` : `${Math.floor(sec / 60)} min ${sec % 60} s`;
+      if (live) $('v3MakeTitle').textContent = `Training · ${took}`;
       $('v3MakeText').textContent = `${making.text}… (${took} so far) Look around meanwhile; it goes on if you close this.`;
       $('v3MakeFill').style.width = `${Math.round(making.f * 100)}%`;
       $('v3MakePct').textContent = `${Math.round(making.f * 100)}%`;
@@ -599,8 +631,11 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
     else if (view.show === 'points' || !m) what = P ? `${fmt(P.n)} ${model.scan?.file ? 'splat middles' : model.kind === 'scan' ? 'LiDAR points' : P.full ? '3D points' : P.dense ? 'dense points' : 'tie points'}` : '';
     else if (model.kind === 'file') what = `${getProject().splatFile?.name || '3D model'}: ${fmt(m.nt)} triangles`;
     else what = model.kind === 'full' ? `Full 3D: ${fmt(m.nt)} triangles` : `Height map${quickInstead ? ' (quick)' : model.fromModel ? ' from the full 3D model' : ''}: ${fmt(m.nt)} triangles, ${fmt(m.step * 100)} cm grid`;
-    if (Z?.hidden) what += ` · ${fmt(Z.hidden)} tidied away`;
-    if (making && $('v3Make').hidden) what += ` · making the ${making.label}: ${Math.round(making.f * 100)}%`;
+    if (view.show === 'splats' && G?.live) {
+      what = `Live preview · step ${fmt(G.live.step)} · ${fmt(G.live.total)} splats`;
+    } else if (Z?.hidden) what += ` · ${fmt(Z.hidden)} tidied away`;
+    if (making && $('v3Make').hidden && view.show === 'splats' && G?.live) what += ` · ${Math.round(making.f * 100)}%`;
+    else if (making && $('v3Make').hidden) what += ` · making the ${making.label}: ${Math.round(making.f * 100)}%`;
     setStatus(what);
   }
   let hintTimer = 0;
@@ -725,7 +760,7 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
     const P = model.points, dense = P?.dense;
     u.set([dense ? P.cell * 1.4 * focal : 0, (dense ? 1.5 : 3) * px, w, h], 32);
     dev.queue.writeBuffer(ubuf, 0, u);
-    const bgc = { r: 0.09, g: 0.11, b: 0.12, a: 1 }, Z = view.show === 'splats' ? G.splats : null;
+    const bgc = { r: 0.09, g: 0.11, b: 0.12, a: 1 }, Z = view.show === 'splats' ? ((!sync && G.live) || G.splats) : null;
     // (a scan's splats still training: its points meanwhile, below)
     // (splats: one sample a pixel and no depth; the rest multisampled)
     const pass = Z ? enc.beginRenderPass({ colorAttachments: [{ view: tgt, clearValue: bgc, loadOp: 'clear', storeOp: 'store' }] }) : enc.beginRenderPass({
@@ -949,6 +984,7 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
     // (the workers stopped: what they were making is dropped; for full 3D, the quick surface again)
     const what = making?.what;
     making = null;
+    if (what === 'splats') { clearLive(G); draw(); }
     getProject().pool.cancel();
     if (what === 'full') { fullWanted = false; fullDismissed = true; if (open && dev) load(); }
     updateCard(); describe();
@@ -1254,7 +1290,7 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
     document.body.classList.remove('v3-open');
   }
   /** Free the GPU copies (a new map). */
-  function forget() { freeGPU(); model = null; }
+  function forget() { freeGPU(); splatting = making = null; model = null; }
 
   return { open: openView, close, forget, state, get isOpen() { return open; } };
 }

@@ -1,5 +1,5 @@
 // Offline app shell: cache-first for the app's own files; map tiles and everything else go to the network.
-const CACHE = 'orthomapper-v74-geometry';
+const CACHE = 'orthomapper-v75-live';
 const SHELL = [
   './', 'index.html', 'css/app.css', 'manifest.webmanifest', 'icons/icon.svg', 'icons/icon-192.png',
   'vendor/leaflet/leaflet.js', 'vendor/leaflet/leaflet.css',

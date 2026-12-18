@@ -84,3 +84,33 @@ test('rebuild bypasses a saved result but failure keeps it available', async()=>
   assert.equal(await splatModel(project,'adaptive'),first);
   assert.equal((await splatModel(project,'adaptive',undefined,true)).n,3);
 });
+
+test('preview reads bounded, ordered blocks and cannot edit the training buffer', async()=>{
+  const {SplatGPU} = await import('../js/gpusplat.js');
+  const {previewData} = await import('../js/splat.js');
+  const oldUsage = globalThis.GPUBufferUsage, oldMode = globalThis.GPUMapMode;
+  globalThis.GPUBufferUsage = {MAP_READ:1,COPY_DST:2};
+  globalThis.GPUMapMode = {READ:1};
+  try {
+    for (const n of [101, 256, 257, 3001]) {
+      const S = new Float32Array(n*SF);
+      for(let i=0;i<n;i++) { S[i*SF]=i; S[i*SF+8]=1; S[i*SF+7]=2; }
+      const before = S.slice(), limit = 256;
+      const bytes = new Uint8Array(Math.min(n,limit)*SF*4);
+      const rb = {mapAsync:async()=>{},getMappedRange:()=>bytes.buffer,unmap(){}};
+      const device = {queue:{submit(){}},createCommandEncoder:()=>({
+        copyBufferToBuffer(src,a,dst,b,len) { bytes.set(new Uint8Array(src.buffer,a,len),b); },
+        finish(){}
+      })};
+      const sample = await SplatGPU.prototype.preview.call({device,n,S,rb:{get:()=>rb}},limit);
+      const D = previewData(sample,n);
+      assert.equal(D.length,Math.min(n,limit)*SF);
+      assert.ok(D.every(Number.isFinite));
+      for(let j=SF;j<D.length;j+=SF) assert.ok(D[j]>D[j-SF]);
+      assert.deepEqual(S,before);
+    }
+  } finally {
+    if (oldUsage === undefined) delete globalThis.GPUBufferUsage; else globalThis.GPUBufferUsage=oldUsage;
+    if (oldMode === undefined) delete globalThis.GPUMapMode; else globalThis.GPUMapMode=oldMode;
+  }
+});

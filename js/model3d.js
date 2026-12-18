@@ -417,7 +417,7 @@ export function splatModel(project, quality = 'standard', onProgress = () => {},
   const run = { r: src, quality, cap, short, listeners: new Set([onProgress]) };
   // (another quality asked for while one trains: after it, never two at once)
   const before = c?.p ? c.p.catch(() => {}) : Promise.resolve();
-  run.p = before.then(() => trainModel(project, quality, (what, f) => { for (const fn of run.listeners) fn(what, f); })).then((res) => {
+  run.p = before.then(() => trainModel(project, quality, (what, f, preview) => { for (const fn of run.listeners) fn(what, f, preview); })).then((res) => {
     if ((project.scan || project.recon) === run.r) ((project.cache3d ||= {}).splats ||= {})[key] = { r: run.r, res, cap, short };
     return res;
   });
@@ -489,7 +489,11 @@ async function trainModel(project, quality, onProgress) {
   const awake = stayAwake();
   let res;
   try {
-    res = await project.pool.run('splat', { views, pts: init, init, side, steps, maxN, extent, box, budget, adaptive: !!Q.adaptive, surface: !!Q.surface, prune: !!Q.prune, errGrow: !!Q.errGrow, depth: project.splatDepth ?? (scan && Q.adaptive ? 0.25 : Q.depth ?? 0), sh: !!(project.splatSH ?? Q.sh), crop: project.splatCrop !== false, shorten: project.splatShorten === true ? SHORTEN : project.splatShorten || null }, [], frac((p) => onProgress(`Training the Gaussian splats (${Q.label.toLowerCase()})`, p)), mem);
+    res = await project.pool.run('splat', { views, pts: init, init, side, steps, maxN, extent, box, budget, adaptive: !!Q.adaptive, surface: !!Q.surface, prune: !!Q.prune, errGrow: !!Q.errGrow, depth: project.splatDepth ?? (scan && Q.adaptive ? 0.25 : Q.depth ?? 0), sh: !!(project.splatSH ?? Q.sh), crop: project.splatCrop !== false, shorten: project.splatShorten === true ? SHORTEN : project.splatShorten || null }, [], (p) => {
+      const label = `Training the Gaussian splats (${Q.label.toLowerCase()})`;
+      if (typeof p === 'number') onProgress(label, p);
+      else if (p?.preview) onProgress(label, p.f, p.preview);
+    }, mem);
   } finally { awake(); }
   project.log?.(`Gaussian splats (${Q.label.toLowerCase()}): ${res.n.toLocaleString('en-GB')} from ${ims.length} photos at ${res.side || side} px${res.cropGain > 1.05 ? ` (cropped to the area: ${res.cropGain.toFixed(1)} times the detail of whole photos)` : ''}, ${steps} steps, mean difference ${(res.loss * 100).toFixed(1)}%, in ${((performance.now() - t0) / 1000).toFixed(0)} s${res.note ? ` (${res.note})` : res.backward === 'reduce' ? ' (by the slower way: this GPU refused the quicker one)' : ''}.`);
   if (quality === 'adaptive' && res.timing) {

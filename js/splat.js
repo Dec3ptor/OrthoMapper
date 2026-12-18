@@ -883,6 +883,41 @@ export function depthOrder(S, n, eye, dir, out = null, stride = SF, scratch = nu
   return ord;
 }
 
+/** Splats as the view draws them (SF floats each): centre less origin, opacity, Σ, ν (or 0), colour. */
+export function splatData(S, n, origin, capacity = n) {
+  const D = new Float32Array(SF * capacity), M = new Float64Array(9);
+  const sg = (a, b) => M[a]*M[b] + M[a+1]*M[b+1] + M[a+2]*M[b+2];
+  for (let o = 0; o < n * SF; o += SF) {
+    quatRot(S[o+8], S[o+9], S[o+10], S[o+11], M);
+    // Reuse the rotation matrix for R * diag(scale), avoiding per-splat allocations.
+    for (let j = 0; j < 3; j++) {
+      const scale = Math.exp(S[o+4+j]);
+      M[j] *= scale; M[j+3] *= scale; M[j+6] *= scale;
+    }
+    D[o] = S[o] - origin[0]; D[o+1] = S[o+1] - origin[1]; D[o+2] = S[o+2];
+    D[o+3] = sigmoid(S[o+3]);
+    D[o+4] = sg(0,0); D[o+5] = sg(0,3); D[o+6] = sg(0,6);
+    D[o+7] = sg(3,3); D[o+8] = sg(3,6); D[o+9] = sg(6,6);
+    D[o+10] = S[o+7] < 0 ? -S[o+7] : 0;
+    D[o+12] = S[o+12]; D[o+13] = S[o+13]; D[o+14] = S[o+14];
+  }
+  return D;
+}
+
+// Preview data is a private GPU snapshot. Only this copy gets coverage
+// compensation for subsampling. Training and exported colours stay untouched.
+export function previewData(S, total) {
+  const n = S.length / SF;
+  bakeFilter(S, n);
+  const D = splatData(S, n, [0, 0]);
+  const area = Math.min(4, Math.sqrt(total / n));
+  if (area > 1) for (let i = 0; i < D.length; i += SF) {
+    D[i + 3] = 1 - (1 - D[i + 3]) ** area;
+    for (let j = 4; j <= 9; j++) D[i + j] *= area;
+  }
+  return D;
+}
+
 // ---------------- training ----------------
 
 /**

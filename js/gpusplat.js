@@ -1815,6 +1815,24 @@ export class SplatGPU {
     return new Uint32Array(flag)[0] === 0;
   }
 
+  // Fixed-size readback, sampling blocks throughout the array so both
+  // initial points and recently split splats are represented.
+  async preview(limit) {
+    const d = this.device, n = Math.min(this.n, limit), stride = SF * 4;
+    const rb = (this.rb ||= new MiniCache(d)).get('preview', n * stride, GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST);
+    const enc = d.createCommandEncoder();
+    const block = n === this.n ? n : 128;
+    for (let i = 0; i < n; i += block) {
+      const count = Math.min(block, n - i);
+      const start = Math.floor(i + (i + count / 2) * (this.n - n) / n);
+      enc.copyBufferToBuffer(this.S, start * stride, rb, i * stride, count * stride);
+    }
+    d.queue.submit([enc.finish()]);
+    await rb.mapAsync(GPUMapMode.READ, 0, n * stride);
+    try { return new Float32Array(rb.getMappedRange(0, n * stride).slice(0)); }
+    finally { rb.unmap(); }
+  }
+
   /** The splats, their Adam state and growth statistics (sum of 2D gradient sizes, views) back. */
   async splats(final = false) {
     const n = this.n, d = this.device;
@@ -1877,7 +1895,7 @@ export const PRUNE = { soft: 0.3, softAt: [0.2, 0.3, 0.4], hard: 0.3, hardAt: [0
  * shFrom of the way; returned as H, HF floats a splat).
  * Returns { S, H, n, loss, backward, note, timing } (note: how it went on after a try failed, or '').
  */
-export async function trainSplats(views, S0, n0, { steps = 3000, extent = 10, maxN = 1e6, box = null, onProgress = () => {}, rnd = Math.random, bg = 0, waits = [1000, 3000, 6000, 10000], careful = false, backward = null, raster = 'shared', sort = 'gpu', ssim = true, absgs = false, coarse = true, coarseMin = 320, exposure = true, prune = null, errGrow = false, mip3 = true, stretch = 10, depth = null, sh = false, shFrom = 0.3, adaptive = false, surface = null, shorten = null } = {}) {
+export async function trainSplats(views, S0, n0, { steps = 3000, extent = 10, maxN = 1e6, box = null, onProgress = () => {}, rnd = Math.random, bg = 0, waits = [1000, 3000, 6000, 10000], careful = false, backward = null, raster = 'shared', sort = 'gpu', ssim = true, absgs = false, coarse = true, coarseMin = 320, exposure = true, prune = null, errGrow = false, mip3 = true, stretch = 10, depth = null, sh = false, shFrom = 0.3, adaptive = false, surface = null, shorten = null, onPreview = null } = {}) {
   const lr0 = learningRates(extent), lr = Float32Array.from(lr0), until = Math.floor(0.6 * steps);
   // Speedy-Splat's pruning (prune: PRUNE, or null for none): at each step of the schedule (a
   // fraction of the steps, to the nearest 100th step), each splat scored over the views (48 at most,
@@ -1896,6 +1914,7 @@ export async function trainSplats(views, S0, n0, { steps = 3000, extent = 10, ma
   // the splats grow, then fading to a quarter by the end (the photos' fine detail last word)
   const depthAt = (t) => (!depth ? 0 : (depth.weight ?? 0.5) * (t <= until ? 1 : 1 - (0.75 * (t - until)) / Math.max(1, steps - until)));
   const scaleAt = (t) => { let k = !coarse ? 1 : t <= 0.1 * steps ? 4 : t <= 0.35 * steps ? 2 : 1; while (k > 1 && side / k < coarseMin) k /= 2; return k; };
+  let previewAt = 0;
   let saved = { S: S0, A: null, n: n0, t: 0 }, last = { loss: 0, n: n0 }, tries = 0, savedAt = performance.now();
   // where the time goes (see timingText): GPU stages on sampled steps, waits, the work every 100 steps
   const timing = { how: '', sampled: 0, gpu: {}, steps: 0, ms: 0, setup: 0, photo: 0, back: [0, 0], grow: [0, 0], send: [0, 0], prune: [0, 0], pruned: 0 }, t00 = performance.now();
@@ -1937,6 +1956,14 @@ export async function trainSplats(views, S0, n0, { steps = 3000, extent = 10, ma
           g.coarseTiles = adaptive && t <= 0.35 * steps ? (t <= 0.1 * steps ? 3 : 1) : 0;
           g.shOn = sh && t > shFrom * steps;
           await g.step(v, { t, lr, time: timed ? timing : null, scale: scaleAt(t), dw: depthAt(t) });
+          // One snapshot in flight. Never copy optimiser or gradient buffers.
+          // Skip the opacity reset while the colours recover.
+          if (onPreview && t < steps && t % 10 === 0 && t % 1000 !== 0 && g.n && performance.now() >= previewAt) {
+            try {
+              onPreview(await g.preview(98304), g.n, t);
+              previewAt = performance.now() + 3000;
+            } catch { onPreview = null; } // preview unavailable: keep training
+          }
           if (t % 25 === 0 || t === steps) {
             // (read when the GPU gets there: the page goes on sending steps)
             const at = t, n = g.n;

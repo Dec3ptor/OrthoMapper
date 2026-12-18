@@ -380,6 +380,12 @@ body.v3-open { overscroll-behavior: none; }
 .v3-make-bar { flex: 1; height: 6px; border-radius: 3px; background: #2c3639; overflow: hidden; }
 .v3-make-bar i { display: block; height: 100%; width: 0; background: var(--accent); transition: width .3s; }
 .v3-make-btns { display: flex; gap: 8px; flex-wrap: wrap; }
+.v3-make.live-preview:where(:not([hidden])) { display: grid; grid-template-columns: 1fr auto; align-items: center; column-gap: 12px; padding: 6px 12px 10px; }
+.live-preview .v3-make-head { grid-column: 1 / -1; }
+.live-preview .v3-make-head b { font-size: 13px; }
+.live-preview #v3MakeText { display: none; }
+.live-preview .v3-make-prog { margin: 0; }
+.live-preview .v3-make-btns .btn { min-height: 36px; padding: 6px 12px; }
 .v3-make-btns .btn[hidden] { display: none; }
 .v3-opts[hidden], .v3-make[hidden], .v3-hint[hidden], .v3-opts-open .v3-make { display: none; }
 .v3-bar .btn.on { background: #33464b; }

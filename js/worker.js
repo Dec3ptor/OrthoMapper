@@ -25,7 +25,7 @@ import { depthMap, half } from './mvs.js';
 import { pointsMesh } from './mesh3d.js';
 import { faceViews, mergeViews, faceNeighbours, chooseLabels, atlasPlan } from './texture3d.js';
 import { scaleIntrinsics } from './camera.js';
-import { adaptFootprints, initSplats, prepareView, depthGuide, cropWindow } from './splat.js';
+import { previewData, adaptFootprints, initSplats, prepareView, depthGuide, cropWindow } from './splat.js';
 import { surfaceGuide } from './splatSurface.js';
 import { trainSplats, PRUNE } from './gpusplat.js';
 import { mapLimit } from './pool.js';
@@ -146,7 +146,11 @@ async function splat({ views, pts, init, side, steps, maxN, extent, box, budget 
   freeGPUCaches(); // (what earlier jobs here kept on the GPU)
   // (the depth guide: each photo's targets from the points, depth its weight; splat.js depthGuide)
   const guide = depth > 0 ? depthGuide(init.xyz, init.n, prepared.map((v) => v.cam), { spacing: init.spacing || 0.05, weight: depth }) : null;
-  const r = await trainSplats(prepared, S, n, { steps, maxN, extent, box, adaptive, surface: guide3d, prune: prune ? PRUNE : null, errGrow, depth: guide, sh, shorten, onProgress: (f) => { if (f - last >= 0.01 || f === 1) { last = f; progress(0.03 + 0.97 * f); } } });
+  const onPreview = (sample, total, step) => {
+    const D = previewData(sample, total);
+    progress({ preview: { D, total, step, steps }, f: 0.03 + 0.97 * step / steps }, [D.buffer]);
+  };
+  const r = await trainSplats(prepared, S, n, { onPreview, steps, maxN, extent, box, adaptive, surface: guide3d, prune: prune ? PRUNE : null, errGrow, depth: guide, sh, shorten, onProgress: (f) => { if (f - last >= 0.01 || f === 1) { last = f; progress(0.03 + 0.97 * f); } } });
   if (surface && guide3d) {
     const data = guide3d.finish(r.S, r.n);
     r.surface = { ...data, removed: r.timing.removed || 0, flattened: r.timing.flattened || 0 };
@@ -204,7 +208,7 @@ class PhotoStore {
 
 self.onmessage = async (e) => {
   const { seq, type, payload } = e.data;
-  const progress = (p) => self.postMessage({ seq, progress: p });
+  const progress = (p, transfer) => self.postMessage({ seq, progress: p }, p?.preview ? transfer : []);
   try {
     const h = handlers[type];
     if (!h) throw new Error('Unknown job ' + type);
