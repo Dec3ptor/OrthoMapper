@@ -3,7 +3,7 @@
 // An upload's delete key is kept on the device it was shared from (the uploader can delete it there).
 
 /** The gallery's address, once the Worker is deployed (README: Shared splat gallery). Settings can set another. */
-export const GALLERY_URL = '';
+export const GALLERY_URL = 'https://splat-gallery.nq69n9zdjp.workers.dev';
 
 const KEY = { url: 'om.gallery.url', keys: 'om.gallery.keys', admin: 'om.gallery.admin' };
 const ls = { get(k) { try { return localStorage.getItem(k); } catch { return null; } }, set(k, v) { try { if (v == null || v === '') localStorage.removeItem(k); else localStorage.setItem(k, v); } catch { /* ignore */ } } };
