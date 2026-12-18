@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#12343b">
+<meta name="description" content="View Gaussian splats and 3D models: from a GitHub or Hugging Face folder, a link, or a file on this device.">
+<title>Splat viewer · OrthoMapper</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icons/icon-192.png">
+<link rel="stylesheet" href="css/app.css">
+<link rel="stylesheet" href="css/viewer.css">
+</head>
+<body class="sv">
+<header class="sv-bar">
+  <div class="brand"><img src="icons/icon.svg" alt="" width="28" height="28"><span>Splat viewer</span></div>
+  <a class="sv-app" href="./">OrthoMapper ›</a>
+</header>
+<main class="sv-main">
+  <section class="card sv-card" aria-labelledby="svSrcTitle">
+    <h2 id="svSrcTitle">Your splats online</h2>
+    <form id="svSrcForm" class="sv-src">
+      <input id="svSrc" type="text" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false" list="svSrcList" aria-label="Where your splats are"
+        placeholder="owner/repo/folder, or a GitHub or Hugging Face folder's address">
+      <datalist id="svSrcList"></datalist>
+      <button class="btn primary" id="svList">List</button>
+    </form>
+    <p class="small muted" id="svSrcHelp">A folder in a GitHub repository (<i>owner/repo/folder</i>, or paste its address from GitHub), a Hugging Face folder (for big files), or a link to a .json list or to one file.</p>
+    <nav id="svCrumbs" class="sv-crumbs" aria-label="Folder"></nav>
+    <p id="svNote" class="small sv-note" role="status" aria-live="polite"></p>
+    <ul id="svFiles" class="sv-files" aria-label="Files"></ul>
+  </section>
+
+  <section class="card sv-card" aria-labelledby="svLocalTitle">
+    <h2 id="svLocalTitle">On this device</h2>
+    <div id="svDrop" class="sv-drop">
+      <label class="btn primary">Open a file… <input type="file" id="svPick" accept=".ply,.splat,.glb" hidden></label>
+      <span class="small muted">or drop one here: .ply, .splat or .glb splats, or a .glb or .ply model</span>
+    </div>
+    <ul id="svSaved" class="sv-files" aria-label="Kept on this device"></ul>
+    <p id="svSavedNote" class="small muted"></p>
+  </section>
+
+  <details class="card sv-card" id="svSettings">
+    <summary><b>Settings</b></summary>
+    <label class="sv-row"><input type="checkbox" id="svKeep" checked> Keep opened files on this device (open again without downloading, and offline)</label>
+    <label class="field sv-token">GitHub token, for a private repository <input id="svToken" type="password" autocomplete="off" placeholder="github_pat_…"></label>
+    <p class="small muted">A fine-grained token with read-only access to the repository's contents. It is kept on this device only and sent only to GitHub.</p>
+    <button class="btn small" id="svForget">Forget kept files</button>
+  </details>
+</main>
+
+<div id="svLoad" class="sv-load" hidden role="status" aria-live="polite">
+  <div class="sv-load-box"><b id="svLoadName"></b><div class="progbar"><div id="svLoadFill"></div></div><span id="svLoadText" class="small"></span>
+    <button class="btn small" id="svLoadCancel">Cancel</button></div>
+</div>
+<div id="toast" hidden role="status" aria-live="polite"></div>
+
+<!-- the 3D view, as in the app (index.html's #view3d, put here when the page starts) -->
+<div id="view3dSlot"></div>
+
+<script type="module" src="js/splatviewer.js"></script>
+</body>
+</html>

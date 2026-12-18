@@ -195,6 +195,27 @@ export function readDotSplat(buf) {
 }
 
 /**
+ * The compact .splat (as readDotSplat reads, and most splat viewers): 32 bytes a splat, about a
+ * third of a .ply's size (the angle-dependent colour and the place on the Earth are left out).
+ * Most visible first (opacity × size), as other viewers expect. Returns a Blob.
+ */
+export function writeDotSplat(S, n) {
+  const order = new Uint32Array(n), w = new Float32Array(n);
+  for (let i = 0; i < n; i++) { const o = SF * i; order[i] = i; w[i] = sigmoid(S[o + 3]) * Math.exp(S[o + 4] + S[o + 5] + S[o + 6]); }
+  order.sort((a, b) => w[b] - w[a]);
+  const buf = new ArrayBuffer(32 * n), dv = new DataView(buf), u8 = new Uint8Array(buf);
+  const b8 = (v) => Math.max(0, Math.min(255, Math.round(v)));
+  for (let k = 0; k < n; k++) {
+    const o = SF * order[k], p = 32 * k;
+    for (let a = 0; a < 3; a++) { dv.setFloat32(p + 4 * a, S[o + a], true); dv.setFloat32(p + 12 + 4 * a, Math.exp(S[o + 4 + a]), true); u8[p + 24 + a] = b8(S[o + 12 + a] * 255); }
+    u8[p + 27] = b8(sigmoid(S[o + 3]) * 255);
+    const L = Math.hypot(S[o + 8], S[o + 9], S[o + 10], S[o + 11]) || 1;
+    for (let a = 0; a < 4; a++) u8[p + 28 + a] = b8((S[o + 8 + a] / L) * 128 + 128);
+  }
+  return new Blob([buf], { type: 'application/octet-stream' });
+}
+
+/**
  * Any splat file by its name and bytes: { name, S, n, H, frame (a place on the Earth, from this
  * app's notes) | null, heights, up ('y' from a .glb: already z up; 'z' from this app's .ply; null:
  * not known) }.

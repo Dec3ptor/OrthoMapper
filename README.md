@@ -937,6 +937,34 @@ several at once.
 It is a model, not DJI's own simulator: wind, the drone's own braking and turning, and DJI Fly's
 checks are not in it. Watch the first real flight closely.
 
+## Splat viewer (viewer.html)
+
+A light page that only shows splats and 3D models, at `https://<user>.github.io/<repository>/viewer.html`
+(also **Splat viewer** next to *Open 3D file* in the app). It uses the app's own 3D view, so it has
+the same splat drawing and sorting, Edges (tidy), Points, video maker and camera paths. A file is
+shown upright, as it is (⇅ Flip turns it over, remembered per file); nothing is placed on a map.
+
+Where it finds splats (.ply, .splat, .glb):
+
+- **A GitHub folder.** Type `owner/repo/folder` (add `@branch` for another branch) or paste the
+  folder's address from GitHub. It is listed with GitHub's API and the files are read from
+  raw.githubusercontent.com. On GitHub Pages the page starts on its own repository's `splats`
+  folder, on the repository's default branch. Without a token GitHub allows 60 listings an hour;
+  a private repository needs a fine-grained read-only token (Settings, kept on the device only).
+  Git takes files up to 100 MB (the browser upload takes smaller ones). Git LFS files are tried
+  through GitHub's media server, but plain files are more reliable.
+- **A Hugging Face folder**, for big files: `https://huggingface.co/datasets/owner/name/tree/main/folder`
+  or `hf:owner/name/folder`. Only public repositories are listed.
+- **A `.json` list of links**, for any storage that lets other sites read it (CORS), such as a
+  Cloudflare R2 or S3 bucket: `[{ "name": "Park", "url": "park.splat", "size": 1187744 }]` or
+  `{ "files": [...] }` (links may be relative to the list).
+- **One file's link**, or a file from this device (Open a file…, or drop one).
+
+Opened files are kept on the device (Cache Storage) and open again without downloading, offline
+too. **🔗 Link** copies a link that opens the file straight away (`viewer.html?src=…&open=…`, or
+`?url=…`). **Save compact (.splat)** (in Options) writes a copy at 32 bytes a splat, about a third
+of a .ply (the angle-dependent colour is left out), small enough for GitHub.
+
 ## Hosting on GitHub Pages
 
 The app is plain static files (ES modules, no build step), so it can be served from the repository:
