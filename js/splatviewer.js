@@ -34,35 +34,44 @@ let loadCtl = null;
 
 // ---------------- the 3D view ----------------
 /** The app's 3D view markup, taken from its page (one copy of it, kept in step with the app). */
+let mounting = null;
+/** The 3D view, set up once (again after a failure, e.g. offline the first time). */
+function mount() {
+  mounting ||= mountViewer().catch((e) => { mounting = null; viewer = root = null; throw new Error(`The 3D view could not be set up (${e?.message || e}). Check the connection and try again.`); });
+  return mounting;
+}
 async function mountViewer() {
-  const html = await (await fetch('index.html')).text();
-  const node = new DOMParser().parseFromString(html, 'text/html').getElementById('view3d');
-  if (!node) throw new Error('The 3D view could not be set up (the app page has no 3D view)');
-  root = document.importNode(node, true);
-  $('view3dSlot').replaceWith(root);
+  const res = await fetch('index.html');
+  if (!res.ok) throw new Error(`the app page answered ${res.status}`);
+  const node = new DOMParser().parseFromString(await res.text(), 'text/html').getElementById('view3d');
+  if (!node) throw new Error('the app page has no 3D view');
+  const el = document.importNode(node, true);
   // (here: the file's name, its link and a turn-over; the view's ✕ goes back to the list)
-  const top = root.querySelector('.v3-top');
+  const top = el.querySelector('.v3-top');
   top.querySelector('strong').id = 'svTitle';
   const btn = (id, ic, tx, title) => { const b = document.createElement('button'); b.id = id; b.className = 'sv-v3btn'; b.title = title; b.innerHTML = `<span aria-hidden="true">${ic}</span> <span class="tx">${tx}</span>`; return b; };
-  const close = root.querySelector('#v3Close');
+  const close = el.querySelector('#v3Close');
   close.setAttribute('aria-label', 'Back to the list');
   close.before(btn('svShare', '⇪', 'Share', 'Share it to the gallery, for anyone to open'), btn('svFlip', '⇅', 'Flip', 'Upside down? Turn it over (remembered for this file)'), btn('svLink', '🔗', 'Link', 'Copy a link that opens this file'));
-  root.querySelector('#v3Share')?.remove(); // (here: Share at the top)
-  const savePly = root.querySelector('#v3SavePly');
+  el.querySelector('#v3Share')?.remove(); // (here: Share at the top)
+  const savePly = el.querySelector('#v3SavePly');
   savePly.textContent = 'Save compact (.splat)';
   savePly.title = 'A copy about a third of the size (32 bytes a splat; without the angle-dependent colour): small enough to upload to GitHub in the browser';
   viewer = initViewer3d({
-    els: { root }, getProject: () => project, fmt, report,
+    els: { root: el }, getProject: () => project, fmt, report,
     detail: { get: () => 'medium', set() {} }, method: { get: () => 'auto', set() {} },
     onDownload: (say) => downloadCurrent(say),
   });
   // the compact copy in place of the app's .ply (which this page has no project for)
-  root.addEventListener('click', (e) => { if (e.target.closest('#v3SavePly')) { e.stopPropagation(); saveCompact(); } }, true);
-  root.querySelector('#svFlip').addEventListener('click', flipCurrent);
-  root.querySelector('#svLink').addEventListener('click', copyLink);
-  root.querySelector('#svShare').addEventListener('click', shareCurrent);
+  el.addEventListener('click', (e) => { if (e.target.closest('#v3SavePly')) { e.stopPropagation(); saveCompact(); } }, true);
+  el.querySelector('#svFlip').addEventListener('click', flipCurrent);
+  el.querySelector('#svLink').addEventListener('click', copyLink);
+  el.querySelector('#svShare').addEventListener('click', shareCurrent);
   // (closed: back to the list, the GPU's copies freed)
-  new MutationObserver(() => { if (root.hidden && current) shut(); }).observe(root, { attributes: true, attributeFilter: ['hidden'] });
+  new MutationObserver(() => { if (el.hidden && current) shut(); }).observe(el, { attributes: true, attributeFilter: ['hidden'] });
+  // (in the page only once all is set up, so a failure can be tried again from the start)
+  $('view3dSlot').replaceWith(el);
+  root = el;
 }
 
 function shut() {
@@ -112,6 +121,7 @@ async function showFile(blob, name, info = {}) {
     sf = { name, kind: 'splats', n: u.n, sh: !!u.H, placed: { S: u.S, H: u.H, n: u.n, top: null, canvas: null }, scan: { name, file: true, views: [], cloud: splatCloud(u.S, u.n, small() ? 1e6 : 3e6), info: {} } };
   }
   sf.frame = raw.frame || null; sf.own = !!raw.frame; sf.file = blob;
+  await mount();
   viewer.close(); viewer.forget();
   project.splatFile = sf;
   current = { name, blob, ...info };
@@ -189,7 +199,7 @@ async function fetchItem(item) {
   loadCtl = new AbortController();
   const get = async (url, headers = {}) => {
     const r = await fetch(url, { headers, signal: loadCtl.signal });
-    if (!r.ok) throw new Error(r.status === 404 ? `${item.name} is not there any more (list the folder again)` : `Downloading ${item.name} failed (${r.status})`);
+    if (!r.ok) throw new Error(r.status === 404 ? `${item.name} is not there any more (it may have been deleted)` : `Downloading ${item.name} failed (${r.status})`);
     const total = +r.headers.get('content-length') || item.size || 0, parts = [];
     let got = 0;
     if (!r.body) return r.blob();
@@ -348,7 +358,7 @@ $('svGalAdmin').addEventListener('change', (e) => { setAdminKey(e.target.value);
 
 // ---------------- start ----------------
 (async () => {
-  try { await mountViewer(); } catch (e) { report(e); }
+  try { await mount(); } catch (e) { report(e); }
   renderKept();
   const q = new URLSearchParams(location.search);
   const galNow = renderGallery();
