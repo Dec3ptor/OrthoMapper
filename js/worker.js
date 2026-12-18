@@ -97,19 +97,23 @@ async function depth3d({ ref, nbs, halve = 0, dmin, dmax, zlo, zhi, minScore, ma
  * Gaussian splats (splat.js, gpusplat.js): each photo scaled to at most `side` pixels, undistorted
  * and masked to where the points are, the first splats from the points, then training on the GPU.
  */
-async function splat({ views, pts, init, side, steps, maxN, extent, box, budget = Infinity, adaptive = false, surface = false, prune = false, errGrow = false, depth = 0, sh = false, crop = true, shorten = null }, progress) {
+async function splat({ previewLimit = 0, views, pts, init, side, steps, maxN, extent, box, budget = Infinity, adaptive = false, surface = false, prune = false, errGrow = false, depth = 0, sh = false, crop = true, shorten = null }, progress) {
   // the photos as they are while all fit the budget; else each kept as a JPEG and its mask, made
   // whole when its turn comes (the last ones used kept, up to the budget)
   // (each photo cropped to the area's window, splat.js cropWindow, then scaled to the size: the
   // window's position taken off the principal point, the lens's distortion the same)
-  const onPreview = (sample, total, step) => {
+  const onPreview = !previewLimit ? null : (sample, total, step) => {
     const D = previewData(sample, total);
     progress({ preview: { D, total, step, steps }, f: step ? 0.03 + 0.97 * step / steps : 0 }, [D.buffer]);
   };
-  const { S, n } = initSplats(init, init.n);
-  if (adaptive) adaptFootprints(S, n, init.spacing, init.sampleRatio);
-  // Start the new scene before decoding the photos, which may take minutes.
-  if (n) onPreview(samplePreview(S, n), n, 0);
+  function initialise() {
+    const data = initSplats(init, init.n);
+    if (adaptive) adaptFootprints(data.S, data.n, init.spacing, init.sampleRatio);
+    return data;
+  }
+  // Without previews defer allocation until the photo decoders have finished.
+  const seed = onPreview ? initialise() : null;
+  if (seed?.n) onPreview(samplePreview(seed.S, seed.n, previewLimit), seed.n, 0);
   const wins = views.map((v) => (crop ? cropWindow(v.K, v.R, v.C, pts) : null));
   const originals = views.length;
   if (adaptive && crop && steps >= 300 && originals >= 4) {
@@ -144,6 +148,7 @@ async function splat({ views, pts, init, side, steps, maxN, extent, box, budget 
     progress((0.03 * ++ready) / views.length);
     return view;
   });
+  const { S, n } = seed || initialise();
   // Duplicate crops are not independent camera votes.
   const guide3d = (surface || adaptive) && originals >= 3
     ? surfaceGuide(init, prepared.slice(0, originals).map(v => v.cam)) : null;
@@ -152,7 +157,7 @@ async function splat({ views, pts, init, side, steps, maxN, extent, box, budget 
   freeGPUCaches(); // (what earlier jobs here kept on the GPU)
   // (the depth guide: each photo's targets from the points, depth its weight; splat.js depthGuide)
   const guide = depth > 0 ? depthGuide(init.xyz, init.n, prepared.map((v) => v.cam), { spacing: init.spacing || 0.05, weight: depth }) : null;
-  const r = await trainSplats(prepared, S, n, { onPreview, steps, maxN, extent, box, adaptive, surface: guide3d, prune: prune ? PRUNE : null, errGrow, depth: guide, sh, shorten, onProgress: (f) => { if (f - last >= 0.01 || f === 1) { last = f; progress(0.03 + 0.97 * f); } } });
+  const r = await trainSplats(prepared, S, n, { onPreview, previewLimit, steps, maxN, extent, box, adaptive, surface: guide3d, prune: prune ? PRUNE : null, errGrow, depth: guide, sh, shorten, onProgress: (f) => { if (f - last >= 0.01 || f === 1) { last = f; progress(0.03 + 0.97 * f); } } });
   if (surface && guide3d) {
     const data = guide3d.finish(r.S, r.n);
     r.surface = { ...data, removed: r.timing.removed || 0, flattened: r.timing.flattened || 0 };

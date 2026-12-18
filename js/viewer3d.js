@@ -476,7 +476,7 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
   /**
    * The splats chosen (quality, needles shortened or not) onto the GPU: at once where they are made;
    * with make, trained first (minutes: the card shows how far); else not at all (the card offers to
-   * make them). Splats shown already stay until the new ones are in.
+   * make them). The previous result stays cached until the new one succeeds.
    */
   function loadSplats({ make = false, rebuild = false } = {}) {
     if (!model || !G) return;
@@ -492,7 +492,14 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
       making = { what: 'splats', key, label: splatKeyName(key).toLowerCase(), text: other ? `Waiting for the ${other.toLowerCase()} to finish` : 'Starting', f: 0, t0: performance.now() };
     }
     splatting = job;
-    if (!made || running) { clearLive(g); draw(); }
+    if (!made || running) {
+      clearLive(g);
+      if (!running) project.liveSplatPreview = liveToggle.checked;
+      // Keep the previous trained arrays for cancellation, but release the
+      // renderer's duplicate arrays, sorting worker and GPU buffers.
+      if (rebuild && g.splats) { dropSplats(g.splats); g.splats = null; }
+      draw();
+    }
     job.p = splatModel(project, quality, (what, p, preview) => {
       if (splatting !== job || making?.key !== key || !dev || G !== g) return;
       making.text = what.replace(/ \(.*\)$/, '');
@@ -541,6 +548,10 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
         clearLive(g);
         if (making?.key === key) making = null;
         updateCard(); describe(); draw();
+        if ((rebuild || running) && G === g && open && view.show === 'splats' && splatMade(project, quality, short)) {
+          splatting = null;
+          loadSplats();
+        }
         if (!e?.cancelled) report(e);
       })
       .finally(() => { if (splatting === job) splatting = null; });
@@ -626,6 +637,7 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
   function describe() {
     if (!model) return;
     const m = model.mesh, P = model.points, Z = view.show === 'splats' ? G?.splats : null;
+    liveToggle.disabled = making?.what === 'splats';
     $('v3Rebuild').hidden = Z?.skey !== 'adaptive' || !!getProject().splatFile || !!making;
     $('surfaceViews').hidden = !Z?.surface;
     let what;
@@ -639,7 +651,8 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
     if (view.show === 'splats' && G?.live) {
       what = !G.live.step ? `Initial splats · ${fmt(G.live.total)}` : `Live preview · step ${fmt(G.live.step)} · ${fmt(G.live.total)} splats`;
     } else if (view.show === 'splats' && making?.what === 'splats') {
-      what = making.previewError ? 'Preview unavailable · training continues' : 'Starting new splats…';
+      what = making.previewError ? 'Preview unavailable · training continues'
+        : getProject().liveSplatPreview ? 'Starting new splats…' : 'Training splats · preview off';
     } else if (Z?.hidden) what += ` · ${fmt(Z.hidden)} tidied away`;
     if (making && $('v3Make').hidden && view.show === 'splats' && G?.live) what += ` · ${Math.round(making.f * 100)}%`;
     else if (making && $('v3Make').hidden) what += ` · making the ${making.label}: ${Math.round(making.f * 100)}%`;
@@ -963,6 +976,13 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
     updateCard(); describe(); draw();
   }));
   // the options panel (closed by a touch on the model, or Escape)
+  const liveToggle = $('liveSplatPreview');
+  try { liveToggle.checked = localStorage.getItem('om.liveSplatPreview') === '1'; }
+  catch { liveToggle.checked = false; }
+  liveToggle.addEventListener('change', () => {
+    try { localStorage.setItem('om.liveSplatPreview', liveToggle.checked ? '1' : '0'); }
+    catch { /* This tab still honours the checkbox. */ }
+  });
   const opts = $('v3Opts'), optsBtn = $('v3OptsBtn');
   const showOpts = (on) => { opts.hidden = !on; optsBtn.setAttribute('aria-expanded', String(on)); optsBtn.classList.toggle('on', on); els.root.classList.toggle('v3-opts-open', on); };
   optsBtn.addEventListener('click', () => showOpts(opts.hidden));

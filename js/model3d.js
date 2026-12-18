@@ -492,7 +492,7 @@ async function trainModel(project, quality, onProgress) {
   const awake = stayAwake();
   let res;
   try {
-    res = await project.pool.run('splat', { views, pts: init, init, side, steps, maxN, extent, box, budget, adaptive: !!Q.adaptive, surface: !!Q.surface, prune: !!Q.prune, errGrow: !!Q.errGrow, depth: project.splatDepth ?? (scan && Q.adaptive ? 0.25 : Q.depth ?? 0), sh: !!(project.splatSH ?? Q.sh), crop: project.splatCrop !== false, shorten: project.splatShorten === true ? SHORTEN : project.splatShorten || null }, [], (p) => {
+    res = await project.pool.run('splat', { previewLimit: project.liveSplatPreview === true ? (small ? 32768 : 98304) : 0, views, pts: init, init, side, steps, maxN, extent, box, budget, adaptive: !!Q.adaptive, surface: !!Q.surface, prune: !!Q.prune, errGrow: !!Q.errGrow, depth: project.splatDepth ?? (scan && Q.adaptive ? 0.25 : Q.depth ?? 0), sh: !!(project.splatSH ?? Q.sh), crop: project.splatCrop !== false, shorten: project.splatShorten === true ? SHORTEN : project.splatShorten || null }, [], (p) => {
       const label = `Training the Gaussian splats (${Q.label.toLowerCase()})`;
       if (typeof p === 'number') onProgress(label, p);
       else if (p?.preview) onProgress(label, p.f, p.preview);

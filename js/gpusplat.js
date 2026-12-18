@@ -1895,7 +1895,7 @@ export const PRUNE = { soft: 0.3, softAt: [0.2, 0.3, 0.4], hard: 0.3, hardAt: [0
  * shFrom of the way; returned as H, HF floats a splat).
  * Returns { S, H, n, loss, backward, note, timing } (note: how it went on after a try failed, or '').
  */
-export async function trainSplats(views, S0, n0, { steps = 3000, extent = 10, maxN = 1e6, box = null, onProgress = () => {}, rnd = Math.random, bg = 0, waits = [1000, 3000, 6000, 10000], careful = false, backward = null, raster = 'shared', sort = 'gpu', ssim = true, absgs = false, coarse = true, coarseMin = 320, exposure = true, prune = null, errGrow = false, mip3 = true, stretch = 10, depth = null, sh = false, shFrom = 0.3, adaptive = false, surface = null, shorten = null, onPreview = null } = {}) {
+export async function trainSplats(views, S0, n0, { steps = 3000, extent = 10, maxN = 1e6, box = null, onProgress = () => {}, rnd = Math.random, bg = 0, waits = [1000, 3000, 6000, 10000], careful = false, backward = null, raster = 'shared', sort = 'gpu', ssim = true, absgs = false, coarse = true, coarseMin = 320, exposure = true, prune = null, errGrow = false, mip3 = true, stretch = 10, depth = null, sh = false, shFrom = 0.3, adaptive = false, surface = null, shorten = null, onPreview = null, previewLimit = 98304 } = {}) {
   const lr0 = learningRates(extent), lr = Float32Array.from(lr0), until = Math.floor(0.6 * steps);
   // Speedy-Splat's pruning (prune: PRUNE, or null for none): at each step of the schedule (a
   // fraction of the steps, to the nearest 100th step), each splat scored over the views (48 at most,
@@ -1960,7 +1960,7 @@ export async function trainSplats(views, S0, n0, { steps = 3000, extent = 10, ma
           // Skip the opacity reset while the colours recover.
           if (onPreview && directPreview && t < steps && (t === 1 || t % 5 === 0) && t % 1000 !== 0 && g.n && performance.now() >= previewAt) {
             try {
-              onPreview(await g.preview(98304), g.n, t);
+              onPreview(await g.preview(previewLimit), g.n, t);
               previewAt = performance.now() + 3000;
             } catch (err) {
               // Some devices reject an extra mapping. Reuse the ordinary
@@ -2003,7 +2003,7 @@ export async function trainSplats(views, S0, n0, { steps = 3000, extent = 10, ma
             const s = await g.splats();
             let { S, A, n, H, HA } = s;
             if (onPreview && n && t < steps && performance.now() >= previewAt) {
-              onPreview(samplePreview(S, n), n, t);
+              onPreview(samplePreview(S, n, previewLimit), n, t);
               previewAt = performance.now() + 3000;
             }
             timing.back[0] += performance.now() - c0; timing.back[1]++;

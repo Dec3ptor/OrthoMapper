@@ -65,6 +65,10 @@ test('adaptive phone scan uses depth, keeps its own cache and respects manual de
     pool:{run:async(_,a)=>{args=a;return {loss:0,n:2};}}};
   await splatModel(p,'adaptive');
   assert.ok(args.adaptive && args.depth>0 && args.errGrow);
+  assert.equal(args.previewLimit,0);
+  p.liveSplatPreview=true;
+  await splatModel(p,'adaptive',undefined,true);
+  assert.equal(args.previewLimit,32768);
   assert.equal(args.side,SPLATS.fastfine.phone.side);
   assert.ok(args.steps<SPLATS.fastfine.phone.steps);
   assert.ok(splatMade(p,'adaptive') && !splatMade(p,'standard'));

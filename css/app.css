@@ -362,6 +362,9 @@ body.v3-open { overscroll-behavior: none; }
 .v3-opts > [data-for] { display: none; align-items: center; gap: 8px; white-space: nowrap; }
 .v3-mode-mesh .v3-opts > [data-for~="mesh"], .v3-mode-points .v3-opts > [data-for~="points"], .v3-mode-splats .v3-opts > [data-for~="splats"] { display: inline-flex; }
 .v3-opts select { min-height: 32px; border-radius: 8px; border: 1px solid #3b4a4e; background: #232b2e; color: #eef3f3; padding: 0 6px; max-width: 70vw; }
+.v3-file #liveSplatOption { display: none; }
+#liveSplatOption { min-height: 40px; cursor: pointer; }
+#liveSplatPreview { width: 20px; height: 20px; accent-color: var(--accent); }
 .v3-opts input[type=range] { width: 120px; }
 .v3-opts .btn, .v3-make .btn { background: #232b2e; color: #eef3f3; border-color: #3b4a4e; }
 .v3-opts .btn.primary, .v3-make .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
