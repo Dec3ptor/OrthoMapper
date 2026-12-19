@@ -130,7 +130,7 @@ async function splat({ previewLimit = 0, views, pts, init, side, steps, maxN, ex
     if (!c) return scaleIntrinsics(v.K, Math.min(1, side / Math.max(v.K.w, v.K.h)));
     return scaleIntrinsics({ ...v.K, w: c.cw, h: c.ch, cx: v.K.cx - c.sx, cy: v.K.cy - c.sy }, Math.min(1, side / Math.max(c.cw, c.ch)));
   });
-  const store = Ks.reduce((a, K) => a + K.w * K.h * 4, 0) > budget ? new PhotoStore(decodedBudget) : null;
+  const store = Ks.reduce((a, K) => a + K.w * K.h * 4, 0) > decodedBudget ? new PhotoStore(decodedBudget) : null;
   // (three photos decoded at a time where memory allows: a drone photo takes a while to decode)
   const t0 = performance.now();
   let ready = 0;

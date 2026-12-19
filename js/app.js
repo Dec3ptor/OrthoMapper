@@ -40,7 +40,7 @@ L.control.scale({ imperial: false, maxWidth: 160 }).addTo(map);
 const logLines = [];
 const CRUMB = 'om.buildRunning', LOWMEM = 'om.lowMem', PROC = 'om.processing', PHOTOCAP = 'om.photoCap'; // see crumbCheck
 // shown in each build's log and in the report after a crash, to tell which version of the app ran
-const APP_VERSION = '2026-12-18-auto-keep';
+const APP_VERSION = '2026-12-19-review';
 let project = newProject();
 let viewer3d = null; // the 3D view (set up further down)
 let preset = localStorage.getItem('om.preset') || 'high';
@@ -545,6 +545,7 @@ async function openSplatFile(file, recovered = null) {
   if ((project.map || project.ds) && !confirm(`Open ${file.name}? The project open now is closed (save it first to keep it).`)) return;
   startOver();
   setBusy(true);
+  setTab('process');
   $('cardSplatFile').hidden = false;
   if (workspace.dataset.view !== 'split') setView('split');
   goToStep('cardSplatFile');
@@ -1781,8 +1782,9 @@ $('v3Share').addEventListener('click', async () => {
       name = `${(project.scan?.name || 'site').replace(/[^\w.-]+/g, '_')}_${new Date().toISOString().slice(0, 10)}.splat`;
     }
     const { writeDotSplat } = await import('./splatfile.js');
-    const r = await shareDialog({ name, blob: null, compact: () => writeDotSplat(S, n), compactSize: 32 * n, picture });
-    if (r) { addLog(`Shared ${r.name} to the gallery (${fmt(r.size / 1048576, 1)} MB).`, 'ok'); toast('Shared to the gallery: open it in the Splat viewer.', 6000); }
+    const r = await shareDialog({ name, blob: null, compact: () => writeDotSplat(S, n), compactSize: 32 * n, picture, frame: sf?.frame || (!project.scan && project.ds?.frame) });
+    if (r?.access === 'unlisted') toast('Unlisted link created.',6000);
+    else if (r) { addLog(`Shared ${r.name} to the gallery (${fmt(r.size / 1048576, 1)} MB).`, 'ok'); toast('Shared to the gallery: open it in the Splat viewer.', 6000); }
   } catch (e) { report(e); }
 });
 // the flight that took the photos, replayed in the flight simulator over what was made from them
@@ -2150,7 +2152,18 @@ if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.
 // a splat file from a link (the splat viewer's ↗ Open in OrthoMapper): opened as a splat-file project
 {
   const q = new URLSearchParams(location.search), u = q.get('splat');
-  if (u && /^https?:\/\//i.test(u)) (async () => {
+  const local = q.get('private');
+  if (/^[a-f0-9-]{36}$/.test(local || '')) (async () => {
+    history.replaceState(null, '', location.pathname);
+    try {
+      const res = await (await caches.open('om-private-sites')).match('./private/'+local);
+      if (!res) throw Error('Private model unavailable in this browser.');
+      const item = JSON.parse(decodeURIComponent(res.headers.get('x-info')));
+      const file = new File([await res.blob()], item.name);
+      await openSplatFile(file, item.origin ? await (await import('./compact.js')).located(file,item.origin) : null);
+    } catch (e) { report(e); }
+  })();
+  else if (u && /^https?:\/\//i.test(u)) (async () => {
     try {
       toast('Downloading the splats…', 60000);
       const r = await fetch(u);
@@ -2158,7 +2171,11 @@ if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.
       const b = await r.blob(), name = (q.get('name') || decodeURIComponent(new URL(u).pathname.split('/').pop()) || 'splats.ply').replace(/[^\w.\- ()]+/g, '_');
       history.replaceState(null, '', location.pathname);
       $('toast').hidden = true;
-      await openSplatFile(new File([b], name));
+      const file = new File([b], name);
+      if (q.has('origin') && /\.splat$/i.test(name)) {
+        const { located } = await import('./compact.js');
+        await openSplatFile(file, await located(file, JSON.parse(q.get('origin'))));
+      } else await openSplatFile(file);
     } catch (e) { report(e); }
   })();
 }
@@ -2177,3 +2194,10 @@ window.orthomapper = {
 
 // a build the browser ended last time (see crumbCheck)
 crumbCheck();
+
+import { initReview } from './review.js';
+initReview(map, L, procLayers, () => project, points => {
+  if (busy || !confirm('Replace the planner boundary with this suggested area? Check terrain, clearance and flight settings before use.')) return;
+  setTab('plan');
+  planner.reviewArea(points);
+});

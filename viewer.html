@@ -10,7 +10,7 @@
 <link rel="icon" href="icons/icon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="icons/icon-192.png">
 <link rel="stylesheet" href="css/app.css">
-<link rel="stylesheet" href="css/viewer.css?v=2026-12-18g">
+<link rel="stylesheet" href="css/viewer.css?v=review95">
 </head>
 <body class="sv">
 <header class="sv-bar">
@@ -36,7 +36,7 @@
   <section class="sv-sec" aria-labelledby="svLocalTitle">
     <div class="sv-head"><div><h2 id="svLocalTitle">On this device</h2>
       <p class="small sv-sub">Open a splat or 3D model from your phone or computer.</p></div></div>
-    <div id="svDrop" class="sv-drop">
+    <ul class="sv-grid" id="privateModels"></ul><div id="svDrop" class="sv-drop">
       <label class="btn">Open a file… <input type="file" id="svPick" hidden></label>
       <span class="small muted">or drop one here: .ply, .splat or .glb splats, or a .glb or .ply model</span>
     </div>
@@ -53,6 +53,6 @@
 <!-- the 3D view, as in the app (index.html's #view3d, put here when the page starts) -->
 <div id="view3dSlot"></div>
 
-<script type="module" src="js/splatviewer.js?v=2026-12-18h"></script>
+<script type="module" src="js/splatviewer.js?v=review95"></script>
 </body>
 </html>

@@ -9,16 +9,16 @@ const KEY = { url: 'om.gallery.url', keys: 'om.gallery.keys', admin: 'om.gallery
 const ls = { get(k) { try { return localStorage.getItem(k); } catch { return null; } }, set(k, v) { try { if (v == null || v === '') localStorage.removeItem(k); else localStorage.setItem(k, v); } catch { /* ignore */ } } };
 
 /** The gallery in use ('' when there is none). */
-export function galleryURL() { return (ls.get(KEY.url) || GALLERY_URL || '').trim().replace(/\/+$/, ''); }
+export function galleryURL() { return GALLERY_URL; }
 export function setGalleryURL(u) { const v = String(u || '').trim().replace(/\/+$/, ''); ls.set(KEY.url, v && v !== GALLERY_URL ? v : null); }
-export const adminKey = () => ls.get(KEY.admin) || '';
-export const setAdminKey = (k) => ls.set(KEY.admin, String(k || '').trim() || null);
-function keys() { try { return JSON.parse(ls.get(KEY.keys) || '{}') || {}; } catch { return {}; } }
+export const adminKey = () => ls.get(KEY.admin + GALLERY_URL) || '';
+export const setAdminKey = (k) => ls.set(KEY.admin + GALLERY_URL, String(k || '').trim() || null);
+function keys() { try { return JSON.parse(ls.get(KEY.keys + GALLERY_URL) || ls.get(KEY.keys) || '{}') || {}; } catch { return {}; } }
 /** The delete key for an upload shared from this device, or ''. */
 export const myKey = (id) => keys()[id] || '';
 /** This device may change (or delete) the upload: it shared it, or holds the keeper's key. */
 export const canChange = (id) => !!(myKey(id) || adminKey());
-const keepKey = (id, k) => { const all = keys(); if (k) all[id] = k; else delete all[id]; ls.set(KEY.keys, JSON.stringify(all)); };
+const keepKey = (id, k) => { const all = keys(); if (k) all[id] = k; else delete all[id]; ls.set(KEY.keys + GALLERY_URL, JSON.stringify(all)); };
 
 const abs = (base, u) => new URL(u, base + '/').href;
 
@@ -37,11 +37,12 @@ export async function listGallery(base = galleryURL(), fetchFn = fetch) {
  * Share a file to the gallery (blob: its bytes; name: with .ply, .splat or .glb). onProgress(f) as
  * it uploads. Resolves to { id, name, url, ... }; the delete key is kept on this device.
  */
-export function uploadGallery(blob, { name, title = '' }, onProgress = () => {}, base = galleryURL(), signal = null) {
+export function uploadGallery(blob, { name, title = '', meta = null }, onProgress = () => {}, base = galleryURL(), signal = null) {
   return new Promise((resolve, reject) => {
     if (!base) { reject(new Error('No gallery is set up')); return; }
     const x = new XMLHttpRequest();
-    x.open('POST', base + '/upload');
+    x.open('POST', base + (meta ? '/publish' : '/upload'));
+    if (meta) x.setRequestHeader('x-site', encodeURIComponent(JSON.stringify(meta)));
     x.setRequestHeader('x-file-name', encodeURIComponent(name));
     x.setRequestHeader('x-title', encodeURIComponent(title));
     x.setRequestHeader('content-type', 'application/octet-stream');
@@ -62,6 +63,7 @@ export function uploadGallery(blob, { name, title = '' }, onProgress = () => {},
 
 /** Delete an upload: with this device's key for it, else the keeper's (admin) key. */
 export async function deleteGallery(id, base = galleryURL(), fetchFn = fetch) {
+  if (base !== GALLERY_URL) throw Error('Unknown gallery');
   const key = myKey(id) || adminKey();
   if (!key) throw new Error('Only the device it was shared from (or the gallery\'s keeper) can delete it');
   const r = await fetchFn(`${base}/f/${encodeURIComponent(id)}`, { method: 'DELETE', headers: { 'x-delete-key': key } });
@@ -77,6 +79,7 @@ export async function deleteGallery(id, base = galleryURL(), fetchFn = fetch) {
  * older Worker).
  */
 export async function setPicture(id, picture, base = galleryURL(), fetchFn = fetch) {
+  if (base !== GALLERY_URL) throw Error('Unknown gallery');
   const key = myKey(id) || adminKey();
   if (!key || !picture) return '';
   const r = await fetchFn(`${base}/t/${encodeURIComponent(id)}`, { method: 'POST', headers: { 'x-delete-key': key, 'content-type': picture.type || 'image/jpeg' }, body: picture });
@@ -93,7 +96,7 @@ const mb = (b) => (b >= 1048576 ? `${(b / 1048576).toFixed(b >= 104857600 ? 0 : 
  * copy) | null, compactSize, maxFile, picture: () => Promise<Blob | null> (the gallery's preview: the
  * 3D view as it is) }. Resolves to the upload, or null when not shared.
  */
-export function shareDialog({ name, blob = null, make = null, compact = null, compactSize = 0, maxFile = 0, picture = null }) {
+export function shareDialog({ frame = null, name, blob = null, make = null, compact = null, compactSize = 0, maxFile = 0, picture = null }) {
   return new Promise((resolve) => {
     const d = document.createElement('dialog');
     d.className = 'gal-dialog';
@@ -101,7 +104,12 @@ export function shareDialog({ name, blob = null, make = null, compact = null, co
     const base = name.replace(/\.\w+$/, '');
     d.innerHTML = `<form method="dialog" class="gal-form">
       <h2>Share to the gallery</h2>
-      <p class="small">Everyone who opens the gallery can see and download it. Splats show real places: share only what you are happy for anyone to see.</p>
+      <p class="small">Original files can contain coordinates. Anyone with an unlisted link can download the file.</p>
+      <label>Access <select name="access"><option value="private">Private · this browser only</option><option value="unlisted">Unlisted · anyone with link</option><option value="public">Public gallery</option></select></label>
+      <label>Capture date <input type="date" name="captured"></label>
+      <label>Description <input name="description" maxlength="120"></label>
+      ${frame ? '<label><input type="checkbox" name="location"> Include map coordinates in compact copy</label>' : ''}
+      <p class="small">Keep a separate backup of private files. Clearing browser storage removes them.</p>
       <figure class="gal-pic" hidden><img alt="The gallery's picture of it"><figcaption class="small">The gallery's picture: the view as you see it now (turn it first to change it)</figcaption></figure>
       <label class="field">Title <input name="title" maxlength="80" autocomplete="off"></label>
       ${compact ? `<label class="gal-row"><input type="checkbox" name="compact"> <span>Share a compact copy (.splat, ${mb(compactSize)}${blob ? ` instead of ${mb(size)}` : ''}): quicker to open; without the angle-dependent colour</span></label>` : ''}
@@ -111,12 +119,15 @@ export function shareDialog({ name, blob = null, make = null, compact = null, co
     </form>`;
     const f = d.querySelector('form'), warn = d.querySelector('.gal-warn'), cb = f.elements.compact;
     f.elements.title.value = base.replace(/[_-]+/g, ' ').slice(0, 80);
-    if (cb) { cb.checked = big; cb.disabled = !blob; }
+    if (cb) { cb.checked = !blob || big; cb.disabled = !blob; }
     const check = () => {
-      const s = cb?.checked ? compactSize : size;
+      const local = f.elements.access.value === 'private';
+      f.querySelector('[value=share]').textContent = local ? 'Save privately' : 'Share';
+      const s = local ? 0 : cb?.checked ? compactSize : size;
       warn.hidden = !(maxFile && s > maxFile);
       warn.textContent = `This is ${mb(s)}: the gallery takes up to ${mb(maxFile)} a file.${cb && !cb.checked ? ' Share the compact copy.' : ''}`;
     };
+    f.elements.access.addEventListener('change', check);
     cb?.addEventListener('change', check); check();
     let ctl = null, done = false, pic = null, picURL = '';
     const finish = (v) => { if (done) return; done = true; ctl?.abort(); d.close(); d.remove(); if (picURL) URL.revokeObjectURL(picURL); resolve(v); };
@@ -138,13 +149,29 @@ export function shareDialog({ name, blob = null, make = null, compact = null, co
         const body = useCompact ? (compact ? compact() : await make()) : blob;
         const fname = useCompact ? base + '.splat' : name;
         ctl = new AbortController();
-        const r = await uploadGallery(body, { name: fname, title: f.elements.title.value.trim() }, (p) => { fill.style.width = `${Math.round(p * 100)}%`; pct.textContent = `${mb(p * body.size)} of ${mb(body.size)}`; }, galleryURL(), ctl.signal);
+        if (done) return;
+        const meta = { access:f.elements.access.value, captured:f.elements.captured.value, description:f.elements.description.value };
+        if (frame && useCompact && f.elements.location.checked) {
+          const {lat0,lon0,h0=0}=frame;
+          meta.origin = [lat0,lon0,h0];
+        }
+        const title = f.elements.title.value.trim();
+        if (meta.access === 'private') {
+          const id=crypto.randomUUID();
+          await (await caches.open('om-private-sites')).put('./private/'+id,new Response(body,{headers:{'x-info':encodeURIComponent(JSON.stringify({id,name:fname,title,...meta,size:body.size,t:Date.now()}))}}));
+          finish(null);
+          alert('Saved privately in this browser. Open Splat viewer to see it.');
+          dispatchEvent(new Event('privatechange'));
+          return;
+        }
+        const r = await uploadGallery(body, { name: fname, title, meta },  (p) => { fill.style.width = `${Math.round(p * 100)}%`; pct.textContent = `${mb(p * body.size)} of ${mb(body.size)}`; }, galleryURL(), ctl.signal);
         ctl = null;
-        if (pic) {
+        if (meta.access === 'unlisted') { prompt('Save this unlisted link. Anyone with it can download the model.', new URL('viewer.html?g='+r.id, location.href).href); }
+        if (pic && meta.access === 'public') {
           pct.textContent = 'Adding its picture…';
           try { r.thumb = await setPicture(r.id, pic); } catch { /* the file is in all the same */ }
         }
-        finish(r);
+        finish({...r,...meta});
       } catch (err) {
         if (err.name === 'AbortError') return;
         warn.hidden = false; warn.textContent = err.message; prog.hidden = true;

@@ -49,7 +49,7 @@ test('gallery: share, list, download (whole and a range), CORS', async () => {
   assert.equal(j.name, 'Park _b_scan.ply');
   assert.match(j.deleteKey, /^[0-9a-f]{32}$/);
   // a .splat (32 bytes a splat) and a .glb
-  const glb = new Uint8Array(64); glb.set([0x67, 0x6c, 0x54, 0x46]);
+  const glb = new Uint8Array(64); glb.set([0x67, 0x6c, 0x54, 0x46, 2,0,0,0,64]);
   assert.equal((await up(env, new Uint8Array(32 * 10), 'a.splat')).status, 201);
   assert.equal((await up(env, glb, 'b.glb')).status, 201);
   const L = await (await call(env, 'GET', '/list')).json();
@@ -139,4 +139,30 @@ test('gallery: preview pictures (the uploader or the keeper sets one; listed; go
   assert.equal((await call(env, 'GET', `/t/${j.id}`)).status, 404);
   L = await (await call(env, 'GET', '/list')).json();
   assert.equal(L.items.length, 0);
+});
+
+
+import { GalleryGate } from '../cloud/gallery-worker.js';
+test('unlisted uploads only resolve by link and never appear in the list', async () => {
+  const env=mkEnv();
+  const site={access:'unlisted',origin:[-37,176,8],captured:'2026-12-19'};
+  const headers={'x-file-name':'test.splat','x-site':encodeURIComponent(JSON.stringify(site))};
+  const r=await call(env,'POST','/publish/',{headers,body:new Uint8Array(320)});
+  assert.equal(r.status,201);
+  const {id}=await r.json();
+  assert.match(id,/^[a-f0-9]{32}$/);
+  assert.deepEqual((await (await call(env,'GET','/list')).json()).items,[]);
+  const found=await (await call(env,'GET','/item/'+id)).json();
+  assert.deepEqual(found.origin,site.origin);
+  assert.equal(found.access,'unlisted');
+  assert.equal(found.del,undefined);
+  assert.equal((await call(env,'POST','/publish',{headers:{'x-file-name':'test.splat'},body:new Uint8Array(320)})).status,400);
+});
+
+test('serialise concurrent uploads against the same daily limit',async()=>{
+  const env=mkEnv({UPLOADS_PER_DAY:'1'});
+  const gate=new GalleryGate({},env);
+  env.GATE={idFromName:x=>x,get:()=>gate};
+  const results=await Promise.all([up(env,ply(),'a.ply'),up(env,ply(),'b.ply')]);
+  assert.deepEqual(results.map(r=>r.status).sort(),[201,429]);
 });

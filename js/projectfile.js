@@ -461,14 +461,14 @@ export async function loadProject(project, file, onProgress = () => {}) {
   head.images ||= [];
   const total = Array.from({ length: head.bins }, (_, i) => z.size(`bin/${i}`)).reduce((a, b) => a + b, 0) || 1;
   let got = 0;
-  await eachLimit(Array.from({ length: head.bins }, (_, i) => i), 6, async (i) => {
+  await eachLimit(Array.from({ length: head.bins }, (_, i) => i), project.mobile || project.lowMem ? 1 : 6, async (i) => {
     const b = await z.blob(`bin/${i}`);
     bins[i] = await b.arrayBuffer();
     got += b.size;
     onProgress('Reading the 3D models and surfaces', got / total);
   });
   onProgress('Reading the textures', 0);
-  await eachLimit(head.images.map((wh, i) => [i, wh]), 2, async ([i, [w, h]]) => { imgs.set(i, await canvasOf(await z.blob(`img/${i}.jpg`, 'image/jpeg'), w, h)); });
+  await eachLimit(head.images.map((wh, i) => [i, wh]), project.mobile || project.lowMem ? 1 : 2, async ([i, [w, h]]) => { imgs.set(i, await canvasOf(await z.blob(`img/${i}.jpg`, 'image/jpeg'), w, h)); });
   const blobs = new Array(head.blobs);
   for (let i = 0; i < head.blobs; i++) blobs[i] = z.blobSync(`blob/${i}`) || await z.blob(`blob/${i}`);
   const { state, ui } = decodeGraph(head.data, {

@@ -1,0 +1,49 @@
+// A lightweight point view for browsers without WebGPU and partial downloads.
+export function pointPreview(canvas) {
+  const gl=canvas.getContext('webgl',{antialias:false});
+  if(!gl) return null;
+  const program=gl.createProgram();
+  function shader(type,source){
+    const s=gl.createShader(type);
+    gl.shaderSource(s,source); gl.compileShader(s); gl.attachShader(program,s); gl.deleteShader(s);
+  }
+  shader(gl.VERTEX_SHADER,`attribute vec3 p,c; uniform vec4 view; varying vec3 rgb;
+    void main(){float a=view.x,b=view.y;
+      vec2 q=mat2(cos(a),sin(a),-sin(a),cos(a))*p.xy;
+      vec2 h=mat2(cos(b),sin(b),-sin(b),cos(b))*vec2(q.y,p.z);
+      gl_Position=vec4(q.x*view.z,h.x*view.w,-h.y*.4,1.); gl_PointSize=3.;rgb=c;}`);
+  shader(gl.FRAGMENT_SHADER,'precision mediump float;varying vec3 rgb;void main(){gl_FragColor=vec4(rgb,1.);}');
+  gl.linkProgram(program);
+  if(!gl.getProgramParameter(program,gl.LINK_STATUS))return null;
+  gl.useProgram(program);gl.enable(gl.DEPTH_TEST);
+  const buf=gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER,buf);
+  for(const [name,off] of [['p',0],['c',12]]){
+    const i=gl.getAttribLocation(program,name); gl.enableVertexAttribArray(i);gl.vertexAttribPointer(i,3,gl.FLOAT,false,24,off);
+  }
+  let yaw=0,pitch=-.55,zoom=1,count=0,drag;
+  function draw(){
+    canvas.width=canvas.clientWidth||320; canvas.height=canvas.clientHeight||200;
+    const w=canvas.width,h=canvas.height,k=Math.min(w,h)*zoom;
+    gl.viewport(0,0,w,h);gl.clearColor(.06,.1,.11,1);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
+    gl.uniform4f(gl.getUniformLocation(program,'view'),yaw,pitch,k/w,k/h); gl.drawArrays(gl.POINTS,0,count);
+  }
+  canvas.onpointerdown=e=>{canvas.setPointerCapture(e.pointerId);drag=[e.clientX,e.clientY]};
+  canvas.onpointermove=e=>{if(drag){yaw+=(e.clientX-drag[0])*.01; pitch+=(e.clientY-drag[1])*.01;drag=[e.clientX,e.clientY];draw()}};
+  canvas.onlostpointercapture=()=>drag=null;
+  canvas.onwheel=e=>{e.preventDefault();zoom=Math.min(30,Math.max(.1,zoom*Math.exp(-e.deltaY*.001)));draw()};
+  const obs=new ResizeObserver(draw);obs.observe(canvas);
+  return {update(S,n){
+    const stride=Math.ceil(n/200000), data=new Float32Array(6*Math.ceil(n/stride));
+    let lo=[Infinity,Infinity,Infinity],hi=lo.map(()=>-Infinity);count=0;
+    for(let i=0;i<n;i+=stride){
+      if(S[i*16+3]<-2)continue;
+      for(let j=0;j<3;j++){
+        const x=S[16*i+j];lo[j]=Math.min(lo[j],x);hi[j]=Math.max(hi[j],x);
+        data[count*6+j]=x; data[count*6+j+3]=S[16*i+12+j];
+      } count++;
+    }
+    const scale=1.8/Math.max(.001,...hi.map((x,j)=>x-lo[j]));
+    for(let i=0;i<count;i++)for(let j=0;j<3;j++)data[i*6+j]=(data[i*6+j]-(lo[j]+hi[j])/2)*scale;
+    gl.bufferData(gl.ARRAY_BUFFER,data,gl.STATIC_DRAW);draw();
+  },close(){obs.disconnect();gl.deleteBuffer(buf);gl.deleteProgram(program);canvas.remove()}};
+}

@@ -14,3 +14,11 @@ MAX_FILE_MB = "95"
 MAX_TOTAL_GB = "9.5"
 UPLOADS_PER_DAY = "10"
 # ADMIN_KEY is a secret: npx wrangler secret put ADMIN_KEY
+
+[[durable_objects.bindings]]
+name = "GATE"
+class_name = "GalleryGate"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["GalleryGate"]
