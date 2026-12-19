@@ -79,7 +79,7 @@ export function objectStyle(state,id,isolate,highlight) {
 }
 
 // Order-sensitive model check. Never apply labels by count alone.
-function fingerprint(S,n) {
+export function fingerprint(S,n) {
   const bits=new Uint32Array(S.buffer,S.byteOffset,n*16);
   let a=2166136261,b=5381;
   for(let i=0;i<bits.length;i++){

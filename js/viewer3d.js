@@ -1,3 +1,5 @@
+import {liveEnvironment} from './liveEnvironment.js';
+import {regionPanel} from './regionPanel.js';
 // The 3D view: the 3D model (model3d.js: the height-map mesh with the map as its texture, or the
 // full 3D mesh textured from the photos) or the point cloud, drawn with WebGPU. One finger or the left mouse button turns it, two fingers or the right button
 // (or shift) move it, pinching or the wheel zooms, and a double tap centres on that spot. It draws
@@ -98,7 +100,7 @@ struct PO { @builtin(position) p: vec4f, @location(0) c: vec3f, @location(1) q: 
 // The quad reaches only as far as the splat still shows (its opacity × the Gaussian ≥ 1/255: 3σ
 // for an opaque one, less for a faint one), so faint splats cost fewer pixels; 4 corners each.
 const SPLAT_SHADER = /* wgsl */ `
-struct U { vp: mat4x4f, view: mat4x4f, px: vec4f }; // px: focal (px), viewport w, h, 1 with the angle term
+struct U { vp: mat4x4f, view: mat4x4f, px: vec4f, env: vec4f, scene: vec4f }; // px: focal (px), viewport w, h, 1 with the angle term
 @group(0) @binding(0) var<uniform> u: U;
 @group(0) @binding(1) var<storage, read> sp: array<vec4f>; // centre + opacity, Σ (xx xy xz yy), (yz zz ν), colour
 @group(0) @binding(2) var<storage, read> ord: array<u32>;
@@ -112,10 +114,16 @@ struct SO { @builtin(position) p: vec4f, @location(0) c: vec4f, @location(1) q: 
   o.p = vec4f(0.0, 0.0, 2.0, 1.0); o.c = vec4f(0.0); o.q = q;
   let a = sp[4u * i]; let s0 = sp[4u * i + 1u]; let s1 = sp[4u * i + 2u]; let col = sp[4u * i + 3u];
   if (a.w * 255.0 <= 1.0) { return o; }
-  let t = (u.view * vec4f(a.xyz, 1.0)).xyz;
+  var pos = a.xyz;
+  if(u.env.z>0.){
+    let leaf=smoothstep(.025,.14,col.g-max(col.r,col.b));
+    let height=clamp((a.z-u.env.w)/u.scene.x,0.,.35);
+    pos.x+=leaf*height*height*u.scene.x*.024*sin(u.env.y*2.3+a.x*1.2+a.y*.8);
+  }
+  let t = (u.view * vec4f(pos, 1.0)).xyz;
   let d = -t.z;
   if (d < 0.05) { return o; }
-  let clip = u.vp * vec4f(a.xyz, 1.0);
+  let clip = u.vp * vec4f(pos, 1.0);
   let f = u.px.x;
   let J0 = vec3f(f / d, 0.0, f * t.x / (d * d));
   let J1 = vec3f(0.0, f / d, f * t.y / (d * d));
@@ -160,6 +168,11 @@ struct SO { @builtin(position) p: vec4f, @location(0) c: vec4f, @location(1) q: 
     let dd = normalize(a.xyz + transpose(R) * u.view[3].xyz);
     let y = ${SH1} * vec3f(-dd.y, dd.z, -dd.x);
     rgb += sh[3u * i].xyz * y.x + sh[3u * i + 1u].xyz * y.y + sh[3u * i + 2u].xyz * y.z;
+  }
+  if(u.env.x>0.){
+    let warmth=1.-smoothstep(.0,.28,abs(u.scene.y));
+    rgb*=u.env.x*mix(vec3f(1.),vec3f(1.2,.88,.68),warmth);
+    rgb=mix(rgb,vec3f(.72,.81,.88)*u.env.x,.35*smoothstep(1.6,4.,d/u.scene.x));
   }
   o.c = vec4f(clamp(rgb, vec3f(0.0), vec3f(1.0)), op);
   return o;
@@ -298,7 +311,7 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
       // would blend each of their many layers four times over)
       primitive: { topology: 'triangle-strip', cullMode: 'none' },
     });
-    sbuf = dev.createBuffer({ size: 144, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    sbuf = dev.createBuffer({ size: 176, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     ubuf = dev.createBuffer({ size: 144, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     sampler = dev.createSampler({ magFilter: 'linear', minFilter: 'linear', mipmapFilter: 'linear', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge', maxAnisotropy: 8 });
     return true;
@@ -481,6 +494,30 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
    * with make, trained first (minutes: the card shows how far); else not at all (the card offers to
    * make them). The previous result stays cached until the new one succeeds.
    */
+  function uploadSplats(sp,origin,key){
+    // Optional interpolated samples live only in viewer buffers. The
+    // trained array, PLY export and planning geometry keep their own count.
+    const fill = sp.surface?.fill;
+    const n = sp.n + (fill ? fill.length / SF : 0);
+    const D = splatData(sp.S, sp.n, origin, n), ord = new Uint32Array(Math.max(4, n)), scratch = {}, v = viewKey();
+    if (n > sp.n) D.set(splatData(fill, n - sp.n, origin), sp.n * SF);
+    // (the first order made here, so the first picture is right; the worker's after)
+    depthOrder(D, n, v.e, v.fwd, ord, SF, scratch);
+    const sb = buffer(D, GPUBufferUsage.STORAGE), ob = buffer(ord, GPUBufferUsage.STORAGE);
+    // (the angle term, where the splats have one: else a stand-in, unread)
+    let angles = sp.H ? sp.H.subarray(0, HF * sp.n) : new Float32Array(4);
+    if (sp.H && n > sp.n) { angles = new Float32Array(HF * n); angles.set(sp.H); }
+    const hb = buffer(angles, GPUBufferUsage.STORAGE);
+    if (G.splats) dropSplats(G.splats);
+    G.splats = { skey: key, sb, ob, hb, sh: !!sp.H, n, trained: sp.n, surface: sp.surface, D, ord, scratch, key: v.key, loss: sp.loss, sorter: null, busy: false, next: null, spare: null, bind: splatBind(sb, ob, hb) };
+    G.splats.S = sp.S; G.splats.masks = {};
+    G.splats.alpha = new Float32Array(n);
+    $('surfaceMode').value = 'accurate';
+    for (let i = 0; i < n; i++) G.splats.alpha[i] = D[i * SF + 3];
+    applyTidy(G.splats);
+    startSorter(G.splats);
+    updateCard(); describe(); draw();
+  }
   function loadSplats({ make = false, rebuild = false } = {}) {
     if (!model || !G) return;
     const project = getProject(), quality = splatQuality.get(), short = splatShorten.get(), key = wantKey();
@@ -523,28 +560,7 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
         if (making?.key === key) making = null;
         // (another kind chosen meanwhile, or a new model: these are kept, shown when chosen)
         if (!dev || G !== g || model?.origin !== origin || wantKey() !== key) { updateCard(); describe(); return; }
-        // Optional interpolated samples live only in viewer buffers. The
-        // trained array, PLY export and planning geometry keep their own count.
-        const fill = sp.surface?.fill;
-        const n = sp.n + (fill ? fill.length / SF : 0);
-        const D = splatData(sp.S, sp.n, origin, n), ord = new Uint32Array(Math.max(4, n)), scratch = {}, v = viewKey();
-        if (n > sp.n) D.set(splatData(fill, n - sp.n, origin), sp.n * SF);
-        // (the first order made here, so the first picture is right; the worker's after)
-        depthOrder(D, n, v.e, v.fwd, ord, SF, scratch);
-        const sb = buffer(D, GPUBufferUsage.STORAGE), ob = buffer(ord, GPUBufferUsage.STORAGE);
-        // (the angle term, where the splats have one: else a stand-in, unread)
-        let angles = sp.H ? sp.H.subarray(0, HF * sp.n) : new Float32Array(4);
-        if (sp.H && n > sp.n) { angles = new Float32Array(HF * n); angles.set(sp.H); }
-        const hb = buffer(angles, GPUBufferUsage.STORAGE);
-        if (G.splats) dropSplats(G.splats);
-        G.splats = { skey: key, sb, ob, hb, sh: !!sp.H, n, trained: sp.n, surface: sp.surface, D, ord, scratch, key: v.key, loss: sp.loss, sorter: null, busy: false, next: null, spare: null, bind: splatBind(sb, ob, hb) };
-        G.splats.S = sp.S; G.splats.masks = {};
-        G.splats.alpha = new Float32Array(n);
-        $('surfaceMode').value = 'accurate';
-        for (let i = 0; i < n; i++) G.splats.alpha[i] = D[i * SF + 3];
-        applyTidy(G.splats);
-        startSorter(G.splats);
-        updateCard(); describe(); draw();
+        uploadSplats(sp,origin,key);
       })
       .catch((e) => {
         if (splatting !== job) return;
@@ -793,8 +809,31 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
   }
   const measures=measurePanel(els.root,measurementScene);
   const objects=objectPanel(els.root,measurementScene);
-  const editing=()=>measures.active()||objects.active();
-  function drawPanels(){measures.draw();objects.draw();}
+  function regionContext(){
+    const p=getProject(),g=G,z=g?.splats;
+    if(!open||!model||view.show!=='splats'||p.splatFile||!z?.S||making||pointView||videoBusy||pe.open||vid.preview||vid.timer)return null;
+    const base=p.cache3d?.splats?.[wantKey()]?.res;
+    if(!base||(!p.scan?.views?.length&&!p.recon))return null;
+    const origin=model.origin,key=wantKey();
+    const release=()=>{if(G===g){dropSplats(g.splats);g.splats=null;draw();}};
+    function show(sp){
+      if(G!==g||model?.origin!==origin||!open)return;
+      if(sp.n*64>dev.limits.maxStorageBufferBindingSize)throw Error('Tile preview exceeds this GPU’s buffer size. Save the combined file instead.');
+      release();uploadSplats(sp,origin,key);
+    }
+    return {S:base.S,n:base.n,project:p,target:[view.target[0]+origin[0],view.target[1]+origin[1]],
+      release,show,restore(){if(g.splats?.S!==base.S)show(base);}};
+  }
+  const regions=regionPanel(els.root,regionContext);
+  const environment=liveEnvironment(els.root,()=>{
+    const p=getProject();
+    return {model,frame:p.splatFile?p.splatFile.frame:p.scan?null:p.ds?.frame,
+      editing:objects.active()||measures.active()||regions.active()||!!making||pe.open||vid.preview||vid.timer||videoBusy};
+  },draw,uploadTexture);
+  const editing=()=>measures.active()||objects.active()||regions.active()||environment.active();
+  els.root.querySelector('.v3-bar').addEventListener('click',e=>{if(e.target.closest('.sm-start')){showOpts(false);draw();}});
+  els.root.addEventListener('click',e=>{if(e.target.closest('.sm-panel'))draw();});
+  function drawPanels(){measures.draw();objects.draw();regions.draw();environment.visibility(!pointView&&!!model&&!making);}
   function attachPointView(v) {
     pointView = v;
     v.onDraw = drawPanels;
@@ -833,7 +872,7 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
     // points: as wide as their spacing (and at least a pixel or two) for the dense cloud; tie points 3 px
     const P = model.points, dense = P?.dense;
     u.set([dense ? P.cell * 1.4 * focal : 0, (dense ? 1.5 : 3) * px, w, h], 32);
-    dev.queue.writeBuffer(ubuf, 0, u);
+
     const bgc = { r: 0.09, g: 0.11, b: 0.12, a: 1 }, Z = view.show === 'splats' ? (!sync && making?.what === 'splats' ? G.live : G.splats) : null;
     // (a scan's splats still training: its points meanwhile, below)
     // (splats: one sample a pixel and no depth; the rest multisampled)
@@ -841,6 +880,9 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
       colorAttachments: [{ view: ms, resolveTarget: tgt, clearValue: bgc, loadOp: 'clear', storeOp: 'discard' }],
       depthStencilAttachment: { view: dp, depthClearValue: 1, depthLoadOp: 'clear', depthStoreOp: 'discard' },
     });
+    const live=sync?null:environment.paint(pass,dev,format,Z?1:SAMPLES,V,e,w,h,focal);
+    if(live)u.set([...live.sun,colour===0 ? .65 : 1],20);
+    dev.queue.writeBuffer(ubuf,0,u);
     if (Z) {
       // furthest first, sorted again when the eye has moved (in the sort's worker: drawn meanwhile
       // in the last order)
@@ -854,8 +896,9 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
         const v = viewKey();
         if (v.key !== Z.key) sortSplats(Z, v);
       }
-      const su = new Float32Array(36);
+      const su = new Float32Array(44);
       su.set(vp, 0); su.set(lookAt(e, V.target, [0, 0, 1]), 16); su.set([focal, w, h, Z.sh && Z.mode !== 'confidence' ? 1 : 0], 32);
+      if(live)su.set([live.light,live.time,live.wind,model.zBase,model.span,live.sun[2],0,0],36);
       dev.queue.writeBuffer(sbuf, 0, su);
       pass.setPipeline(pipes.splats);
       pass.setBindGroup(0, Z.bind);
@@ -1006,7 +1049,9 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
   canvas.addEventListener('wheel', (ev) => { ev.preventDefault(); if (videoBusy) return; if (pe.open) pathMoved(); zoom(Math.exp(ev.deltaY * (ev.deltaMode === 1 ? 0.05 : 0.0015))); clampView(); draw(); }, { passive: false });
   window.addEventListener('keydown', (ev) => {
     if (!open || ev.key !== 'Escape') return;
-    if (objects.active()) objects.close();
+    if(environment.active())environment.close();
+    else if(regions.active())regions.close();
+    else if (objects.active()) objects.close();
     else if (measures.active()) measures.close();
     else if (videoBusy) vid.cancel = true;
     else if (vid.timer) stopRec();
@@ -1704,11 +1749,12 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
     load();
   }
   function close() {
+    if(regions.busy()){regions.close();return;}
     if (!open) return;
     showOpts(false); $('v3Make').hidden = true;
     stopPreview(); stopRec(false); vid.cancel = true; showVideo(false);
     if (pe.open) { pe.open = false; stopPathPlay(); $('v3Path').hidden = true; els.root.classList.remove('v3-pathing'); drawPathOverlay(); }
-    objects.close(); measures.close(); pointView = null;
+    regions.close();environment.off();objects.close(); measures.close(); pointView = null;
     open = false; loading++;
     els.root.hidden = true;
     document.body.classList.remove('v3-open');

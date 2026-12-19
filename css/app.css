@@ -682,3 +682,11 @@ main[data-view="split"] .map-workspace { display:flex; }
 .om-objects button[aria-pressed=true] {background:#10635b}
 .view3d canvas.om-ink {pointer-events:none;opacity:.55}
 .sm-open .v3-opts {display:none!important}
+.view3d .om-weather {pointer-events:none;z-index:1}
+.view3d .om-weather[hidden],.om-credit[hidden] {display:none!important}
+.om-credit {position:absolute;bottom:82px;right:6px;font:11px system-ui;color:white;background:#10242bd9;padding:3px 6px;pointer-events:none}
+.om-live input[type=range] {flex:1;accent-color:#6ce7c8}
+.om-live output {display:inline-block;min-width:42px}
+.om-live [aria-pressed=true],.view3d .v3-bar .sm-start.on {background:#176453;border-color:#79dcc3}
+.om-training #v3Close {opacity:.45}
+.om-objects .sm-row select {max-width:100%}

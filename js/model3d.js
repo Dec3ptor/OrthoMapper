@@ -16,6 +16,7 @@ import { planViews, Fusion } from './mvs.js';
 import { enabledImages } from './dataset.js';
 import { mapLimit } from './pool.js';
 import { newScratchSession, removeScratch } from './scratch.js';
+import { regionCloud } from './regions.js';
 import { timingText } from './splat.js';
 
 /** Mesh detail: the triangle budget, and for full 3D the depth maps' size (long side, pixels). */
@@ -456,7 +457,11 @@ export function fullMade(project, detail = 'medium') {
   return !!(m && m.cloud === c.cloud.cloud && m.maxTris === D.tris && c.fullTex?.mesh === m.mesh);
 }
 
-async function trainModel(project, quality, onProgress) {
+export async function trainRegion(project,region,progress){
+  if(project.splatFile||splatTraining(project))throw Error('Finish training and open the original photo project first.');
+  return trainModel(project,'adaptivePlus',progress,region);
+}
+async function trainModel(project, quality, onProgress, region=null) {
   const st = await project.gpuStatus();
   if (!st.ok) throw new Error(`Gaussian splats need a graphics processor through WebGPU (${st.why}); it is in Chrome and Edge, and Safari 26 on iPhone, iPad and Mac`);
   if (st.software && project.processing !== 'gpu') throw new Error('Gaussian splats need a graphics processor, and this browser offers only a software one (too slow); set Processing to GPU in the options to try anyway');
@@ -465,8 +470,9 @@ async function trainModel(project, quality, onProgress) {
   // training adds the rest)
   // (a phone scan: its LiDAR points and frames)
   const scan = project.scan, cc = project.cache3d?.cloud, ak = '|' + areaKey(scan ? null : project.areaENU?.() || null);
-  const cloud = scan ? scan.cloud : cc && cc.r === project.recon && cc.key.endsWith(ak) ? cc.cloud : await fullCloud(project, 'medium', onProgress);
-  const side = Math.min(D.side, project.photoCap || Infinity), steps = project.splatSteps || D.steps, maxN = D.maxN, budget = project.splatBudget ?? (small ? PHOTO_BUDGET.phone : PHOTO_BUDGET.other);
+  const sourceCloud = scan ? scan.cloud : cc && cc.r === project.recon && cc.key.endsWith(ak) ? cc.cloud : await fullCloud(project, 'medium', onProgress);
+  const cloud=region?regionCloud(sourceCloud,region):sourceCloud;
+  const side = Math.min(D.side, project.photoCap || Infinity), steps = project.splatSteps || D.steps, maxN = region ? (small ? 275000 : 700000) : D.maxN, budget = project.splatBudget ?? (small ? PHOTO_BUDGET.phone : PHOTO_BUDGET.other);
   const ims = scan ? scan.views : await photos3D(project, 'Training Gaussian splats', false), ds = project.ds;
   const views = scan ? scan.views.map((v) => ({ file: v.file, K: v.K, R: v.R, C: v.C })) : ims.map((im) => ({ file: project.files.get(im.id), K: ds.cameras[im.cam].K, R: im.R, C: im.C }));
   // the scene's size: how far the cameras are spread (or the points, for one spot)
@@ -500,7 +506,7 @@ async function trainModel(project, quality, onProgress) {
   let res;
   const session = Q.plus ? newScratchSession() : null;
   try {
-    res = await project.pool.run('splat', { plus: !!Q.plus, pageSession: session?.name, decodedBudget, previewLimit: project.liveSplatPreview === true ? (small ? 32768 : 98304) : 0, views, pts: init, init, side, steps, maxN, extent, box, budget, adaptive: !!Q.adaptive, surface: !!Q.surface, prune: !!Q.prune, errGrow: !!Q.errGrow, depth: project.splatDepth ?? (scan && Q.adaptive ? 0.25 : Q.depth ?? 0), sh: !!(project.splatSH ?? Q.sh), crop: project.splatCrop !== false, shorten: project.splatShorten === true ? SHORTEN : project.splatShorten || null }, [], (p) => {
+    res = await project.pool.run('splat', { plus: !!Q.plus, pageSession: session?.name, decodedBudget, previewLimit: !region && project.liveSplatPreview === true ? (small ? 32768 : 98304) : 0, views, pts: init, init, side, steps, maxN, extent, box, budget, adaptive: !!Q.adaptive, surface: !!Q.surface, prune: !!Q.prune, errGrow: !!Q.errGrow, depth: project.splatDepth ?? (scan && Q.adaptive ? 0.25 : Q.depth ?? 0), sh: !!(project.splatSH ?? Q.sh), crop: !!region || project.splatCrop !== false, shorten: project.splatShorten === true ? SHORTEN : project.splatShorten || null }, [], (p) => {
       const label = `Training the Gaussian splats (${Q.label.toLowerCase()})`;
       if (typeof p === 'number') onProgress(label, p);
       else if (p?.preview) onProgress(label, p.f, p.preview);
