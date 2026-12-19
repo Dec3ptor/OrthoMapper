@@ -88,7 +88,7 @@ fn field(p:vec2f)->f32{
 export function liveEnvironment(root,get,draw,upload) {
   const start=document.createElement('button'),panel=document.createElement('section');
   const credit=document.createElement('small'),rain=document.createElement('canvas');
-  start.className='btn small sm-start';start.textContent='Live environment';
+  start.hidden=true;start.className='btn small sm-start';start.textContent='Live environment';
   root.querySelector('.v3-bar').prepend(start);
   panel.className='sm-panel om-objects om-live';
   panel.innerHTML=`<div class="sm-row"><strong>Live environment</strong><select aria-label="Weather"><option>Daylight</option><option>Golden hour</option><option>Overcast</option><option>Rain</option><option>Snow</option><option>Night</option></select><button data-done>Done</button></div>

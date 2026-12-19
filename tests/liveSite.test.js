@@ -67,3 +67,22 @@ test('solar direction in ENU is normalised and follows local solar time',()=>{
   }
   assert.ok(sunVector(12,-38,355)[2]>sunVector(12,-38,172)[2]);
 });
+
+import {pointPreview} from '../js/pointPreview.js';
+test('software fallback draws and selects the nearest visible point',t=>{
+  const prev=globalThis.document,ro=globalThis.ResizeObserver;
+  t.after(()=>{globalThis.document=prev;globalThis.ResizeObserver=ro;});
+  let pixels;
+  const ctx={createImageData:(w,h)=>({data:new Uint8ClampedArray(w*h*4)}),
+    putImageData:image=>pixels=image.data,fillRect(){},drawImage(){}};
+  const canvas={clientWidth:80,clientHeight:40,getContext:type=>type==='2d'?ctx:null,remove(){}};
+  globalThis.document={createElement:()=>({...canvas})};
+  globalThis.ResizeObserver=class{observe(){}disconnect(){}};
+  const v=pointPreview(canvas),S=new Float32Array(32);
+  S[12]=1;S[29]=1;S[18]=.1;
+  v.update(S,2);
+  assert.ok(pixels.some(Boolean));
+  v.scene(false).paint(()=>false);
+  assert.ok(!pixels.some(Boolean));
+  v.close();
+});

@@ -1,8 +1,11 @@
 // A lightweight point view for browsers without WebGPU and partial downloads.
 export function pointPreview(canvas) {
   const gl=canvas.getContext('webgl',{antialias:false});
-  if(!gl) return null;
-  const program=gl.createProgram();
+  const ctx=gl?null:canvas.getContext('2d');
+  if(!gl&&!ctx)return null;
+  let program,buf;
+  if(gl){
+  program=gl.createProgram();
   function shader(type,source){
     const s=gl.createShader(type);
     gl.shaderSource(s,source); gl.compileShader(s); gl.attachShader(program,s); gl.deleteShader(s);
@@ -16,15 +19,45 @@ export function pointPreview(canvas) {
   gl.linkProgram(program);
   if(!gl.getProgramParameter(program,gl.LINK_STATUS))return null;
   gl.useProgram(program);gl.enable(gl.DEPTH_TEST);
-  const buf=gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER,buf);
+  buf=gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER,buf);
   for(const [name,off] of [['p',0],['c',12]]){
     const i=gl.getAttribLocation(program,name); gl.enableVertexAttribArray(i);gl.vertexAttribPointer(i,3,gl.FLOAT,false,24,off);
+  }
+  }
+  // No graphics acceleration. Reuse the same camera and visibility rules
+  // as picking. Bound image memory even on a large desktop monitor.
+  function software(){
+    if(!model)return;
+    const w=canvas.width,h=canvas.height,r=Math.min(1,1400/Math.max(w,h));
+    const W=Math.ceil(w*r),H=Math.ceil(h*r);
+    const target=document.createElement('canvas');
+    target.width=W;target.height=H;
+    const g=target.getContext('2d'),image=g.createImageData(W,H),pixels=image.data;
+    const depth=new Float32Array(W*H).fill(Infinity);
+    const {S,n,stride,style}=model,scene=api.scene(false),p=[];
+    for(let i=0;i<n;i+=stride){
+      const o=16*i,tint=style?.(i);
+      if(S[o+3]<-2||tint===false||!scene.project(S[o],S[o+1],S[o+2],p))continue;
+      const x=Math.floor(p[0]*r),y=Math.floor(p[1]*r);
+      if(x<0||y<0||x>=W-1||y>=H-1)continue;
+      for(let a=0;a<4;a++){
+        const j=x+y*W+(a&1)+(a>>1)*W;
+        if(p[2]>=depth[j])continue;
+        depth[j]=p[2];
+        for(let k=0;k<3;k++)pixels[4*j+k]=255*(tint?tint[k]:S[o+12+k]);
+        pixels[4*j+3]=255;
+      }
+    }
+    g.putImageData(image,0,0);
+    ctx.fillStyle='#111c20';ctx.fillRect(0,0,w,h);ctx.drawImage(target,0,0,w,h);
+    target.width=target.height=1;
   }
   let yaw=0,pitch=-.55,zoom=1,count=0,drag;
   let model;
   function draw(){
     canvas.width=canvas.clientWidth||320; canvas.height=canvas.clientHeight||200;
     const w=canvas.width,h=canvas.height,k=Math.min(w,h)*zoom;
+    if(!gl){software();api.onDraw?.();return;}
     gl.viewport(0,0,w,h);gl.clearColor(.06,.1,.11,1);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
     gl.uniform4f(gl.getUniformLocation(program,'view'),yaw,pitch,k/w,k/h); gl.drawArrays(gl.POINTS,0,count);
     api.onDraw?.();
@@ -35,6 +68,7 @@ export function pointPreview(canvas) {
   canvas.onwheel=e=>{e.preventDefault();zoom=Math.min(30,Math.max(.1,zoom*Math.exp(-e.deltaY*.001)));draw()};
   const obs=new ResizeObserver(draw);obs.observe(canvas);
   function upload(){
+    if(!gl){draw();return;}
     const {S,n,stride,centre,scale,style,data}=model;
     count=0;
     for(let i=0;i<n;i+=stride){
@@ -61,7 +95,7 @@ export function pointPreview(canvas) {
       return Number.isFinite(out[0]+out[1]+out[2]);
     }};
   },update(S,n){
-    const stride=Math.ceil(n/200000), data=new Float32Array(6*Math.ceil(n/stride));
+    const stride=Math.ceil(n/200000), data=gl?new Float32Array(6*Math.ceil(n/stride)):null;
     let lo=[Infinity,Infinity,Infinity],hi=lo.map(()=>-Infinity);count=0;
     for(let i=0;i<n;i+=stride){
       if(S[i*16+3]<-2)continue;
@@ -72,6 +106,6 @@ export function pointPreview(canvas) {
     const scale=1.8/Math.max(.001,...hi.map((x,j)=>x-lo[j]));
     model={S,n,stride,centre:lo.map((x,i)=>(x+hi[i])/2),scale,data};
     upload();
-  },close(){api.onDraw=null;model=null;obs.disconnect();gl.deleteBuffer(buf);gl.deleteProgram(program);canvas.remove()}};
+  },close(){api.onDraw=null;model=null;obs.disconnect();gl?.deleteBuffer(buf);gl?.deleteProgram(program);canvas.remove()}};
   return api;
 }
