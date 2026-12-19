@@ -21,18 +21,31 @@ export function pointPreview(canvas) {
     const i=gl.getAttribLocation(program,name); gl.enableVertexAttribArray(i);gl.vertexAttribPointer(i,3,gl.FLOAT,false,24,off);
   }
   let yaw=0,pitch=-.55,zoom=1,count=0,drag;
+  let model;
   function draw(){
     canvas.width=canvas.clientWidth||320; canvas.height=canvas.clientHeight||200;
     const w=canvas.width,h=canvas.height,k=Math.min(w,h)*zoom;
     gl.viewport(0,0,w,h);gl.clearColor(.06,.1,.11,1);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
     gl.uniform4f(gl.getUniformLocation(program,'view'),yaw,pitch,k/w,k/h); gl.drawArrays(gl.POINTS,0,count);
+    api.onDraw?.();
   }
   canvas.onpointerdown=e=>{canvas.setPointerCapture(e.pointerId);drag=[e.clientX,e.clientY]};
   canvas.onpointermove=e=>{if(drag){yaw+=(e.clientX-drag[0])*.01; pitch+=(e.clientY-drag[1])*.01;drag=[e.clientX,e.clientY];draw()}};
   canvas.onlostpointercapture=()=>drag=null;
   canvas.onwheel=e=>{e.preventDefault();zoom=Math.min(30,Math.max(.1,zoom*Math.exp(-e.deltaY*.001)));draw()};
   const obs=new ResizeObserver(draw);obs.observe(canvas);
-  return {update(S,n){
+  const api={scene(metric){
+    if(!model)return null;
+    const {S,n,stride,centre,scale}=model;
+    const a=Math.cos(yaw), b=Math.sin(yaw), c=Math.cos(pitch), d=Math.sin(pitch);
+    const w=canvas.width,h=canvas.height,k=Math.min(w,h)*zoom*scale/2;
+    return {canvas,S,n,stride,metric,visible:()=>true,project(x,y,z,out){
+      x-=centre[0]; y-=centre[1]; z-=centre[2];
+      const v=b*x+a*y;
+      out[0]=w/2+k*(a*x-b*y); out[1]=h/2-k*(c*v-d*z); out[2]=-(d*v+c*z);
+      return Number.isFinite(out[0]+out[1]+out[2]);
+    }};
+  },update(S,n){
     const stride=Math.ceil(n/200000), data=new Float32Array(6*Math.ceil(n/stride));
     let lo=[Infinity,Infinity,Infinity],hi=lo.map(()=>-Infinity);count=0;
     for(let i=0;i<n;i+=stride){
@@ -44,6 +57,8 @@ export function pointPreview(canvas) {
     }
     const scale=1.8/Math.max(.001,...hi.map((x,j)=>x-lo[j]));
     for(let i=0;i<count;i++)for(let j=0;j<3;j++)data[i*6+j]=(data[i*6+j]-(lo[j]+hi[j])/2)*scale;
+    model={S,n,stride,centre:lo.map((x,i)=>(x+hi[i])/2),scale};
     gl.bufferData(gl.ARRAY_BUFFER,data,gl.STATIC_DRAW);draw();
-  },close(){obs.disconnect();gl.deleteBuffer(buf);gl.deleteProgram(program);canvas.remove()}};
+  },close(){api.onDraw=null;model=null;obs.disconnect();gl.deleteBuffer(buf);gl.deleteProgram(program);canvas.remove()}};
+  return api;
 }

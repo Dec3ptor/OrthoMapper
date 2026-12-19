@@ -659,3 +659,20 @@ main[data-view="split"] .map-workspace { display:flex; }
 .gal-pic { margin: 0; display: grid; gap: 4px; }
 .gal-pic img { width: 100%; aspect-ratio: 4 / 3; object-fit: cover; border-radius: 10px; background: #1b2427; }
 .gal-pic figcaption { color: var(--ink2); }
+
+/* Splat measurement controls, shared by the mapper and standalone viewer. */
+.view3d .sm-overlay { position:absolute; inset:0; width:100%; height:100%; pointer-events:none; font:600 13px system-ui; }
+.sm-open .v3-bar,.sm-open #v3Hint,.sm-open #v3Opts,.sm-open #v3Make,.v3-video-open .sm-start {display:none!important}
+.sm-open canvas {cursor:crosshair}
+.sm-panel {position:absolute; bottom:max(10px,env(safe-area-inset-bottom)); left:50%; transform:translateX(-50%); width:min(470px,96%); box-sizing:border-box; max-height:48%; overflow:auto; background:#10242bf5; color:#f4ffff; border:1px solid #47616a; padding:10px; border-radius:15px; font:14px/1.4 system-ui; z-index:5}
+.sm-panel [hidden],.sm-panel[hidden],.sm-start[hidden] {display:none!important}
+.sm-row {display:flex; align-items:center; flex-wrap:wrap; gap:6px}
+.sm-panel :is(button,input,select) {border:1px solid #52707b; border-radius:8px; padding:6px 8px; background:#213c46; color:white; min-height:36px; font-size:14px}
+.sm-panel input {width:76px; font-size:16px}
+.sm-panel select,.sm-panel small {flex:1; min-width:105px}
+.sm-panel button:disabled {opacity:.5}
+.sm-panel button:not(:disabled) {cursor:pointer}
+.sm-panel [data-settings] {margin-top:6px}
+.sm-panel output {display:block; margin:8px 0; color:#71f2d3; font-weight:600}
+.sm-panel small {color:#ccdce2}
+.sm-panel svg {width:100%; max-height:60px;background:#0b1b21}

@@ -63,7 +63,7 @@ body.sv { display: flex; flex-direction: column; height: 100%; height: 100dvh; o
 .sv-link { border: 0; background: none; padding: 4px 2px; color: var(--accent); font-weight: 600; font-size: 14px; text-decoration: underline; text-underline-offset: 2px; }
 .sv-hero .sv-link { color: #fff; }
 .sv-keeper { margin: 0; padding: 8px 12px; border-radius: 10px; background: rgba(255,255,255,.12); color: #fff; }
-.point-only .v3-bar > :not(#v3Download), .point-only #v3VideoBtn, .point-only #v3Hint {display:none}
+.point-only .v3-bar > :not(#v3Download):not(.sm-start), .point-only #v3VideoBtn, .point-only #v3Hint {display:none}
 .point-only .v3-bar::before{content:"WebGL points · drag to turn";margin-right:auto}
 .point-only #v3Download{display:inline-flex}
 #privateModels:empty{display:none}

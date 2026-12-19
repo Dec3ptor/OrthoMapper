@@ -11,6 +11,8 @@ import { SF, SH1, HF, splatData, depthOrder, tidySplats } from './splat.js';
 import { MOVES, cameraPath, recordedPath, videoSize, pickEncoder, encodeMP4, recordFrames, viewEye, viewFrom, shotPath, evenTimes, pathFromMove, fovOfMM, mmOfFov } from './video.js';
 import { heightFn, quantile } from './surface.js';
 import { projectDSM } from './meshdsm.js';
+import { measurePanel } from './measurePanel.js';
+import { cameraProjection } from './splatMeasure.js';
 import { RAMPS } from './measure.js';
 
 const FOV = (45 * Math.PI) / 180, SAMPLES = 4;
@@ -752,6 +754,24 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
     Z.sb.destroy(); Z.ob.destroy(); Z.hb?.destroy(); Z.sorter?.terminate(); Z.sorter = null;
   }
 
+  let pointView = null;
+  const measures = measurePanel(els.root, () => {
+    if (!open || pe.open || videoBusy || vid.preview || vid.timer) return null;
+    const p = getProject(), file = p.splatFile;
+    const metric = file ? !!file.own : !!(p.ds?.frame || p.scan);
+    if (pointView) return pointView.scene(metric);
+    const z = G?.splats;
+    if (!model || view.show !== 'splats' || !z?.S || making?.what === 'splats') return null;
+    const w = canvas.clientWidth, h = canvas.clientHeight;
+    const { vp } = viewMatrix(view, size[0] || w, size[1] || h);
+    return { canvas, S:z.S, n:z.trained, metric,
+      visible:i=>z.D[i*SF+3]>0, project:cameraProjection(vp, model.origin, w, h) };
+  });
+  function attachPointView(v) {
+    pointView = v;
+    v.onDraw = measures.draw;
+    measures.draw();
+  }
   function draw() {
     if (!open || videoBusy) return;
     els.root.dataset.drawing = 1; // until the picture is on screen (for tests)
@@ -840,6 +860,7 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
     dev.queue.submit([enc.finish()]);
     $('v3Compass').style.transform = `rotate(${-view.yaw}rad)`;
     drawPathOverlay();
+    measures.draw();
     if (copyMode) {
       copying = true;
       const buf = rb, d = dev;
@@ -922,7 +943,7 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
   canvas.addEventListener('pointerdown', (ev) => {
     canvas.setPointerCapture(ev.pointerId);
     ptrs.set(ev.pointerId, { x: ev.offsetX, y: ev.offsetY });
-    if (ev.pointerType !== 'mouse' && ptrs.size === 1) {
+    if (!measures.active() && ev.pointerType !== 'mouse' && ptrs.size === 1) {
       const now = performance.now();
       if (now - lastTap < 320) { centreOn(ev.offsetX, ev.offsetY); lastTap = 0; } else lastTap = now;
     }
@@ -953,11 +974,12 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
   canvas.addEventListener('pointerup', up);
   canvas.addEventListener('pointercancel', up);
   canvas.addEventListener('contextmenu', (ev) => ev.preventDefault());
-  canvas.addEventListener('dblclick', (ev) => { centreOn(ev.offsetX, ev.offsetY); });
+  canvas.addEventListener('dblclick', (ev) => { if (!measures.active()) centreOn(ev.offsetX, ev.offsetY); });
   canvas.addEventListener('wheel', (ev) => { ev.preventDefault(); if (videoBusy) return; if (pe.open) pathMoved(); zoom(Math.exp(ev.deltaY * (ev.deltaMode === 1 ? 0.05 : 0.0015))); clampView(); draw(); }, { passive: false });
   window.addEventListener('keydown', (ev) => {
     if (!open || ev.key !== 'Escape') return;
-    if (videoBusy) vid.cancel = true;
+    if (measures.active()) measures.close();
+    else if (videoBusy) vid.cancel = true;
     else if (vid.timer) stopRec();
     else if (vid.preview) stopPreview();
     else if (pe.play) { stopPathPlay(); pathUI(); }
@@ -1646,6 +1668,7 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
     showOpts(false); $('v3Make').hidden = true;
     stopPreview(); stopRec(false); vid.cancel = true; showVideo(false);
     if (pe.open) { pe.open = false; stopPathPlay(); $('v3Path').hidden = true; els.root.classList.remove('v3-pathing'); drawPathOverlay(); }
+    measures.close(); pointView = null;
     open = false; loading++;
     els.root.hidden = true;
     document.body.classList.remove('v3-open');
@@ -1684,7 +1707,7 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
     } catch (e) { console.warn('No picture of the view', e); return null; } finally { T?.destroy(); }
   }
 
-  return { open: openView, close, forget, pauseForSave, state, snapshot, get isOpen() { return open; } };
+  return { attachPointView, open: openView, close, forget, pauseForSave, state, snapshot, get isOpen() { return open; } };
 }
 
 export { DETAIL };

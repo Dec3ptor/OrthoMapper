@@ -2,7 +2,7 @@
 // opens one in the app's own 3D view (viewer3d.js: the same splat drawing, sorting, tidy edges,
 // video maker and camera paths), as the app shows a splat file it opened. Nothing is placed on a
 // map here: a file is shown upright, as it is.
-import { streamCompact } from './compact.js';
+import { streamCompact, located } from './compact.js';
 import { pointPreview } from './pointPreview.js';
 let fallback, ticket=0;
 import { initViewer3d } from './viewer3d.js';
@@ -118,10 +118,14 @@ async function showFile(blob, name, info = {}) {
   setLoad(name, 'Reading the file…', 1);
   await new Promise((r) => setTimeout(r, 30));
   if(mine!==ticket)return;
-  const raw = /\.splat$/i.test(name) ? await streamCompact(blob,(S,n,total)=>{
+  const progress = (S,n,total) => {
     if(mine!==ticket)throw new DOMException('Cancelled','AbortError');
     setLoad(name,'Decoding '+fmt(n)+' splats',n/total);
-  },loadCtl?.signal) : read3DFile(await blob.arrayBuffer(), name);
+  };
+  let raw;
+  if (!/[.]splat$/i.test(name)) raw = read3DFile(await blob.arrayBuffer(), name);
+  else if (info.item?.origin) raw = await located(blob,info.item.origin,progress,loadCtl?.signal);
+  else raw = await streamCompact(blob,progress,loadCtl?.signal);
   if(mine!==ticket)return;
   const mesh = raw.kind === 'mesh';
   if (mesh ? !raw.mesh.nt : !raw.n) throw new Error(`There are no ${mesh ? 'triangles' : 'splats'} in ${name}`);
@@ -153,6 +157,7 @@ async function showFile(blob, name, info = {}) {
     fallback=pointPreview(cv);
     if(fallback){
       fallback.update(sf.placed.S,sf.n);
+      viewer.attachPointView(fallback);
       root.classList.add('point-only');
       root.querySelector('#v3Msg').hidden=true;
     } else cv.remove();
@@ -522,7 +527,7 @@ async function privateModels(){
   list.replaceChildren();
   for(const key of (await c.keys()).reverse()){
     const r=await c.match(key), item=JSON.parse(decodeURIComponent(r.headers.get('x-info')));
-    list.append(card({...item,title:item.title||item.name,line:'Private · '+(item.captured||ago(item.t)),onOpen:async()=>showFile(await (await c.match(key)).blob(),item.name).catch(report),
+    list.append(card({...item,title:item.title||item.name,line:'Private · '+(item.captured||ago(item.t)),onOpen:async()=>showFile(await (await c.match(key)).blob(),item.name,{item}).catch(report),
       acts:[{ic:'↗',title:'Open privately in OrthoMapper',fn:()=>{location.href='./?private='+item.id}},
         {ic:'×',title:'Remove private copy',fn:async()=>{if(confirm('Delete this private copy?')){await c.delete(key);privateModels()}}}]}));
   }
