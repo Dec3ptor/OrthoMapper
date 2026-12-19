@@ -614,6 +614,7 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
     if (!mode) return;
     for (const [id, on] of [['v3MakeProg', mode === 'progress'], ['v3MakeCancel', mode === 'progress'], ['v3MakeGo', mode !== 'progress'], ['v3MakeAlt', mode !== 'progress']]) $(id).hidden = !on;
     card.dataset.mode = mode;
+    $('qualityOffer').hidden = mode !== 'splats' || !!project.splatFile;
     const live = mode === 'progress' && isS && !!G?.live;
     card.classList.toggle('live-preview', live);
     $('v3MakeClose').setAttribute('aria-label', mode === 'progress' ? 'Hide progress' : 'Not now');
@@ -631,7 +632,10 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
     if (mode === 'splats') {
       const other = shown ? splatKeyName(shown.skey) : null;
       $('v3MakeTitle').textContent = 'Photoreal';
-      $('v3MakeText').textContent = 'Make splats from your ' + (scan ? 'scan' : 'photos') + ' using Adaptive.' + (project.mobile ? ' Keep the app open while it runs.' : '');
+      const plus = splatQuality.get() === 'adaptivePlus';
+      const text = plus ? 'Adaptive+ checks neighbouring surfaces and keeps training pixels lossless after decoding. Large jobs use temporary storage and may take longer.'
+        : 'Make splats from your ' + (scan ? 'scan' : 'photos') + ' using Adaptive.';
+      $('v3MakeText').textContent = text + (project.mobile ? ' Keep the app open while it runs.' : '');
       $('v3MakeGo').textContent = 'Make splats';
       $('v3MakeAlt').textContent = other ? `Keep ${other.replace(/ splats/, '').toLowerCase()}` : 'Not now';
       return;
@@ -648,7 +652,13 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
     const m = model.mesh, P = model.points, Z = view.show === 'splats' ? G?.splats : null;
     liveToggle.disabled = making?.what === 'splats';
     $('v3SavePly').hidden = !Z || !!making;
-    $('v3Rebuild').hidden = Z?.skey !== 'adaptive' || !!getProject().splatFile || !!making;
+    const q = splatQuality.get();
+    for (const id of ['makeQuality','trainingQuality']) {
+      const select = $(id);
+      select.disabled = !!making || !!splatTraining(getProject());
+      if (select.value !== q) select.value = q;
+    }
+    $('v3Rebuild').hidden = !Z || Z.skey !== wantKey() || !['adaptive','adaptivePlus'].includes(q) || !!getProject().splatFile || !!making;
     $('surfaceViews').hidden = !Z?.surface;
     let what;
     if (Z && model.scan?.file) what = `${model.scan.name}: ${fmt(Z.n)} splats`;
@@ -1039,6 +1049,17 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
   const showOpts = (on) => { opts.hidden = !on; optsBtn.setAttribute('aria-expanded', String(on)); optsBtn.classList.toggle('on', on); els.root.classList.toggle('v3-opts-open', on); };
   optsBtn.addEventListener('click', () => showOpts(opts.hidden));
   canvas.addEventListener('pointerdown', () => showOpts(false));
+  for (const id of ['makeQuality','trainingQuality']) $(id).addEventListener('change', e => {
+    if (making || getProject().splatFile) return;
+    splatQuality.set(e.target.value);
+    showOpts(false);
+    splatDismissed = false;
+    // Drop rendering duplicates only. Both trained presets stay in the project.
+    if (G?.splats && G.splats.skey !== wantKey()) {
+      dropSplats(G.splats); G.splats = null;
+    }
+    if (open && dev) { loadSplats(); updateCard(); draw(); }
+  });
   // the card's buttons
   $('v3Rebuild').addEventListener('click', () => {
     showOpts(false);

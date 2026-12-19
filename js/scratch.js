@@ -33,7 +33,11 @@ export async function writeScratch(session, name, bytes) {
       try {
         h.truncate(0);
         let at = 0;
-        while (at < bytes.byteLength) at += h.write(new Uint8Array(bytes.buffer, bytes.byteOffset + at, bytes.byteLength - at), { at });
+        while (at < bytes.byteLength) {
+          const count = h.write(new Uint8Array(bytes.buffer, bytes.byteOffset + at, bytes.byteLength - at), { at });
+          if (!count) return false;
+          at += count;
+        }
         h.flush();
       } finally { h.close(); }
     } else if (fh.createWritable) {

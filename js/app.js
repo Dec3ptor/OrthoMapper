@@ -1738,7 +1738,7 @@ for (const id of KEPT3D) $(id).addEventListener('change', save3d);
 function activeQuality() {
   if (project.savedQuality && splatMade(project, project.savedQuality, !!project.splatShorten)) return project.savedQuality;
   project.splatShorten = false;
-  return 'adaptive';
+  return project.trainingQuality === 'adaptivePlus' ? 'adaptivePlus' : 'adaptive';
 }
 
 // ---------------- 3D view ----------------
@@ -1746,7 +1746,11 @@ viewer3d = initViewer3d({
   els: { root: $('view3d') }, getProject: () => project, fmt, report,
   detail: { get: () => $('meshDetail').value, set: (v) => { $('meshDetail').value = v; save3d(); } },
   method: { get: () => $('meshMethod').value, set: (v) => { $('meshMethod').value = v; save3d(); } },
-  splatQuality: { get: activeQuality },
+  splatQuality: { get: activeQuality, set: (quality) => {
+    project.savedQuality = null;
+    project.splatShorten = false;
+    project.trainingQuality = quality;
+  } },
   splatShorten: { get: () => !!project.splatShorten },
   onDownload: async (say, show) => {
     if (busy) return;
@@ -1838,7 +1842,8 @@ function applyProjectUI(ui) {
   save3d();
   const saved = project.cache3d?.splats || {};
   const preferred = splatKeyOf(ui.export3d?.splatQuality, ui.shorten);
-  const key = saved.adaptive ? 'adaptive' : saved[preferred] ? preferred : Object.keys(saved)[0];
+  const key = saved[preferred] ? preferred : saved.adaptive ? 'adaptive' : Object.keys(saved)[0];
+  project.trainingQuality = ui.export3d?.splatQuality === 'adaptivePlus' ? 'adaptivePlus' : 'adaptive';
   project.savedQuality = key?.split('+')[0];
   project.splatShorten = !!key?.endsWith('+short');
 }

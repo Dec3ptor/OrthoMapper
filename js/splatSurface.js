@@ -68,9 +68,28 @@ export function alignThin(S,o,R,axis,p,score,A) {
   return true;
 }
 
+// Estimate continuity from adjacent PCA patches without a second point index.
+// Only compare neighbours close to the tangent plane. A roof step or sharp
+// change in normal vetoes the extra constraint. Normal signs are arbitrary.
+const offsets=[[1,0,0],[-1,0,0],[0,1,0],[0,-1,0],[0,0,1],[0,0,-1]];
+export function continuity(p,planeAt,step) {
+  if (p.continuity !== undefined) return p.continuity;
+  let votes=0;
+  for (const [i,j,k] of offsets) {
+    if (Math.abs(i*p.nx+j*p.ny+k*p.nz)>.72) continue;
+    const q=planeAt((p.a+i)*6*step,(p.b+j)*6*step,(p.c+k)*6*step);
+    if (!q) continue;
+    const dx=q.x-p.x,dy=q.y-p.y,dz=q.z-p.z;
+    const residual=Math.max(Math.abs(dx*p.nx+dy*p.ny+dz*p.nz),Math.abs(dx*q.nx+dy*q.ny+dz*q.nz));
+    if (residual>.55*step || Math.abs(p.nx*q.nx+p.ny*q.ny+p.nz*q.nz)<.98) return p.continuity=-1;
+    votes++;
+  }
+  return p.continuity=votes>=2 ? 1 : 0;
+}
+
 // Sample the flight evenly. Count independently supported and contradicted
 // sight lines. A point behind the first surface is occluded, not contradicted.
-export function surfaceGuide(cloud, cameras) {
+export function surfaceGuide(cloud, cameras, {plus=false}={}) {
   const spacing=cloud.spacing || 0.05;
   const step=spacing*Math.min(3,Math.sqrt(Math.max(1,cloud.sampleRatio || 1)));
   const planeAt=planes(cloud.xyz,cloud.n,step);
@@ -120,7 +139,7 @@ export function surfaceGuide(cloud, cameras) {
   const distance=(p,x,y,z)=>(x-p.x)*p.nx+(y-p.y)*p.ny+(z-p.z)*p.nz;
   function refine(S,n,mean,A) {
     const drop=new Uint8Array(n);
-    let removed=0, flattened=0, clipped=0;
+    let removed=0, flattened=0, clipped=0, reinforced=0, edges=0;
     for (let i=0;i<n;i++) {
       const o=i*SF,x=S[o],y=S[o+1],z=S[o+2];
       const p=planeAt(x,y,z), e=observe(x,y,z);
@@ -165,19 +184,25 @@ export function surfaceGuide(cloud, cameras) {
         if (a>alignment) { alignment=a; axis=j; }
       }
       if (alignment<0.93) continue;
+      const agreement=plus ? continuity(p,planeAt,step) : 0;
+      if (agreement<0) { edges++; continue; }
+      // Extra pressure only on supported, already thin splats, near the plane.
+      const stable=agreement>0 && score>=160 && Math.abs(dist)<.45*step &&
+        S[o+4+axis]+.4<Math.min(S[o+4+(axis+1)%3],S[o+4+(axis+2)%3]);
+      if (stable) reinforced++;
       alignThin(S,o,R,axis,p,score,A);
       // Pull gently towards the plane and limit thickness along the normal.
       // Preserve tangent detail and let subsequent training correct the fit.
-      const weight=0.35*score/255;
+      const weight=(stable ? 0.5 : 0.35)*score/255;
       S[o]-=weight*dist*p.nx; S[o+1]-=weight*dist*p.ny; S[o+2]-=weight*dist*p.nz;
-      const q=o+4+axis, excess=S[q]-Math.log(0.35*step);
+      const q=o+4+axis, excess=S[q]-Math.log((stable ? 0.25 : 0.35)*step);
       if (excess>0) {
         S[q]-=Math.min(0.5,weight*excess);
         if (A) A[2*o+8+axis]=A[2*o+12+axis]=0;
         flattened++;
       }
     }
-    return {drop,removed,flattened,clipped};
+    return {drop,removed,flattened,clipped,reinforced,edges};
   }
 
   function finish(S,n) {
