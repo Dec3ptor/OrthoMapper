@@ -53,6 +53,7 @@
         <p id="sfStatus" class="small" role="status"></p>
       </div>
 
+      <details id="siteReview" class="card"><summary>Survey timeline and field notes</summary></details>
       <div class="card" id="cardInput">
         <h2><span class="num">1</span> Photos and flight logs</h2>
         <div id="drop" tabindex="0">
@@ -62,6 +63,7 @@
             <label class="btn primary">Choose files<input type="file" id="pickFiles" multiple accept=".jpg,.jpeg,.JPG,.mrk,.csv,.gpx,.kml,.srt,.txt,.tsv,.omproj,.zip,.glb,.ply,.splat,.spz" hidden></label>
             <label class="btn" title="A project saved here before (.omproj): the map, the results, the 3D models and splats">Open project<input type="file" id="pickProject" accept=".omproj" hidden></label>
             <label class="btn" title="Gaussian splats or a 3D model saved before: .glb (splats with KHR_gaussian_splatting, or a model), .ply or .splat. View it in 3D, and use it as the site for planning and the simulator">Open 3D file<input type="file" id="pickSplats" accept=".glb,.ply,.splat,.spz" hidden></label>
+            <a class="btn" href="viewer.html" title="A light page that only shows splats and 3D models: the shared gallery, your GitHub or Hugging Face folder, a link, or this device. Opens faster and uses less memory than the whole app">Splat viewer</a>
           </div>
         </div>
         <div id="splatRecovery" hidden>
@@ -530,6 +532,8 @@
 <script type="module" src="js/app.js"></script>
 <div id="view3d" class="view3d" hidden role="dialog" aria-label="3D view">
   <canvas id="v3Canvas"></canvas>
+  <!-- a camera path being made, drawn over the model (on the screen only) -->
+  <canvas id="v3PathOverlay" class="v3-path-overlay" hidden aria-hidden="true"></canvas>
   <div class="v3-top">
     <strong>3D view</strong>
     <span id="v3Status" class="v3-status"></span>
@@ -542,6 +546,9 @@
   <div id="v3Make" class="v3-make" hidden role="region" aria-live="polite">
     <div class="v3-make-head"><b id="v3MakeTitle"></b><button id="v3MakeClose" class="v3-make-x" aria-label="Not now" title="Not now">✕</button></div>
     <p id="v3MakeText" class="small"></p>
+    <label class="v3-make-q" id="qualityOffer" hidden>Generation
+      <select id="makeQuality"><option value="adaptive">Adaptive</option><option value="adaptivePlus">Adaptive+</option></select>
+    </label>
     <div id="v3MakeProg" class="v3-make-prog" hidden><div class="v3-make-bar"><i id="v3MakeFill"></i></div><span id="v3MakePct" class="small"></span></div>
     <div class="v3-make-btns"><button id="v3MakeGo" class="btn primary"></button><button id="v3MakeAlt" class="btn"></button><button id="v3MakeCancel" class="btn" hidden>Cancel</button></div>
   </div>
@@ -551,6 +558,9 @@
     <label data-for="mesh">Height <input type="range" id="v3Exag" min="1" max="5" step="0.5" value="1"> <span id="v3ExagVal">×1</span></label>
     <label data-for="mesh points" data-map>Model <select id="v3Method"><option value="auto">Auto</option><option value="height">Height map (quick)</option><option value="full">Full 3D (walls; slow the first time)</option></select></label>
     <label data-for="mesh points" data-map>Detail <select id="v3Detail"><option value="low">Low</option><option value="medium">Medium</option><option value="high">High</option></select></label>
+    <label data-for="splats" id="generationOption">Generation
+      <select id="trainingQuality"><option value="adaptive">Adaptive</option><option value="adaptivePlus">Adaptive+</option></select>
+    </label>
     <label data-for="splats" id="liveSplatOption"><input type="checkbox" id="liveSplatPreview">Live training preview</label>
     <button id="v3Rebuild" class="btn small" hidden>Regenerate splats</button>
     <div data-for="splats" id="surfaceViews" hidden>
@@ -562,18 +572,19 @@
       <span id="surfaceNote" aria-live="polite"></span>
     </div>
     <label data-for="splats" title="Hide the splats that are plainly wrong: the huge or stretched ones and the thin haze round the edge of the site (only hidden: the file keeps them)">Edges <select id="v3Tidy"><option value="0">Show all</option><option value="1">Tidy</option><option value="2">Tidy more</option></select></label>
-    <div class="row wrap" data-for="mesh points splats"><button id="v3Top" class="btn small">View from above</button><button id="v3SavePly" class="btn small primary" hidden>Save splats (.ply)</button><button id="v3Save" class="btn small" title="The whole project, with the 3D models, splats and this view, to open again later">Save project</button></div>
+    <div class="row wrap" data-for="mesh points splats"><button id="v3Top" class="btn small">View from above</button><button id="v3SavePly" class="btn small primary" hidden>Save splats (.ply)</button><button id="v3Share" class="btn small" hidden title="Share these splats to the shared gallery, for anyone to open in the splat viewer">⇪ Share to gallery</button><button id="v3Save" class="btn small" title="The whole project, with the 3D models, splats and this view, to open again later">Save project</button></div>
   </div>
   <!-- making a video of a move round the model (js/video.js) -->
   <div id="v3Video" class="v3-opts v3-video" hidden role="region" aria-label="Make a video">
     <div class="v3-make-head"><b>Make a video</b><button id="vidClose" class="v3-make-x" aria-label="Close" title="Close">✕</button></div>
     <div id="vidSetup">
-      <label>Move <select id="vidMove"><option value="orbit">Orbit: a full turn round</option><option value="arc">Arc: a quarter turn</option><option value="flyby">Flyby: a straight pass</option><option value="rise">Rise: up and back from low down</option><option value="push">Push in: closer</option><option value="top">From above: a slow spin</option><option value="mine" id="vidMine" disabled>Your moves (recorded)</option></select></label>
+      <label>Move <select id="vidMove"><option value="orbit">Orbit: a full turn round</option><option value="arc">Arc: a quarter turn</option><option value="flyby">Flyby: a straight pass</option><option value="rise">Rise: up and back from low down</option><option value="push">Push in: closer</option><option value="top">From above: a slow spin</option><option value="mine" id="vidMine" disabled>Your moves (recorded)</option><option value="path" id="vidPathOpt">Your camera path (point by point)</option></select></label>
       <label id="vidDirRow">Way round <select id="vidDir"><option value="1">Clockwise</option><option value="-1">Anticlockwise</option></select></label>
       <label id="vidSecsRow">Length <select id="vidSecs"><option value="5">5 s</option><option value="8">8 s</option><option value="12" selected>12 s</option><option value="20">20 s</option><option value="30">30 s</option></select></label>
-      <label>Shape <select id="vidShape"><option value="16:9">Wide 16:9</option><option value="9:16">Tall 9:16 (phone, stories)</option><option value="1:1">Square</option><option value="screen">As the screen</option></select></label>
+      <label>Shape <select id="vidShape"><option value="16:9">Wide 16:9</option><option value="9:16">Tall 9:16 (phone, stories)</option><option value="1:1">Square</option><option value="cinema">Cinema 2.39:1</option><option value="screen">As the screen</option></select></label>
       <label>Size <select id="vidSize"><option value="720">720p</option><option value="1080" selected>1080p</option></select></label>
       <p id="vidNote" class="small muted"></p>
+      <button id="vidPathEdit" class="btn small" title="Make the shot point by point: where the camera is, where it looks and how far it zooms, along a smooth path">✎ Edit as a camera path</button>
       <div class="row wrap"><button id="vidPreview" class="btn small">Preview</button><button id="vidRec" class="btn small" title="Record your own moves round the model, then make them into a video">⏺ Record</button><button id="vidMake" class="btn small primary">Make video</button></div>
     </div>
     <div id="vidProg" class="v3-make-prog" hidden><p id="vidStage" class="small"></p><div class="v3-make-bar"><i id="vidFill"></i></div><span id="vidPct" class="small"></span> <button id="vidCancel" class="btn small">Cancel</button></div>
@@ -582,6 +593,31 @@
       <p id="vidInfo" class="small muted"></p>
       <div class="row wrap"><button id="vidShare" class="btn small primary">Share…</button><button id="vidSave" class="btn small">Download</button><button id="vidAgain" class="btn small">Another</button></div>
     </div>
+  </div>
+  <!-- the camera path being made -->
+  <div id="v3Path" class="v3-path" hidden role="region" aria-label="Camera path">
+    <div class="v3-path-row">
+      <button id="pathPlay" class="btn small" aria-label="Play the path" title="Play the shot from here">▶</button>
+      <div class="v3-path-line"><div id="pathTicks" class="v3-path-ticks" aria-hidden="true"></div><input type="range" id="pathTime" min="0" max="1000" step="1" value="0" aria-label="Time along the path"></div>
+      <span id="pathT" class="small v3-path-t">0.0 / 0.0 s</span>
+      <button id="pathDone" class="btn small primary">Done</button>
+    </div>
+    <div class="v3-path-row wrap">
+      <button id="pathAdd" class="btn small primary">＋ First point</button>
+      <button id="pathSet" class="btn small" hidden title="Move the point shown to the view now">✓ Update point</button>
+      <button id="pathDel" class="btn small" title="Delete the point shown">Delete point</button>
+      <label id="pathZoomRow" class="v3-path-zoom" title="The lens: wide (small mm) to zoomed in (large mm)">Lens <input type="range" id="pathZoom" min="0" max="1000" step="1" aria-label="Lens zoom"> <span id="pathMM">29 mm</span></label>
+      <button id="pathOverview" class="btn small" title="See the whole path from outside">Overview</button>
+      <button id="pathMoreBtn" class="btn small" aria-expanded="false" aria-controls="pathMore" title="Shape, length, motion">⋯</button>
+    </div>
+    <div id="pathMore" class="v3-path-row wrap" hidden>
+      <label class="small">Frame <select id="pathShape"><option value="16:9">Wide 16:9</option><option value="9:16">Tall 9:16</option><option value="1:1">Square</option><option value="cinema">Cinema 2.39:1</option><option value="screen">As the screen</option></select></label>
+      <label class="small">Length <select id="pathSecs"></select></label>
+      <label class="small">Motion <select id="pathEase"><option value="glide">Glide through points</option><option value="stop">Ease to a stop at each</option></select></label>
+      <button id="pathEven" class="btn small" title="Space the points' times out so the camera moves at an even pace">Even pace</button>
+      <button id="pathClear" class="btn small">Clear</button>
+    </div>
+    <p id="pathHint" class="small muted"></p>
   </div>
   <div id="vidRecBar" class="vid-rec" hidden role="status"><i class="vid-dot" aria-hidden="true"></i> Recording <span id="vidRecT">0:00</span> <button id="vidRecStop" class="btn small">Stop</button></div>
   <div class="v3-bar">

@@ -88,9 +88,11 @@ export function recordedPath(samples, { blur = 0.15 } = {}) {
   return { secs, at };
 }
 
-/** The video's size in pixels: shape '16:9' | '9:16' | '1:1' | 'screen' (aspect: the screen's w / h), short side `short`. */
+/** The video's size in pixels: shape '16:9' | '9:16' | '1:1' | 'cinema' (2.39:1) | 'screen' (aspect: the screen's w / h), short side `short`. */
 export function videoSize(shape, short, aspect = 16 / 9, max = 4096) {
   const even = (v) => Math.max(2, 2 * Math.round(v / 2));
+  // (cinema: as wide as 16:9 at this size, letterboxed to 2.39:1)
+  if (shape === 'cinema') { const w = Math.min(max, short * 16 / 9); return [even(w), even(w / 2.39)]; }
   const a = shape === '16:9' ? 16 / 9 : shape === '9:16' ? 9 / 16 : shape === '1:1' ? 1 : Math.max(0.2, Math.min(5, aspect || 1));
   let w = a >= 1 ? short * a : short, h = a >= 1 ? short : short / a;
   const k = Math.min(1, max / Math.max(w, h));
@@ -252,4 +254,95 @@ export async function recordFrames({ width, height, count, fps, draw, onProgress
   } finally { rec.stop(); }
   await done;
   return new Blob(parts, { type: (mime || 'video/webm').split(';')[0] });
+}
+
+// ---------------- camera paths (shots made of points) ----------------
+/** A lens as its 35 mm focal length (mm) ↔ the vertical field of view (radians) of a 24 mm tall frame. */
+export const fovOfMM = (mm) => 2 * Math.atan(12 / mm);
+export const mmOfFov = (fov) => 12 / Math.tan(fov / 2);
+
+/** The camera's place for a view { target, dist, yaw, pitch } (as the 3D view keeps it). */
+export function viewEye(V) {
+  const { target: t, dist: d, yaw, pitch } = V, c = Math.cos(pitch);
+  return [t[0] - d * Math.sin(yaw) * c, t[1] - d * Math.cos(yaw) * c, t[2] + d * Math.sin(pitch)];
+}
+/** The view { target, dist, yaw, pitch, fov } of a camera at eye looking at target (pitch kept off straight down). */
+export function viewFrom(eye, target, fov) {
+  let dx = target[0] - eye[0], dy = target[1] - eye[1], dz = eye[2] - target[2];
+  const h = Math.hypot(dx, dy), lim = Math.tan(89.8 * DEG);
+  if (h < 1e-9) { dx = 0; dy = 1e-6; }
+  const dist = Math.hypot(dx, dy, dz) || 1e-6;
+  // (straight down: the yaw as near as can be, the look a hair off vertical)
+  const pitch = Math.atan2(dz, Math.max(h, Math.abs(dz) / lim));
+  return { target: target.slice(), dist, yaw: Math.atan2(dx, dy), pitch, fov };
+}
+
+/**
+ * A camera path through points keys [{ t (s), eye, target, fov }] (sorted by t here): the camera and
+ * what it looks at each move on a smooth curve through the points at their times (cubic Hermite,
+ * tangents from the neighbours: Catmull–Rom for uneven times), the lens zooming smoothly between
+ * them. It starts and stops gently. ease 'stop': it slows to a halt at every point (a pause there).
+ * Returns { secs, keys, at(s) → { eye, target, fov } }.
+ */
+export function shotPath(keys, { ease = 'glide' } = {}) {
+  const K = keys.slice().sort((a, b) => a.t - b.t);
+  if (!K.length) throw new Error('the path has no points');
+  const t0 = K[0].t, secs = K.at(-1).t - t0, n = K.length;
+  // (monotone: the lens never zooms past either point's either side of it)
+  const tangents = (get, monotone) => K.map((k, i) => {
+    if (ease === 'stop' || i === 0 || i === n - 1) return get(k).map(() => 0);
+    const a = get(K[i - 1]), b = get(K[i + 1]), c = get(k), dt = K[i + 1].t - K[i - 1].t || 1;
+    return a.map((v, j) => {
+      const m = (b[j] - v) / dt;
+      if (!monotone) return m;
+      const d0 = (c[j] - v) / (k.t - K[i - 1].t || 1), d1 = (b[j] - c[j]) / (K[i + 1].t - k.t || 1);
+      return d0 * d1 <= 0 ? 0 : Math.sign(m) * Math.min(Math.abs(m), 3 * Math.abs(d0), 3 * Math.abs(d1));
+    });
+  });
+  const parts = [(k) => k.eye, (k) => k.target, (k) => [Math.log(mmOfFov(k.fov))]];
+  const T = parts.map((get, p) => tangents(get, p === 2));
+  const at = (s) => {
+    const t = Math.min(K.at(-1).t, Math.max(t0, t0 + s));
+    let i = 0;
+    while (i < n - 2 && t > K[i + 1].t) i++;
+    if (n === 1) return { eye: K[0].eye.slice(), target: K[0].target.slice(), fov: K[0].fov };
+    const a = K[i], b = K[i + 1], h = b.t - a.t || 1e-9, u = Math.min(1, Math.max(0, (t - a.t) / h));
+    const h00 = 2 * u ** 3 - 3 * u * u + 1, h10 = u ** 3 - 2 * u * u + u, h01 = -2 * u ** 3 + 3 * u * u, h11 = u ** 3 - u * u;
+    const out = parts.map((get, p) => { const A = get(a), B = get(b); return A.map((v, j) => h00 * v + h10 * h * T[p][i][j] + h01 * B[j] + h11 * h * T[p][i + 1][j]); });
+    return { eye: out[0], target: out[1], fov: fovOfMM(Math.exp(out[2][0])) };
+  };
+  return { secs, keys: K, at };
+}
+
+/**
+ * The points' times spread so that the camera moves at an even pace (by how far the camera and what
+ * it looks at move, and how much the lens zooms), the whole length kept (or secs).
+ */
+export function evenTimes(keys, secs = null) {
+  const K = keys.slice().sort((a, b) => a.t - b.t);
+  if (K.length < 2) return K.map((k) => ({ ...k, t: 0 }));
+  const total = secs ?? K.at(-1).t - K[0].t;
+  const span = Math.max(1e-6, ...K.map((k) => Math.hypot(...k.eye.map((v, j) => v - K[0].eye[j]))));
+  const d = K.slice(1).map((k, i) => {
+    const p = K[i], move = Math.hypot(...k.eye.map((v, j) => v - p.eye[j])) + 0.5 * Math.hypot(...k.target.map((v, j) => v - p.target[j]));
+    return Math.max(0.05 * span, move + span * Math.abs(Math.log(mmOfFov(k.fov) / mmOfFov(p.fov))));
+  });
+  const sum = d.reduce((a, b) => a + b, 0);
+  let t = 0;
+  return K.map((k, i) => { if (i) t += (d[i - 1] / sum) * total; return { ...k, t: i === K.length - 1 ? total : t }; });
+}
+
+/**
+ * A move ({ secs, at(s) → a view }) as points of a camera path: about every `every` seconds, and
+ * closer where it turns (at most 20° round a point between two: the curve through them stays round).
+ */
+export function pathFromMove(P, fov, every = 1.5) {
+  let turn = 0, prev = P.at(0).yaw;
+  for (let i = 1; i <= 60; i++) { const y = P.at((i / 60) * P.secs).yaw; turn += Math.abs(y - prev); prev = y; }
+  const n = Math.max(2, Math.round(Math.max(P.secs / every, turn / (20 * DEG))) + 1), keys = [];
+  for (let i = 0; i < n; i++) {
+    const s = (i / (n - 1)) * P.secs, V = P.at(s);
+    keys.push({ t: s, eye: viewEye(V), target: V.target.slice(), fov: V.fov || fov });
+  }
+  return keys;
 }

@@ -362,7 +362,7 @@ body.v3-open { overscroll-behavior: none; }
 .v3-opts > [data-for] { display: none; align-items: center; gap: 8px; white-space: nowrap; }
 .v3-mode-mesh .v3-opts > [data-for~="mesh"], .v3-mode-points .v3-opts > [data-for~="points"], .v3-mode-splats .v3-opts > [data-for~="splats"] { display: inline-flex; }
 .v3-opts select { min-height: 32px; border-radius: 8px; border: 1px solid #3b4a4e; background: #232b2e; color: #eef3f3; padding: 0 6px; max-width: 70vw; }
-.v3-file #liveSplatOption { display: none; }
+.v3-file #generationOption, .v3-file #liveSplatOption { display: none; }
 #liveSplatOption { min-height: 40px; cursor: pointer; }
 #liveSplatPreview { width: 20px; height: 20px; accent-color: var(--accent); }
 .v3-opts input[type=range] { width: 120px; }
@@ -615,3 +615,78 @@ details > summary { min-height:44px; padding:10px 0; margin:0; }
 .photo-flags { font-size:11px; line-height:1.35; color:var(--ink2); padding:0 6px 7px; overflow-wrap:anywhere; }
 
 main[data-view="split"] .map-workspace { display:flex; }
+/* the camera path editor (over the 3D view's bar) and the path drawn over the model */
+.v3-path-overlay { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+.v3-path-overlay[hidden] { display: none; }
+.v3-path { position: absolute; z-index: 3; left: 0; right: 0; bottom: 0; display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; padding-bottom: max(10px, env(safe-area-inset-bottom)); background: rgba(10,14,16,.94); border-top: 1px solid #3b4a4e; font-size: 13px; }
+.v3-path[hidden] { display: none; }
+.v3-path-row { display: flex; align-items: center; gap: 8px; }
+.v3-path-row.wrap { flex-wrap: wrap; }
+.v3-path .btn { background: #232b2e; color: #eef3f3; border-color: #3b4a4e; }
+.v3-path .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+.v3-path .btn:disabled { opacity: .45; }
+.v3-path select { min-height: 32px; border-radius: 8px; border: 1px solid #3b4a4e; background: #232b2e; color: #eef3f3; padding: 0 6px; }
+.v3-path p { margin: 0; color: #c6d3d4; }
+#pathPlay { min-width: 44px; font-size: 15px; }
+.v3-path-line { position: relative; flex: 1; min-width: 0; display: flex; align-items: center; height: 36px; }
+.v3-path-line input { width: 100%; margin: 0; position: relative; z-index: 1; background: transparent; }
+.v3-path-ticks { position: absolute; left: 8px; right: 8px; top: 0; bottom: 0; pointer-events: none; }
+.v3-path-ticks i { position: absolute; top: 5px; width: 3px; height: 26px; margin-left: -1.5px; border-radius: 2px; background: #9fb3b6; }
+.v3-path-ticks i.on { background: #1e88e5; width: 5px; margin-left: -2.5px; }
+.v3-path-t { min-width: 84px; text-align: right; font-variant-numeric: tabular-nums; color: #c6d3d4; }
+.v3-path-zoom { display: inline-flex; align-items: center; gap: 6px; }
+.v3-path-zoom input { width: 130px; }
+.v3-path-zoom span { min-width: 48px; font-variant-numeric: tabular-nums; }
+.v3-path-zoom[hidden] { display: none; }
+.v3-pathing .v3-bar, .v3-pathing .v3-hint, .v3-pathing #v3Make, .v3-pathing #v3Compass { display: none !important; }
+.view3d.v3-pathing > canvas { bottom: auto; height: calc(100% - var(--v3-pathbar, 0px)); }
+#pathMore[hidden] { display: none; }
+.v3-path p { font-size: 12px; line-height: 1.35; }
+.v3-video #vidPathEdit { align-self: flex-start; }
+@media (max-width: 700px) { .v3-path-zoom input { width: 96px; } .v3-path { gap: 6px; padding: 8px; } }
+/* sharing to the splat gallery (js/gallery.js): over the 3D view too */
+.gal-dialog { border: 0; border-radius: 14px; padding: 0; width: min(460px, 92vw); box-shadow: 0 10px 40px rgba(0,0,0,.35); color: var(--ink); }
+.gal-dialog::backdrop { background: rgba(10, 20, 22, .55); }
+.gal-form { display: grid; gap: 8px; padding: 16px; }
+.gal-form h2 { margin: 0; }
+.gal-form .field input { min-height: 40px; font-size: 16px; }
+.gal-row { display: flex; gap: 8px; align-items: flex-start; font-size: 14px; }
+.gal-row input { margin-top: 3px; }
+.gal-warn { color: var(--bad); margin: 0; }
+.gal-prog { display: grid; gap: 4px; }
+.gal-fill { height: 100%; width: 0; background: var(--accent); transition: width .15s; }
+.gal-btns { justify-content: flex-end; gap: 8px; }
+.gal-pic { margin: 0; display: grid; gap: 4px; }
+.gal-pic img { width: 100%; aspect-ratio: 4 / 3; object-fit: cover; border-radius: 10px; background: #1b2427; }
+.gal-pic figcaption { color: var(--ink2); }
+
+/* Splat measurement controls, shared by the mapper and standalone viewer. */
+.view3d .sm-overlay { position:absolute; inset:0; width:100%; height:100%; pointer-events:none; font:600 13px system-ui; }
+.sm-open .v3-bar,.sm-open #v3Hint,.sm-open #v3Opts,.sm-open #v3Make,.v3-video-open .sm-start {display:none!important}
+.sm-open canvas {cursor:crosshair}
+.sm-panel {position:absolute; bottom:max(10px,env(safe-area-inset-bottom)); left:50%; transform:translateX(-50%); width:min(470px,96%); box-sizing:border-box; max-height:48%; overflow:auto; background:#10242bf5; color:#f4ffff; border:1px solid #47616a; padding:10px; border-radius:15px; font:14px/1.4 system-ui; z-index:5}
+.sm-panel [hidden],.sm-panel[hidden],.sm-start[hidden] {display:none!important}
+.sm-row {display:flex; align-items:center; flex-wrap:wrap; gap:6px}
+.sm-panel :is(button,input,select) {border:1px solid #52707b; border-radius:8px; padding:6px 8px; background:#213c46; color:white; min-height:36px; font-size:14px}
+.sm-panel input {width:76px; font-size:16px}
+.sm-panel select,.sm-panel small {flex:1; min-width:105px}
+.sm-panel button:disabled {opacity:.5}
+.sm-panel button:not(:disabled) {cursor:pointer}
+.sm-panel [data-settings] {margin-top:6px}
+.sm-panel output {display:block; margin:8px 0; color:#71f2d3; font-weight:600}
+.sm-panel small {color:#ccdce2}
+.sm-panel svg {width:100%; max-height:60px;background:#0b1b21}
+.om-objects .sm-row {margin-bottom:6px}
+.om-objects input[type=color] {width:38px;padding:3px}
+.om-objects input[type=range] {min-height:0;padding:0;vertical-align:middle}
+.om-objects button[aria-pressed=true] {background:#10635b}
+.view3d canvas.om-ink {pointer-events:none;opacity:.55}
+.sm-open .v3-opts {display:none!important}
+.view3d .om-weather {pointer-events:none;z-index:1}
+.view3d .om-weather[hidden],.om-credit[hidden] {display:none!important}
+.om-credit {position:absolute;bottom:82px;right:6px;font:11px system-ui;color:white;background:#10242bd9;padding:3px 6px;pointer-events:none}
+.om-live input[type=range] {flex:1;accent-color:#6ce7c8}
+.om-live output {display:inline-block;min-width:42px}
+.om-live [aria-pressed=true],.view3d .v3-bar .sm-start.on {background:#176453;border-color:#79dcc3}
+.om-training #v3Close {opacity:.45}
+.om-objects .sm-row select {max-width:100%}

@@ -1364,11 +1364,15 @@ export class SplatGPU {
       const grids = g.depth.grids, at = [];
       let total = 0;
       for (const p of grids) { at.push(total); total += p ? p.d.length : 0; }
-      const all = new Float32Array(Math.max(4, total));
-      grids.forEach((p, i) => p && all.set(p.d, at[i]));
+      // Adaptive+ uses one reusable GPU slot. Queue ordering keeps the current
+      // photo's depth targets valid until all work for that step has finished.
+      if (g.depth.paged) {
+        total = grids.reduce((m,p) => Math.max(m,p?.d.length || 0),0);
+        at.fill(0);
+      }
       g.depthAt = at;
-      g.prior = device.createBuffer({ size: all.byteLength, usage: STOR() | GPUBufferUsage.COPY_DST });
-      device.queue.writeBuffer(g.prior, 0, all);
+      g.prior = device.createBuffer({ size: Math.max(16,total*4), usage: STOR() | GPUBufferUsage.COPY_DST });
+      if (!g.depth.paged) grids.forEach((p,i) => { if(p) device.queue.writeBuffer(g.prior,4*at[i],p.d); });
       g.dz = device.createBuffer({ size: maxPix * 4, usage: STOR() });
       g.dg = device.createBuffer({ size: Math.max(16, Math.max(...grids.map((p) => (p ? p.d.length : 0))) * 8), usage: STOR() });
     } else g.dz = g.dg = device.createBuffer({ size: 16, usage: STOR() });
@@ -1516,6 +1520,10 @@ export class SplatGPU {
     const L = lr || new Float32Array(SF);
     f.set([L[0], L[3], L[4], L[8], L[12], 1 - 0.9 ** t, 1 - 0.999 ** t, mode], 24);
     f.set([k, this.stretch > 1 ? Math.log(this.stretch) : 0, grid ? dw : 0, grid ? this.depth.tau ?? 0.01 : 0], 32);
+    if (grid && this.depth.paged && this.priorView !== v) {
+      this.device.queue.writeBuffer(this.prior, 0, grid.d);
+      this.priorView = v;
+    }
     if (grid) { u.set([this.depthAt[v], grid.gw, grid.gh, grid.B], 36); f.set([this.depth.tolM || 0], 40); }
     f[41] = this.viewFit ? +this.viewFit : 0;
     this.depthOn = !!grid;
@@ -1945,7 +1953,7 @@ export async function trainSplats(views, S0, n0, { steps = 3000, extent = 10, ma
           // (photos kept as JPEGs: this one made whole, and the next one while the GPU works)
           let c0 = performance.now();
           if (views[v].load) await views[v].load();
-          if (next >= 0 && views[next].load) views[next].load().catch(() => {});
+          if (next >= 0 && views[next].load && views[next].prefetch !== false) views[next].load().catch(() => {});
           timing.photo += performance.now() - c0;
           // (every 20th step timed: by the GPU's timestamps, else every 50th, each part waited for)
           const timed = !(g.watch > 0) && t % (g.qs ? 20 : 50) === 7;
@@ -2021,6 +2029,8 @@ export async function trainSplats(views, S0, n0, { steps = 3000, extent = 10, ma
                 timing.removed = (timing.removed || 0) + patch.removed;
                 timing.flattened = (timing.flattened || 0) + patch.flattened;
                 timing.clipped = (timing.clipped || 0) + (patch.clipped || 0);
+                timing.reinforced = (timing.reinforced || 0) + (patch.reinforced || 0);
+                timing.edges = (timing.edges || 0) + (patch.edges || 0);
                 if (!drop) drop = patch.drop;
                 else for (let i = 0; i < n; i++) drop[i] |= patch.drop[i];
               }

@@ -15,6 +15,8 @@ import { RAMPS, rampLUT } from './measure.js';
 import { planViews, Fusion } from './mvs.js';
 import { enabledImages } from './dataset.js';
 import { mapLimit } from './pool.js';
+import { newScratchSession, removeScratch } from './scratch.js';
+import { regionCloud } from './regions.js';
 import { timingText } from './splat.js';
 
 /** Mesh detail: the triangle budget, and for full 3D the depth maps' size (long side, pixels). */
@@ -381,6 +383,7 @@ export const SPLATS = {
   fine: { label: 'Fine', side: 2000, steps: 7000, maxN: 2e6, phone: { side: 1440, steps: 6000, maxN: 5e5 } },
   // Adaptive retains Fast fine's image dimensions and splat budget.
   surface: { label: 'Surface refined', adaptive: true, surface: true, side: 2000, steps: 4200, maxN: 1.5e6, init: 0.6, errGrow: true, phone: { side: 1440, steps: 3600, maxN: 3.75e5 } },
+  adaptivePlus: { label: 'Adaptive+', adaptive: true, plus: true, surface: true, depth: 0.12, side: 2000, steps: 4200, maxN: 1.5e6, init: 0.6, errGrow: true, phone: { side: 1440, steps: 4200, maxN: 375000 } },
   adaptive: { label: 'Adaptive', adaptive: true, depth: 0.12, side: 2000, steps: 4200, maxN: 1.5e6, init: 0.6, errGrow: true, phone: { side: 1440, steps: 3600, maxN: 3.75e5 } },
   fastfine: { label: 'Fast fine', side: 2000, steps: 4900, maxN: 1.5e6, init: 0.6, errGrow: true, phone: { side: 1440, steps: 4200, maxN: 3.75e5 } },
   finest: { label: 'Finest', side: 2800, steps: 12000, maxN: 3.5e6, phone: { side: 1800, steps: 10000, maxN: 8e5 } },
@@ -454,7 +457,11 @@ export function fullMade(project, detail = 'medium') {
   return !!(m && m.cloud === c.cloud.cloud && m.maxTris === D.tris && c.fullTex?.mesh === m.mesh);
 }
 
-async function trainModel(project, quality, onProgress) {
+export async function trainRegion(project,region,progress){
+  if(project.splatFile||splatTraining(project))throw Error('Finish training and open the original photo project first.');
+  return trainModel(project,'adaptivePlus',progress,region);
+}
+async function trainModel(project, quality, onProgress, region=null) {
   const st = await project.gpuStatus();
   if (!st.ok) throw new Error(`Gaussian splats need a graphics processor through WebGPU (${st.why}); it is in Chrome and Edge, and Safari 26 on iPhone, iPad and Mac`);
   if (st.software && project.processing !== 'gpu') throw new Error('Gaussian splats need a graphics processor, and this browser offers only a software one (too slow); set Processing to GPU in the options to try anyway');
@@ -463,8 +470,9 @@ async function trainModel(project, quality, onProgress) {
   // training adds the rest)
   // (a phone scan: its LiDAR points and frames)
   const scan = project.scan, cc = project.cache3d?.cloud, ak = '|' + areaKey(scan ? null : project.areaENU?.() || null);
-  const cloud = scan ? scan.cloud : cc && cc.r === project.recon && cc.key.endsWith(ak) ? cc.cloud : await fullCloud(project, 'medium', onProgress);
-  const side = Math.min(D.side, project.photoCap || Infinity), steps = project.splatSteps || D.steps, maxN = D.maxN, budget = project.splatBudget ?? (small ? PHOTO_BUDGET.phone : PHOTO_BUDGET.other);
+  const sourceCloud = scan ? scan.cloud : cc && cc.r === project.recon && cc.key.endsWith(ak) ? cc.cloud : await fullCloud(project, 'medium', onProgress);
+  const cloud=region?regionCloud(sourceCloud,region):sourceCloud;
+  const side = Math.min(D.side, project.photoCap || Infinity), steps = project.splatSteps || D.steps, maxN = region ? (small ? 275000 : 700000) : D.maxN, budget = project.splatBudget ?? (small ? PHOTO_BUDGET.phone : PHOTO_BUDGET.other);
   const ims = scan ? scan.views : await photos3D(project, 'Training Gaussian splats', false), ds = project.ds;
   const views = scan ? scan.views.map((v) => ({ file: v.file, K: v.K, R: v.R, C: v.C })) : ims.map((im) => ({ file: project.files.get(im.id), K: ds.cameras[im.cam].K, R: im.R, C: im.C }));
   // the scene's size: how far the cameras are spread (or the points, for one spot)
@@ -490,21 +498,34 @@ async function trainModel(project, quality, onProgress) {
   init.rgb = rgb; init.spacing = cloud.spacing;
   onProgress('Training the Gaussian splats', 0);
   const t0 = performance.now();
+  const decodedBudget = small ? Math.min(budget, (Q.plus ? 24 : 64) * MB) : budget;
   const photos = views.length * side * side * 0.75 * 4;
   const mem = (init.n * 60 + maxN * SF_BYTES * 4 + Math.min(photos, budget) + views.length * side * side * 0.15) / MB + 100;
   // (the screen kept on: a phone that locks itself stops the page's GPU work)
   const awake = stayAwake();
   let res;
+  const session = Q.plus ? newScratchSession() : null;
   try {
-    res = await project.pool.run('splat', { decodedBudget: small ? Math.min(budget, 64 * MB) : budget, previewLimit: project.liveSplatPreview === true ? (small ? 32768 : 98304) : 0, views, pts: init, init, side, steps, maxN, extent, box, budget, adaptive: !!Q.adaptive, surface: !!Q.surface, prune: !!Q.prune, errGrow: !!Q.errGrow, depth: project.splatDepth ?? (scan && Q.adaptive ? 0.25 : Q.depth ?? 0), sh: !!(project.splatSH ?? Q.sh), crop: project.splatCrop !== false, shorten: project.splatShorten === true ? SHORTEN : project.splatShorten || null }, [], (p) => {
+    res = await project.pool.run('splat', { plus: !!Q.plus, pageSession: session?.name, decodedBudget, previewLimit: !region && project.liveSplatPreview === true ? (small ? 32768 : 98304) : 0, views, pts: init, init, side, steps, maxN, extent, box, budget, adaptive: !!Q.adaptive, surface: !!Q.surface, prune: !!Q.prune, errGrow: !!Q.errGrow, depth: project.splatDepth ?? (scan && Q.adaptive ? 0.25 : Q.depth ?? 0), sh: !!(project.splatSH ?? Q.sh), crop: !!region || project.splatCrop !== false, shorten: project.splatShorten === true ? SHORTEN : project.splatShorten || null }, [], (p) => {
       const label = `Training the Gaussian splats (${Q.label.toLowerCase()})`;
       if (typeof p === 'number') onProgress(label, p);
       else if (p?.preview) onProgress(label, p.f, p.preview);
     }, mem);
-  } finally { awake(); }
+  } finally {
+    awake();
+    if (session) {
+      session.release();
+      await removeScratch(session.name);
+    }
+  }
+  if (res.pages) {
+    const p=res.pages;
+    project.log?.(`Adaptive+ photo cache peaked at ${(p.peak/MB).toFixed(1)} MiB. ${p.decodes} original decodes, ${p.reads} lossless disk reads, ${p.hits} memory hits. Temporary files released.`);
+  }
   project.log?.(`Gaussian splats (${Q.label.toLowerCase()}): ${res.n.toLocaleString('en-GB')} from ${ims.length} photos at ${res.side || side} px${res.cropGain > 1.05 ? ` (cropped to the area: ${res.cropGain.toFixed(1)} times the detail of whole photos)` : ''}, ${steps} steps, mean difference ${(res.loss * 100).toFixed(1)}%, in ${((performance.now() - t0) / 1000).toFixed(0)} s${res.note ? ` (${res.note})` : res.backward === 'reduce' ? ' (by the slower way: this GPU refused the quicker one)' : ''}.`);
-  if (quality === 'adaptive' && res.timing) {
+  if (Q.adaptive && res.timing) {
     const t = res.timing;
+    if (Q.plus) project.log?.(`Adaptive+ applied ${t.reinforced || 0} stronger plane constraints and skipped ${t.edges || 0} conflicting neighbourhoods.`);
     project.log?.(`Adaptive refinement: ${t.clipped || 0} edge trims, ${t.flattened || 0} thickness adjustments, ${t.removed || 0} faint splats removed, ${res.detailCrops || 0} detail crops.`);
   }
   if (res.surface) {

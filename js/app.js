@@ -18,6 +18,7 @@ import { scanOf, readStrayScan } from './scanio.js';
 import { projectKey, recoveryInfo, readRecovery, clearRecovery } from './splatRecovery.js';
 import { writeSplatPLY } from './splat.js';
 import { saveProject, loadProject } from './projectfile.js';
+import { galleryURL, shareDialog } from './gallery.js';
 import { canRemember, recentProjects, rememberProject, forgetProject, fileOf } from './recent.js';
 
 const L = window.L;
@@ -39,7 +40,7 @@ L.control.scale({ imperial: false, maxWidth: 160 }).addTo(map);
 const logLines = [];
 const CRUMB = 'om.buildRunning', LOWMEM = 'om.lowMem', PROC = 'om.processing', PHOTOCAP = 'om.photoCap'; // see crumbCheck
 // shown in each build's log and in the report after a crash, to tell which version of the app ran
-const APP_VERSION = '2026-12-18-mobile-save';
+const APP_VERSION = '2026-12-19-review';
 let project = newProject();
 let viewer3d = null; // the 3D view (set up further down)
 let preset = localStorage.getItem('om.preset') || 'high';
@@ -544,6 +545,7 @@ async function openSplatFile(file, recovered = null) {
   if ((project.map || project.ds) && !confirm(`Open ${file.name}? The project open now is closed (save it first to keep it).`)) return;
   startOver();
   setBusy(true);
+  setTab('process');
   $('cardSplatFile').hidden = false;
   if (workspace.dataset.view !== 'split') setView('split');
   goToStep('cardSplatFile');
@@ -1736,7 +1738,7 @@ for (const id of KEPT3D) $(id).addEventListener('change', save3d);
 function activeQuality() {
   if (project.savedQuality && splatMade(project, project.savedQuality, !!project.splatShorten)) return project.savedQuality;
   project.splatShorten = false;
-  return 'adaptive';
+  return project.trainingQuality === 'adaptivePlus' ? 'adaptivePlus' : 'adaptive';
 }
 
 // ---------------- 3D view ----------------
@@ -1744,7 +1746,11 @@ viewer3d = initViewer3d({
   els: { root: $('view3d') }, getProject: () => project, fmt, report,
   detail: { get: () => $('meshDetail').value, set: (v) => { $('meshDetail').value = v; save3d(); } },
   method: { get: () => $('meshMethod').value, set: (v) => { $('meshMethod').value = v; save3d(); } },
-  splatQuality: { get: activeQuality },
+  splatQuality: { get: activeQuality, set: (quality) => {
+    project.savedQuality = null;
+    project.splatShorten = false;
+    project.trainingQuality = quality;
+  } },
   splatShorten: { get: () => !!project.splatShorten },
   onDownload: async (say, show) => {
     if (busy) return;
@@ -1764,6 +1770,27 @@ viewer3d = initViewer3d({
   onSave: (say) => saveProjectFile(say),
 });
 $('btn3d').addEventListener('click', () => { if (busy) return; if (!project.map) { toast('Build the map first.'); return; } viewer3d.open(); });
+// sharing the splats shown to the shared gallery (js/gallery.js): a compact .splat copy (a model file: as it is)
+$('v3Share').hidden = !galleryURL();
+$('v3Share').addEventListener('click', async () => {
+  if (busy) return;
+  const sf = project.splatFile;
+  try {
+    const picture = () => viewer3d?.snapshot?.(640, 480) ?? null;
+    if (sf?.kind === 'mesh') { if (await shareDialog({ name: sf.name, blob: sf.file, picture })) toast('Shared to the gallery: open it in the Splat viewer.', 6000); return; }
+    let S, n, name;
+    if (sf?.placed?.S) { ({ S, n } = sf.placed); name = sf.name; }
+    else {
+      if (!splatMade(project, activeQuality())) { toast('Make the splats first: Photoreal, then Make splats.'); return; }
+      ({ S, n } = await splatModel(project, activeQuality()));
+      name = `${(project.scan?.name || 'site').replace(/[^\w.-]+/g, '_')}_${new Date().toISOString().slice(0, 10)}.splat`;
+    }
+    const { writeDotSplat } = await import('./splatfile.js');
+    const r = await shareDialog({ name, blob: null, compact: () => writeDotSplat(S, n), compactSize: 32 * n, picture, frame: sf?.frame || (!project.scan && project.ds?.frame) });
+    if (r?.access === 'unlisted') toast('Unlisted link created.',6000);
+    else if (r) { addLog(`Shared ${r.name} to the gallery (${fmt(r.size / 1048576, 1)} MB).`, 'ok'); toast('Shared to the gallery: open it in the Splat viewer.', 6000); }
+  } catch (e) { report(e); }
+});
 // the flight that took the photos, replayed in the flight simulator over what was made from them
 async function replayFlight(mine = 'model') {
   const { replayProject } = await import('./mission/replayproject.js');
@@ -1815,7 +1842,8 @@ function applyProjectUI(ui) {
   save3d();
   const saved = project.cache3d?.splats || {};
   const preferred = splatKeyOf(ui.export3d?.splatQuality, ui.shorten);
-  const key = saved.adaptive ? 'adaptive' : saved[preferred] ? preferred : Object.keys(saved)[0];
+  const key = saved[preferred] ? preferred : saved.adaptive ? 'adaptive' : Object.keys(saved)[0];
+  project.trainingQuality = ui.export3d?.splatQuality === 'adaptivePlus' ? 'adaptivePlus' : 'adaptive';
   project.savedQuality = key?.split('+')[0];
   project.splatShorten = !!key?.endsWith('+short');
 }
@@ -1850,6 +1878,7 @@ async function saveProjectFile(say = setProjectStatus) {
     }
     const r = await saveProject(project, ui, (what, f) => say(`${what}… ${Math.round(f * 100)}%`));
     if (r.classes.length) console.warn('Project file: kept as plain data:', r.classes.join(', '));
+    if (r.note) addLog(r.note, 'warn');
     say('Saving the file…');
     if (target) { const w = await target.createWritable(); await w.write(r.blob); await w.close(); rememberProject(target).then(renderRecent); } else X.download(r.blob, name);
     const c = project.cache3d || {}, has = [c.mesh || c.fullMesh ? '3D model' : '', c.cloud ? '3D points' : '', ...Object.keys(c.splats || {}).map(splatKeyName)].filter(Boolean);
@@ -2125,6 +2154,37 @@ if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.
   navigator.serviceWorker.register('sw.js').catch(() => {});
 }
 
+// a splat file from a link (the splat viewer's ↗ Open in OrthoMapper): opened as a splat-file project
+{
+  const q = new URLSearchParams(location.search), u = q.get('splat');
+  const local = q.get('private');
+  if (/^[a-f0-9-]{36}$/.test(local || '')) (async () => {
+    history.replaceState(null, '', location.pathname);
+    try {
+      const res = await (await caches.open('om-private-sites')).match('./private/'+local);
+      if (!res) throw Error('Private model unavailable in this browser.');
+      const item = JSON.parse(decodeURIComponent(res.headers.get('x-info')));
+      const file = new File([await res.blob()], item.name);
+      await openSplatFile(file, item.origin ? await (await import('./compact.js')).located(file,item.origin) : null);
+    } catch (e) { report(e); }
+  })();
+  else if (u && /^https?:\/\//i.test(u)) (async () => {
+    try {
+      toast('Downloading the splats…', 60000);
+      const r = await fetch(u);
+      if (!r.ok) throw new Error(`Could not download the splats (${r.status})`);
+      const b = await r.blob(), name = (q.get('name') || decodeURIComponent(new URL(u).pathname.split('/').pop()) || 'splats.ply').replace(/[^\w.\- ()]+/g, '_');
+      history.replaceState(null, '', location.pathname);
+      $('toast').hidden = true;
+      const file = new File([b], name);
+      if (q.has('origin') && /\.splat$/i.test(name)) {
+        const { located } = await import('./compact.js');
+        await openSplatFile(file, await located(file, JSON.parse(q.get('origin'))));
+      } else await openSplatFile(file);
+    } catch (e) { report(e); }
+  })();
+}
+
 // test hook for automated end-to-end runs
 window.__om = { get project() { return project; }, build, setPreset, addFiles, map };
 
@@ -2139,3 +2199,10 @@ window.orthomapper = {
 
 // a build the browser ended last time (see crumbCheck)
 crumbCheck();
+
+import { initReview } from './review.js';
+initReview(map, L, procLayers, () => project, points => {
+  if (busy || !confirm('Replace the planner boundary with this suggested area? Check terrain, clearance and flight settings before use.')) return;
+  setTab('plan');
+  planner.reviewArea(points);
+});

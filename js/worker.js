@@ -26,6 +26,7 @@ import { pointsMesh } from './mesh3d.js';
 import { faceViews, mergeViews, faceNeighbours, chooseLabels, atlasPlan } from './texture3d.js';
 import { scaleIntrinsics } from './camera.js';
 import { samplePreview, previewData, adaptFootprints, initSplats, prepareView, depthGuide, cropWindow } from './splat.js';
+import { TrainingPages, pageAllowance } from './trainingPages.js';
 import { surfaceGuide } from './splatSurface.js';
 import { trainSplats, PRUNE } from './gpusplat.js';
 import { mapLimit } from './pool.js';
@@ -97,7 +98,7 @@ async function depth3d({ ref, nbs, halve = 0, dmin, dmax, zlo, zhi, minScore, ma
  * Gaussian splats (splat.js, gpusplat.js): each photo scaled to at most `side` pixels, undistorted
  * and masked to where the points are, the first splats from the points, then training on the GPU.
  */
-async function splat({ previewLimit = 0, views, pts, init, side, steps, maxN, extent, box, budget = Infinity, decodedBudget = budget, adaptive = false, surface = false, prune = false, errGrow = false, depth = 0, sh = false, crop = true, shorten = null }, progress) {
+async function splat({ plus = false, pageSession = null, previewLimit = 0, views, pts, init, side, steps, maxN, extent, box, budget = Infinity, decodedBudget = budget, adaptive = false, surface = false, prune = false, errGrow = false, depth = 0, sh = false, crop = true, shorten = null }, progress) {
   // the photos as they are while all fit the budget; else each kept as a JPEG and its mask, made
   // whole when its turn comes (the last ones used kept, up to the budget)
   // (each photo cropped to the area's window, splat.js cropWindow, then scaled to the size: the
@@ -130,20 +131,33 @@ async function splat({ previewLimit = 0, views, pts, init, side, steps, maxN, ex
     if (!c) return scaleIntrinsics(v.K, Math.min(1, side / Math.max(v.K.w, v.K.h)));
     return scaleIntrinsics({ ...v.K, w: c.cw, h: c.ch, cx: v.K.cx - c.sx, cy: v.K.cy - c.sy }, Math.min(1, side / Math.max(c.cw, c.ch)));
   });
-  const store = Ks.reduce((a, K) => a + K.w * K.h * 4, 0) > budget ? new PhotoStore(decodedBudget) : null;
+  const overflow = Ks.reduce((a, K) => a + K.w * K.h * 4, 0) > decodedBudget;
+  const pages = overflow && plus ? new TrainingPages(pageSession, decodedBudget, await pageAllowance()) : null;
+  const store = overflow && !plus ? new PhotoStore(decodedBudget) : null;
+  if (plus) freeGPUCaches();
   // (three photos decoded at a time where memory allows: a drone photo takes a while to decode)
   const t0 = performance.now();
   let ready = 0;
-  const prepared = await mapLimit(views, budget >= 512e6 ? 3 : 1, async (v, i) => {
+  const prepared = await mapLimit(views, decodedBudget >= 512e6 ? 3 : 1, async (v, i) => {
     const K = Ks[i], w = K.w, h = K.h;
     const win = wins[i], o = { resizeWidth: w, resizeHeight: h, resizeQuality: 'high', colorSpaceConversion: 'none', premultiplyAlpha: 'none' };
-    const bmp = await (win ? createImageBitmap(v.file, win.sx, win.sy, win.cw, win.ch, o) : createImageBitmap(v.file, o));
-    const [c, ctx] = canvas2d(w, h);
-    ctx.drawImage(bmp, 0, 0);
-    bmp.close();
-    const rgba = ctx.getImageData(0, 0, w, h).data;
-    freeCanvas(c);
-    const view = { detail: i >= originals, cam: { f: K.f, cx: K.cx, cy: K.cy, w, h, R: v.R, C: v.C }, img: prepareView(rgba, w, h, K, v.R, v.C, pts) };
+    const decode = async () => {
+      const bmp = await (win ? createImageBitmap(v.file, win.sx, win.sy, win.cw, win.ch, o) : createImageBitmap(v.file, o));
+      let canvas, rgba;
+      try {
+        const [c, ctx] = canvas2d(w, h);
+        canvas = c;
+        ctx.drawImage(bmp, 0, 0);
+        rgba = ctx.getImageData(0, 0, w, h).data;
+      } finally {
+        bmp.close();
+        if (canvas) freeCanvas(canvas);
+      }
+      return prepareView(rgba, w, h, K, v.R, v.C, pts);
+    };
+    const view = { detail: i >= originals, cam: { f: K.f, cx: K.cx, cy: K.cy, w, h, R: v.R, C: v.C }, img: null };
+    if (pages) pages.attach(view, i, decode);
+    else view.img = await decode();
     if (store) await store.pack(view);
     progress((0.03 * ++ready) / views.length);
     return view;
@@ -151,13 +165,20 @@ async function splat({ previewLimit = 0, views, pts, init, side, steps, maxN, ex
   const { S, n } = seed || initialise();
   // Duplicate crops are not independent camera votes.
   const guide3d = (surface || adaptive) && originals >= 3
-    ? surfaceGuide(init, prepared.slice(0, originals).map(v => v.cam)) : null;
+    ? surfaceGuide(init, prepared.slice(0, originals).map(v => v.cam), { plus }) : null;
   const prep = performance.now() - t0;
   let last = 0;
   freeGPUCaches(); // (what earlier jobs here kept on the GPU)
   // (the depth guide: each photo's targets from the points, depth its weight; splat.js depthGuide)
   const guide = depth > 0 ? depthGuide(init.xyz, init.n, prepared.map((v) => v.cam), { spacing: init.spacing || 0.05, weight: depth }) : null;
-  const r = await trainSplats(prepared, S, n, { onPreview, previewLimit, steps, maxN, extent, box, adaptive, surface: guide3d, prune: prune ? PRUNE : null, errGrow, depth: guide, sh, shorten, onProgress: (f) => { if (f - last >= 0.01 || f === 1) { last = f; progress(0.03 + 0.97 * f); } } });
+  if (guide && plus) guide.paged = true;
+  let r;
+  try {
+    r = await trainSplats(prepared, S, n, { onPreview, previewLimit, steps, maxN, extent, box, adaptive, surface: guide3d, prune: prune ? PRUNE : null, errGrow, depth: guide, sh, shorten, onProgress: (f) => { if (f - last >= 0.01 || f === 1) { last = f; progress(0.03 + 0.97 * f); } } });
+  } finally {
+    if (pages) await pages.release();
+  }
+  if (pages) r.pages = pages.stats;
   if (surface && guide3d) {
     const data = guide3d.finish(r.S, r.n);
     r.surface = { ...data, removed: r.timing.removed || 0, flattened: r.timing.flattened || 0 };

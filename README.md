@@ -256,6 +256,31 @@ while; *Cancel* stops it). The video is an MP4 (H.264), made by the browser's ow
 instead (WebM in Firefox). When it is done, *Share…* opens the phone's share sheet (on an iPhone,
 *Save Video* puts it in Photos), and *Download* saves the file.
 
+**Camera paths (shots made point by point).** For a planned, cinematic shot choose *Your camera path*
+as the move (or *✎ Edit as a camera path* to start from any other move, made into points you can
+change). A bar replaces the 3D view's buttons and the model shows above it as a viewfinder: the
+video's frame is marked on it (the parts outside dimmed, with thirds lines), so what is inside the
+frame is exactly what the video shows. Move the view to where the shot starts, pick a *Lens* (the
+video's lens, as on a full-frame camera: 14 mm wide to 200 mm zoomed in; a new path starts at about
+29 mm) and press *＋ First point*. Move the
+view on to where the camera should go next and press *＋ Point here*, and so on. Each point keeps where
+the camera is, what it looks at and its lens. The camera glides through the points on a smooth curve,
+what it looks at moves just as smoothly, and the lens zooms gradually between them. It starts and
+stops gently.
+
+The timeline shows the points as ticks. Drag it to look through the camera at any moment of the
+shot. Move the view or the lens there and press *＋ Point here* to add a point at that moment, or
+*Update point* when you're on one (at the end of the shot, *＋* carries it on to the new view and
+*Update* moves the last point instead); *Delete point* removes the one shown. ▶ plays the shot from where
+the timeline is (a touch stops it). *Overview* steps back and draws the path over the model (the camera's
+way in white, what it looks at dashed, the points numbered, the camera at the moment shown in
+yellow); tap a number to look through the camera there. Under *⋯*: *Frame* is the video's shape,
+*Length* stretches or squeezes the whole shot,
+*Even pace* spaces the points' times so the camera moves at a steady speed, and *Motion* chooses
+between gliding through the points and easing to a stop at each one. *Done* goes back to the video
+panel with *Your camera path* chosen. The path is kept with the project. The video shape *Cinema 2.39:1*
+gives a widescreen, letterboxed film shape.
+
 The surface is the dense surface when the map has one, else the tie-point surface. It is made into a
 mesh of right-angled triangles that are only split where the surface bends, so flat ground takes few
 triangles and walls and roof edges many, trimmed to the mapped ground (and the area to map) with no
@@ -911,6 +936,67 @@ several at once.
 
 It is a model, not DJI's own simulator: wind, the drone's own braking and turning, and DJI Fly's
 checks are not in it. Watch the first real flight closely.
+
+## Splat viewer (viewer.html)
+
+A light page that only shows splats and 3D models, at `https://<user>.github.io/<repository>/viewer.html`
+(also **Splat viewer** next to *Open 3D file* in the app). It uses the app's own 3D view, so it has
+the same splat drawing and sorting, Edges (tidy), Points, video maker and camera paths. A file is
+shown upright, as it is (⇅ Flip turns it over, remembered per file); nothing is placed on a map.
+
+It opens splats (.ply, .splat, .glb) from the shared gallery (below), from this device (Open a
+file…, or drop one), or from a link to one file (`viewer.html?url=…`). A file opened from the gallery
+or a link is kept on the device by itself (Cache Storage) and opens from there next time, without
+downloading, offline too; the ones used longest ago go past 30 files or 2 GB (or half the room the
+browser gives the page). **🔗 Link** copies a link
+that opens the file. **Save compact (.splat)** (in Options) writes a copy at 32 bytes a splat, about
+a third of a .ply (the angle-dependent colour is left out). It is written y down, as 3D Gaussian
+splatting's own frame, so other splat viewers show it upright, and this one sets it upright again.
+
+## Shared splat gallery
+
+The splat viewer can show a gallery anyone can share splats to (no sign-in) and open from: **⇪ Share
+a splat…** in the viewer, **⇪ Share** on a file it shows, or **⇪ Share to gallery** in the app's 3D
+view (Options). A shared splat shows at once. **↗** on one opens it in OrthoMapper itself (placed
+on the map, for planning and the simulator), and `viewer.html?g=<id>` links straight to it.
+
+The gallery is a grid of cards, each with a picture: the 3D view as the sharer saw it when they
+shared it (shown in the share window; turn the view first to change it). The sharer, or you with the
+keeper's key, can set a new one from any view with **📷 Picture**; an upload of theirs with no
+picture gets one by itself when they open it. Past six uploads a search box shows.
+
+It runs on your own Cloudflare account: a Worker (`cloud/gallery-worker.js`, one file) in front of
+an R2 bucket. R2's free allowance is 10 GB stored, with no charge for downloads. The Worker guards
+it: files up to 95 MB (`MAX_FILE_MB`), uploads stop at 9.5 GB in all (`MAX_TOTAL_GB`), 10 uploads a
+day from one address (`UPLOADS_PER_DAY`), uploads only from your site's pages (`ALLOWED_ORIGINS`),
+and a file must really be a .ply, .splat or .glb. Whoever shares a splat can delete it from the
+device they shared it from; you can delete any, and set any picture, with the keeper's key
+(`ADMIN_KEY`): open `viewer.html?keeper` once on your device and type it (it is kept there; **Turn
+off** under the gallery forgets it). Because anyone can upload, check the gallery now and then.
+
+The page has no settings. Another gallery can be tried with `viewer.html?gallery=<its address>`.
+
+Setting it up (the Cloudflare dashboard, a phone's browser will do):
+
+1. Sign up at dash.cloudflare.com (free). Under **R2 Object Storage**, create a bucket named
+   `splat-gallery`. (Cloudflare may ask for a payment method to turn R2 on, even within the free
+   allowance; the Worker's total limit keeps the gallery inside it.)
+2. Under **Workers & Pages**, create a Worker from the "Hello World" start, named `splat-gallery`,
+   and deploy it. Then **Edit code**, replace everything with `cloud/gallery-worker.js`, and deploy.
+3. In the Worker's **Settings → Bindings**, add an **R2 bucket** binding: name `BUCKET`, bucket
+   `splat-gallery`.
+4. In **Settings → Variables and secrets**, add `ADMIN_KEY` as a **Secret** (a long random phrase
+   only you know), and `ALLOWED_ORIGINS` as text: `https://<user>.github.io`.
+5. Copy the Worker's address (`https://splat-gallery.<account>.workers.dev`). Put it in
+   `js/gallery.js` (`GALLERY_URL`) so every visitor gets the gallery; until then, open
+   `viewer.html?gallery=<the address>` to try it on your own device.
+
+Updating the Worker (for instance to take the cards' pictures): open the Worker, **Edit code**,
+replace everything with the new `cloud/gallery-worker.js`, and **Deploy**. Its settings and bucket
+stay as they are. Until then the gallery works as before, without pictures.
+
+From a computer instead: `cd cloud && npx wrangler r2 bucket create splat-gallery && npx wrangler
+secret put ADMIN_KEY && npx wrangler deploy` (with `cloud/wrangler.toml`).
 
 ## Hosting on GitHub Pages
 

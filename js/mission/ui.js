@@ -948,6 +948,7 @@ export function initPlanner(map, L, { toast, getProject = () => null, log = () =
   renderSpots();
 
   return {
+    reviewArea(points) { area = points; redrawArea(); replan(); map.fitBounds(L.latLngBounds(area).pad(0.2)); },
     plan3d, useSite, addFlights, addShot, undo, // (for tests)
     show() { group.addTo(map); if (area.length >= 3) map.fitBounds(L.latLngBounds(area).pad(0.2)); },
     hide() { map.removeLayer(group); if (drawing) $('mDraw').click(); },
