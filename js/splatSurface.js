@@ -47,6 +47,27 @@ function planes(xyz, n, step) {
   };
 }
 
+// Rotate the short axis a small fraction toward an independently fitted plane.
+// Take the nearer normal sign. A world-space rotation preserves in-plane detail.
+export function alignThin(S,o,R,axis,p,score,A) {
+  if(score<160 || S[o+4+axis]+0.4>Math.min(S[o+4+(axis+1)%3],S[o+4+(axis+2)%3]))return false;
+  const u=R[axis],v=R[axis+3],t=R[axis+6];
+  const dot=u*p.nx+v*p.ny+t*p.nz;
+  if(Math.abs(dot)<.93 || Math.abs(dot)>.99999)return false;
+  const k=Math.sign(dot)*.09*score/255;
+  const a=k*(v*p.nz-t*p.ny),b=k*(t*p.nx-u*p.nz),c=k*(u*p.ny-v*p.nx);
+  const w=S[o+8],x=S[o+9],y=S[o+10],z=S[o+11];
+  const norm=Math.hypot(w,x,y,z)*Math.hypot(1,a,b,c);
+  if(!(norm>0))return false;
+  S[o+8]=(w-a*x-b*y-c*z)/norm;
+  S[o+9]=(x+a*w+b*z-c*y)/norm;
+  S[o+10]=(y+b*w+c*x-a*z)/norm;
+  S[o+11]=(z+c*w+a*y-b*x)/norm;
+  // GPU Adam stores paired first and second moments per vec4.
+  if(A)A.fill(0,2*o+16,2*o+24);
+  return true;
+}
+
 // Sample the flight evenly. Count independently supported and contradicted
 // sight lines. A point behind the first surface is occluded, not contradicted.
 export function surfaceGuide(cloud, cameras) {
@@ -144,6 +165,7 @@ export function surfaceGuide(cloud, cameras) {
         if (a>alignment) { alignment=a; axis=j; }
       }
       if (alignment<0.93) continue;
+      alignThin(S,o,R,axis,p,score,A);
       // Pull gently towards the plane and limit thickness along the normal.
       // Preserve tangent detail and let subsequent training correct the fit.
       const weight=0.35*score/255;

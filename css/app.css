@@ -676,3 +676,9 @@ main[data-view="split"] .map-workspace { display:flex; }
 .sm-panel output {display:block; margin:8px 0; color:#71f2d3; font-weight:600}
 .sm-panel small {color:#ccdce2}
 .sm-panel svg {width:100%; max-height:60px;background:#0b1b21}
+.om-objects .sm-row {margin-bottom:6px}
+.om-objects input[type=color] {width:38px;padding:3px}
+.om-objects input[type=range] {min-height:0;padding:0;vertical-align:middle}
+.om-objects button[aria-pressed=true] {background:#10635b}
+.view3d canvas.om-ink {pointer-events:none;opacity:.55}
+.sm-open .v3-opts {display:none!important}

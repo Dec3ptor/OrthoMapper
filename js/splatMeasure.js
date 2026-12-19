@@ -16,7 +16,7 @@ export function calibrate(a,b,metres) {
 
 // Reuse one projection buffer across the scan. Prefer the front layer inside
 // the central 3 pixels, expanding to a nearby visible centre for sparse files.
-export function snap({S,n,visible,project,stride=1},x,y,radius=12) {
+export function snapIndex({S,n,visible,project,stride=1},x,y,radius=12) {
   let best=-1, depth=Infinity, band=Infinity;
   const p=[0,0,0];
   for(let i=0;i<n;i+=stride) {
@@ -29,7 +29,12 @@ export function snap({S,n,visible,project,stride=1},x,y,radius=12) {
       best=j; depth=p[2]; band=ring;
     }
   }
-  return best<0 ? null : [S[best],S[best+1],S[best+2]];
+  return best<0 ? -1 : best/16;
+}
+
+export function snap(scene,x,y,radius) {
+  const j=snapIndex(scene,x,y,radius)*16, S=scene.S;
+  return j<0 ? null : [S[j],S[j+1],S[j+2]];
 }
 
 function checkPolygon(points) {

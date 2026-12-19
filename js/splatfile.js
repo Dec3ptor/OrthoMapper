@@ -201,19 +201,19 @@ export function readDotSplat(buf) {
  */
 /** The compact .splat's frame from this app's (rows, 9): x east, y down, z north. */
 export const DOT_SPLAT_FRAME = [1, 0, 0, 0, 0, -1, 0, 1, 0];
-export function writeDotSplat(S, n) {
+export function writeDotSplat(S, n, indices = null, tint = null) {
   // (written y down, as 3D Gaussian splatting's frame: other viewers show it upright; read again, it
   // is set upright by guessUp)
   const qr = quatOf(DOT_SPLAT_FRAME);
   const order = new Uint32Array(n), w = new Float32Array(n);
-  for (let i = 0; i < n; i++) { const o = SF * i; order[i] = i; w[i] = sigmoid(S[o + 3]) * Math.exp(S[o + 4] + S[o + 5] + S[o + 6]); }
+  for (let i = 0; i < n; i++) { const o = SF * (indices ? indices[i] : i); order[i] = i; w[i] = sigmoid(S[o + 3]) * Math.exp(S[o + 4] + S[o + 5] + S[o + 6]); }
   order.sort((a, b) => w[b] - w[a]);
   const buf = new ArrayBuffer(32 * n), dv = new DataView(buf), u8 = new Uint8Array(buf);
   const b8 = (v) => Math.max(0, Math.min(255, Math.round(v)));
   for (let k = 0; k < n; k++) {
-    const o = SF * order[k], p = 32 * k;
+    const o = SF * (indices ? indices[order[k]] : order[k]), p = 32 * k;
     dv.setFloat32(p, S[o], true); dv.setFloat32(p + 4, -S[o + 2], true); dv.setFloat32(p + 8, S[o + 1], true);
-    for (let a = 0; a < 3; a++) { dv.setFloat32(p + 12 + 4 * a, Math.exp(S[o + 4 + a]), true); u8[p + 24 + a] = b8(S[o + 12 + a] * 255); }
+    for (let a = 0; a < 3; a++) { dv.setFloat32(p + 12 + 4 * a, Math.exp(S[o + 4 + a]), true); u8[p + 24 + a] = b8((tint ? tint[a] : S[o + 12 + a]) * 255); }
     u8[p + 27] = b8(sigmoid(S[o + 3]) * 255);
     const q = qmul(qr, [S[o + 8], S[o + 9], S[o + 10], S[o + 11]]), L = Math.hypot(...q) || 1, sg = q[0] < 0 ? -1 : 1;
     for (let a = 0; a < 4; a++) u8[p + 28 + a] = b8((sg * q[a] / L) * 128 + 128);

@@ -2,6 +2,7 @@ import {segment,calibrate,footprint,section,volume,snap} from './splatMeasure.js
 
 const fmt=n=>n.toLocaleString(undefined,{maximumFractionDigits:3});
 const scales=new WeakMap();
+export const modelScale=S=>scales.get(S);
 export function measurePanel(root,getScene) {
   const start=document.createElement('button');
   start.className='btn small sm-start';

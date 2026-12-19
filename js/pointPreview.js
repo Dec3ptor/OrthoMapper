@@ -34,12 +34,27 @@ export function pointPreview(canvas) {
   canvas.onlostpointercapture=()=>drag=null;
   canvas.onwheel=e=>{e.preventDefault();zoom=Math.min(30,Math.max(.1,zoom*Math.exp(-e.deltaY*.001)));draw()};
   const obs=new ResizeObserver(draw);obs.observe(canvas);
+  function upload(){
+    const {S,n,stride,centre,scale,style,data}=model;
+    count=0;
+    for(let i=0;i<n;i+=stride){
+      const tint=style?.(i);
+      if(S[i*16+3]<-2||tint===false)continue;
+      for(let j=0;j<3;j++){
+        data[count*6+j]=(S[i*16+j]-centre[j])*scale;
+        data[count*6+j+3]=tint?tint[j]:S[i*16+12+j];
+      }
+      count++;
+    }
+    gl.bufferData(gl.ARRAY_BUFFER,data.subarray(0,count*6),gl.STATIC_DRAW);draw();
+  }
   const api={scene(metric){
     if(!model)return null;
     const {S,n,stride,centre,scale}=model;
     const a=Math.cos(yaw), b=Math.sin(yaw), c=Math.cos(pitch), d=Math.sin(pitch);
     const w=canvas.width,h=canvas.height,k=Math.min(w,h)*zoom*scale/2;
-    return {canvas,S,n,stride,metric,visible:()=>true,project(x,y,z,out){
+    return {canvas,S,n,stride,metric,visible:i=>model.style?.(i)!==false,
+      paint(style){model.style=style;upload();},project(x,y,z,out){
       x-=centre[0]; y-=centre[1]; z-=centre[2];
       const v=b*x+a*y;
       out[0]=w/2+k*(a*x-b*y); out[1]=h/2-k*(c*v-d*z); out[2]=-(d*v+c*z);
@@ -52,13 +67,11 @@ export function pointPreview(canvas) {
       if(S[i*16+3]<-2)continue;
       for(let j=0;j<3;j++){
         const x=S[16*i+j];lo[j]=Math.min(lo[j],x);hi[j]=Math.max(hi[j],x);
-        data[count*6+j]=x; data[count*6+j+3]=S[16*i+12+j];
-      } count++;
+      }
     }
     const scale=1.8/Math.max(.001,...hi.map((x,j)=>x-lo[j]));
-    for(let i=0;i<count;i++)for(let j=0;j<3;j++)data[i*6+j]=(data[i*6+j]-(lo[j]+hi[j])/2)*scale;
-    model={S,n,stride,centre:lo.map((x,i)=>(x+hi[i])/2),scale};
-    gl.bufferData(gl.ARRAY_BUFFER,data,gl.STATIC_DRAW);draw();
+    model={S,n,stride,centre:lo.map((x,i)=>(x+hi[i])/2),scale,data};
+    upload();
   },close(){api.onDraw=null;model=null;obs.disconnect();gl.deleteBuffer(buf);gl.deleteProgram(program);canvas.remove()}};
   return api;
 }

@@ -11,6 +11,7 @@ import { SF, SH1, HF, splatData, depthOrder, tidySplats } from './splat.js';
 import { MOVES, cameraPath, recordedPath, videoSize, pickEncoder, encodeMP4, recordFrames, viewEye, viewFrom, shotPath, evenTimes, pathFromMove, fovOfMM, mmOfFov } from './video.js';
 import { heightFn, quantile } from './surface.js';
 import { projectDSM } from './meshdsm.js';
+import { objectPanel } from './objectPanel.js';
 import { measurePanel } from './measurePanel.js';
 import { cameraProjection } from './splatMeasure.js';
 import { RAMPS } from './measure.js';
@@ -573,7 +574,13 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
     for (let i = 0; i < Z.trained; i++) {
       const o = i * SF, h = hide ? hide[i] : 0;
       Z.D[o+3] = h ? 0 : Z.alpha[i]; k += h;
-      if (!Z.surface) continue;
+      const tint=Z.style?.(i);
+      if (tint===false) Z.D[o+3]=0;
+      if (tint) { Z.D.set(tint,o+12); continue; }
+      if (!Z.surface) {
+        for(let j=12;j<15;j++) Z.D[o+j]=Z.S[o+j];
+        continue;
+      }
       if (mode === 'confidence') {
         const f = Z.surface.confidence[i] / 255;
         Z.D[o+12] = 1-f; Z.D[o+13] = 0.17+0.72*f; Z.D[o+14] = 0.08+0.88*f;
@@ -581,7 +588,7 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
         for (let j=12; j<=14; j++) Z.D[o+j] = Z.S[o+j];
       }
     }
-    for (let i=Z.trained; i<Z.n; i++) Z.D[i*SF+3] = mode === 'completion' ? Z.alpha[i] : 0;
+    for (let i=Z.trained; i<Z.n; i++) Z.D[i*SF+3] = !Z.style && mode === 'completion' ? Z.alpha[i] : 0;
     if (Z.surface) {
       const inferred = Z.n - Z.trained;
       $('surfaceNote').textContent = mode === 'confidence' ? 'Orange = weak or unknown support. Cyan = stronger agreement across views. This is an estimate.'
@@ -755,7 +762,7 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
   }
 
   let pointView = null;
-  const measures = measurePanel(els.root, () => {
+  function measurementScene() {
     if (!open || pe.open || videoBusy || vid.preview || vid.timer) return null;
     const p = getProject(), file = p.splatFile;
     const metric = file ? !!file.own : !!(p.ds?.frame || p.scan);
@@ -765,12 +772,23 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
     const w = canvas.clientWidth, h = canvas.clientHeight;
     const { vp } = viewMatrix(view, size[0] || w, size[1] || h);
     return { canvas, S:z.S, n:z.trained, metric,
-      visible:i=>z.D[i*SF+3]>0, project:cameraProjection(vp, model.origin, w, h) };
-  });
+      visible:i=>z.D[i*SF+3]>0, project:cameraProjection(vp, model.origin, w, h),
+      paint(style) {
+        z.style=style;
+        z.tidied=null;
+        applyTidy(z);
+        draw();
+      }
+    };
+  }
+  const measures=measurePanel(els.root,measurementScene);
+  const objects=objectPanel(els.root,measurementScene);
+  const editing=()=>measures.active()||objects.active();
+  function drawPanels(){measures.draw();objects.draw();}
   function attachPointView(v) {
     pointView = v;
-    v.onDraw = measures.draw;
-    measures.draw();
+    v.onDraw = drawPanels;
+    drawPanels();
   }
   function draw() {
     if (!open || videoBusy) return;
@@ -860,7 +878,7 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
     dev.queue.submit([enc.finish()]);
     $('v3Compass').style.transform = `rotate(${-view.yaw}rad)`;
     drawPathOverlay();
-    measures.draw();
+    drawPanels();
     if (copyMode) {
       copying = true;
       const buf = rb, d = dev;
@@ -943,7 +961,7 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
   canvas.addEventListener('pointerdown', (ev) => {
     canvas.setPointerCapture(ev.pointerId);
     ptrs.set(ev.pointerId, { x: ev.offsetX, y: ev.offsetY });
-    if (!measures.active() && ev.pointerType !== 'mouse' && ptrs.size === 1) {
+    if (!editing() && ev.pointerType !== 'mouse' && ptrs.size === 1) {
       const now = performance.now();
       if (now - lastTap < 320) { centreOn(ev.offsetX, ev.offsetY); lastTap = 0; } else lastTap = now;
     }
@@ -974,11 +992,12 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
   canvas.addEventListener('pointerup', up);
   canvas.addEventListener('pointercancel', up);
   canvas.addEventListener('contextmenu', (ev) => ev.preventDefault());
-  canvas.addEventListener('dblclick', (ev) => { if (!measures.active()) centreOn(ev.offsetX, ev.offsetY); });
+  canvas.addEventListener('dblclick', (ev) => { if (!editing()) centreOn(ev.offsetX, ev.offsetY); });
   canvas.addEventListener('wheel', (ev) => { ev.preventDefault(); if (videoBusy) return; if (pe.open) pathMoved(); zoom(Math.exp(ev.deltaY * (ev.deltaMode === 1 ? 0.05 : 0.0015))); clampView(); draw(); }, { passive: false });
   window.addEventListener('keydown', (ev) => {
     if (!open || ev.key !== 'Escape') return;
-    if (measures.active()) measures.close();
+    if (objects.active()) objects.close();
+    else if (measures.active()) measures.close();
     else if (videoBusy) vid.cancel = true;
     else if (vid.timer) stopRec();
     else if (vid.preview) stopPreview();
@@ -1668,7 +1687,7 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
     showOpts(false); $('v3Make').hidden = true;
     stopPreview(); stopRec(false); vid.cancel = true; showVideo(false);
     if (pe.open) { pe.open = false; stopPathPlay(); $('v3Path').hidden = true; els.root.classList.remove('v3-pathing'); drawPathOverlay(); }
-    measures.close(); pointView = null;
+    objects.close(); measures.close(); pointView = null;
     open = false; loading++;
     els.root.hidden = true;
     document.body.classList.remove('v3-open');
