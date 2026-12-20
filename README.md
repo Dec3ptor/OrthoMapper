@@ -987,6 +987,9 @@ in the trainer's update step (`js/gpusplat.js`, `SURFACE_TRAINING`):
   middle one (a disc), so its facing is the surface's;
 - **solid**: after the last opacity reset (from 62%), each splat is pushed to fully solid or clear,
   so the surface is where the splats are, not a haze through it.
+- **no 3D anti-aliasing filter** (as 2DGS and PGSR): it thickens every splat and, folded in at the
+  end, would leave the discs thicker and faint. On a small test scene this took the share of solid
+  splats from almost none to 79%, every one a flat disc, and the photo fit was no worse.
 
 It is as light on memory as Adaptive+ (photos wait in temporary storage, the phone budget is the
 same, and **big sites can train in quarters**), at about the same speed.

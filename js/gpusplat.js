@@ -1948,6 +1948,10 @@ export const PRUNE = { soft: 0.3, softAt: [0.2, 0.3, 0.4], hard: 0.3, hardAt: [0
  * Returns { S, H, n, loss, backward, note, timing } (note: how it went on after a try failed, or '').
  */
 export async function trainSplats(views, S0, n0, { steps = 3000, extent = 10, maxN = 1e6, box = null, onProgress = () => {}, rnd = Math.random, bg = 0, waits = [1000, 3000, 6000, 10000], careful = false, backward = null, raster = 'shared', sort = 'gpu', ssim = true, absgs = false, coarse = true, coarseMin = 320, exposure = true, prune = null, errGrow = false, mip3 = true, stretch = 10, depth = null, sh = false, shFrom = 0.3, adaptive = false, surface = null, shorten = null, meshReady = null, onPreview = null, previewLimit = 98304 } = {}) {
+  // (surface training: no 3D filter, which thickens every splat by about a pixel's footprint and,
+  // baked in at the end, makes thin discs thicker and fainter, the opposite of what a mesh wants;
+  // 2DGS and PGSR draw without it too)
+  if (meshReady) mip3 = false;
   const lr0 = learningRates(extent), lr = Float32Array.from(lr0), until = Math.floor(0.6 * steps);
   // Speedy-Splat's pruning (prune: PRUNE, or null for none): at each step of the schedule (a
   // fraction of the steps, to the nearest 100th step), each splat scored over the views (48 at most,
