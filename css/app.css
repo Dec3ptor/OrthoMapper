@@ -703,3 +703,6 @@ main[data-view="split"] .map-workspace { display:flex; }
 .sd-list small {display:block; font-weight:400; color:#c4d6dc; font-size:12px}
 .sd-overlay text {paint-order:stroke; stroke:#0e1c22; stroke-width:2px}
 .sd-panel {max-height:38%}
+.sd-panel .sd-types {margin-top:6px; max-height:64px; overflow:auto}
+.sd-panel [data-words] {flex:1; width:auto; min-width:0}
+.sd-panel [data-airow] {margin-top:6px}

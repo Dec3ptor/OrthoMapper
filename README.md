@@ -955,13 +955,28 @@ splatting's own frame, so other splat viewers show it upright, and this one sets
 
 ## Detect: outlines and labels from splats
 
-**Detect** (bottom bar of the 3D view, splats shown) finds buildings, trees, pools and solar panels
-in a site seen from above, outlines them over the model and labels them: roof area, size, height,
-roof pitch, which way roof slopes face (models placed on the map), solar area and panel count, tree
-height and crown width, pool area. The list can be filtered by type; tap a thing to pick it out.
-**GeoJSON** saves the outlines (the model's own metres) and **Report** a text summary.
+**Detect** (bottom bar of the 3D view, splats shown) finds the things in a site seen from above,
+outlines them over the model and names them, with their area, size and height. The list can be
+filtered by type; tap a thing to pick it out. **GeoJSON** saves the outlines (the model's own
+metres) and **Report** a text summary. Two ways, picked at the top of the panel:
 
-How (`js/siteDetect.js`, all in the browser, about a second for 750 000 splats):
+**AI: anything** (the default; `js/aiDetect.js`, `js/aiDetectWorker.js`, `js/topImage.js`)
+
+- the splats are drawn from straight above as a camera far overhead would see them (each splat's
+  footprint blended by opacity, so faint layered splats add up as in the viewer), with the height
+  of the surface in each pixel;
+- **Segment Anything** (SlimSAM) outlines every distinct thing in that picture, from a grid of
+  prompt points as in its "everything" mode; overlapping duplicates are dropped;
+- **CLIP** (ViT-B/16) names each outline from about 50 words for what a drone sees around houses,
+  streets, farms and parks (roof, tree, lawn, pool, driveway, car, boat, trampoline, solar panels,
+  shed, court…) and **your own words** ("Also look for…", comma separated);
+- the **splats' heights** then check the names: a thing standing 5 m up is not a lawn, a flat
+  thing on the ground not a tree or roof; pieces of a lawn, road or roof that touch become one;
+- both models are open and run in the browser with Transformers.js (the picture model on the GPU
+  where the browser allows, else the CPU). They are downloaded once from Hugging Face (about
+  150 MB) and kept by the browser; the picture of the site never leaves the device.
+
+**Quick: buildings, trees, pools** (`js/siteDetect.js`; no download, about a second for 750 000 splats)
 
 - a 25 cm grid of the top surface; the ground from the lowest open parts of 12 m blocks (blocks that
   are all roof or canopy take their neighbours' ground); heights are above that ground;
@@ -972,10 +987,11 @@ How (`js/siteDetect.js`, all in the browser, about a second for 750 000 splats):
 - raised regions are roofs or trees by their leafiness; low ones lawn, paving or water (blue-cyan and
   flat); dark, flat regions on a roof cut off by colour edges are solar panels;
 - roofs are joined across ridges and measured by their outline; canopies are split into crowns, one
-  per high point.
+  per high point. It also gives roof pitch and which way roof slopes face.
 
-It is a first look, not a survey: back yards on higher ground than the estimated ground can read as
-raised, and sizes assume metres unless the model is placed on the map or scaled.
+Both are a first look, not a survey: check before relying on them. Sizes assume metres unless the
+model is placed on the map or scaled. The AI sees the site at about 1000 pixels across, so on a big
+site small things (bins, people) are too small for it.
 
 ## Surface training and Save mesh
 

@@ -307,7 +307,7 @@ export function detectSite({ S, n, visible = () => true }, { k = 1, compass = fa
 }
 
 /** The ground under every cell: the low parts of 12 m blocks, blocks that are all roof or trees dropped. */
-function groundModel(top, W, H, C, k) {
+export function groundModel(top, W, H, C, k) {
   const B = Math.max(4, Math.round(12 / k / C)), step = Math.max(2, B >> 1);
   const GW = Math.ceil(W / step) + 1, GH = Math.ceil(H / step) + 1, g = new Float32Array(GW * GH).fill(NaN);
   for (let j = 0; j < GH; j++) for (let i = 0; i < GW; i++) {
@@ -430,10 +430,10 @@ function simplify(pts, tol) {
 }
 
 /** Area inside a closed outline (shoelace). */
-function ringArea(P) { let a = 0; for (let i = 0; i < P.length; i++) { const p = P[i], q = P[(i + 1) % P.length]; a += p[0] * q[1] - q[0] * p[1]; } return Math.abs(a) / 2; }
+export function ringArea(P) { let a = 0; for (let i = 0; i < P.length; i++) { const p = P[i], q = P[(i + 1) % P.length]; a += p[0] * q[1] - q[0] * p[1]; } return Math.abs(a) / 2; }
 
 /** Length and width of a set of points (principal axes). */
-function extent(P) {
+export function extent(P) {
   let mx = 0, my = 0; for (const [x, y] of P) { mx += x; my += y; } mx /= P.length; my /= P.length;
   let xx = 0, xy = 0, yy = 0; for (const [x, y] of P) { xx += (x - mx) ** 2; xy += (x - mx) * (y - my); yy += (y - my) ** 2; }
   const ang = 0.5 * Math.atan2(2 * xy, xx - yy), c = Math.cos(ang), s = Math.sin(ang);
