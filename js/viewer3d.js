@@ -1015,8 +1015,10 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
   }
 
   canvas.addEventListener('pointerdown', (ev) => {
+    // the first finger of a new touch: any finger still remembered was lifted without the phone saying so
+    if (ev.isPrimary) ptrs.clear();
     canvas.setPointerCapture(ev.pointerId);
-    ptrs.set(ev.pointerId, { x: ev.offsetX, y: ev.offsetY });
+    ptrs.set(ev.pointerId, { x: ev.offsetX, y: ev.offsetY, touch: ev.pointerType === 'touch' });
     if (!editing() && ev.pointerType !== 'mouse' && ptrs.size === 1) {
       const now = performance.now();
       if (now - lastTap < 320) { centreOn(ev.offsetX, ev.offsetY); lastTap = 0; } else lastTap = now;
@@ -1024,7 +1026,9 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
   });
   canvas.addEventListener('pointermove', (ev) => {
     const p = ptrs.get(ev.pointerId);
-    if (!p || videoBusy) return;
+    if (!p) return;
+    if (!ev.buttons) { ptrs.delete(ev.pointerId); return; } // no longer pressed (its pointerup was missed)
+    if (videoBusy) return;
     if (pe.open) pathMoved();
     const dx = ev.offsetX - p.x, dy = ev.offsetY - p.y;
     if (ptrs.size === 1) {
@@ -1047,6 +1051,13 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
   const up = (ev) => { ptrs.delete(ev.pointerId); };
   canvas.addEventListener('pointerup', up);
   canvas.addEventListener('pointercancel', up);
+  canvas.addEventListener('lostpointercapture', up);
+  // backstops for a lifted finger the browser never reported: no fingers left on the screen, or the page put away
+  const dropLifted = (ev) => { if (!ev.touches?.length) for (const [id, q] of ptrs) if (q.touch) ptrs.delete(id); };
+  canvas.addEventListener('touchend', dropLifted);
+  canvas.addEventListener('touchcancel', dropLifted);
+  window.addEventListener('blur', () => ptrs.clear());
+  document.addEventListener('visibilitychange', () => { if (document.hidden) ptrs.clear(); });
   canvas.addEventListener('contextmenu', (ev) => ev.preventDefault());
   canvas.addEventListener('dblclick', (ev) => { if (!editing()) centreOn(ev.offsetX, ev.offsetY); });
   canvas.addEventListener('wheel', (ev) => { ev.preventDefault(); if (videoBusy) return; if (pe.open) pathMoved(); zoom(Math.exp(ev.deltaY * (ev.deltaMode === 1 ? 0.05 : 0.0015))); clampView(); draw(); }, { passive: false });
