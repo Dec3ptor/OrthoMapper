@@ -807,7 +807,10 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
       }
     };
   }
-  const measures=measurePanel(els.root,measurementScene);
+  // Switched off for now: measuring splats and the live environment (sky, weather, backdrop).
+  // Set to true to bring them back.
+  const FEATURES={measure:false,liveEnvironment:false};
+  const measures=measurePanel(els.root,FEATURES.measure?measurementScene:()=>null);
   const objects=objectPanel(els.root,measurementScene);
   function regionContext(){
     const p=getProject(),g=G,z=g?.splats;
@@ -833,7 +836,7 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
   const editing=()=>measures.active()||objects.active()||regions.active()||environment.active();
   els.root.querySelector('.v3-bar').addEventListener('click',e=>{if(e.target.closest('.sm-start')){showOpts(false);draw();}});
   els.root.addEventListener('click',e=>{if(e.target.closest('.sm-panel'))draw();});
-  function drawPanels(){measures.draw();objects.draw();regions.draw();environment.visibility(!pointView&&!!model&&!making);}
+  function drawPanels(){measures.draw();objects.draw();regions.draw();environment.visibility(FEATURES.liveEnvironment&&!pointView&&!!model&&!making);}
   function attachPointView(v) {
     pointView = v;
     v.onDraw = drawPanels;
