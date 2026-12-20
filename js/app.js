@@ -40,7 +40,7 @@ L.control.scale({ imperial: false, maxWidth: 160 }).addTo(map);
 const logLines = [];
 const CRUMB = 'om.buildRunning', LOWMEM = 'om.lowMem', PROC = 'om.processing', PHOTOCAP = 'om.photoCap'; // see crumbCheck
 // shown in each build's log and in the report after a crash, to tell which version of the app ran
-const APP_VERSION = '2026-12-20-detect';
+const APP_VERSION = '2026-12-20-surface';
 let project = newProject();
 let viewer3d = null; // the 3D view (set up further down)
 let preset = localStorage.getItem('om.preset') || 'high';
@@ -1734,11 +1734,12 @@ const KEPT3D = ['meshFormat', 'meshMethod', 'meshDetail', 'cloudFormat'];
 try { const o = JSON.parse(localStorage.getItem(EXPORT3D) || '{}'); for (const id of KEPT3D) if (o[id] && [...$(id).options].some((op) => op.value === o[id])) $(id).value = o[id]; } catch {}
 const save3d = () => { try { localStorage.setItem(EXPORT3D, JSON.stringify(Object.fromEntries(KEPT3D.map((id) => [id, $(id).value])))); } catch {} };
 for (const id of KEPT3D) $(id).addEventListener('change', save3d);
+const GENERATIONS = ['adaptive', 'adaptivePlus', 'meshReady'];
 // Only reuse a legacy preset while its saved result is valid. Never train it.
 function activeQuality() {
   if (project.savedQuality && splatMade(project, project.savedQuality, !!project.splatShorten)) return project.savedQuality;
   project.splatShorten = false;
-  return project.trainingQuality === 'adaptivePlus' ? 'adaptivePlus' : 'adaptive';
+  return GENERATIONS.includes(project.trainingQuality) ? project.trainingQuality : 'adaptive';
 }
 
 // ---------------- 3D view ----------------
@@ -1843,7 +1844,7 @@ function applyProjectUI(ui) {
   const saved = project.cache3d?.splats || {};
   const preferred = splatKeyOf(ui.export3d?.splatQuality, ui.shorten);
   const key = saved[preferred] ? preferred : saved.adaptive ? 'adaptive' : Object.keys(saved)[0];
-  project.trainingQuality = ui.export3d?.splatQuality === 'adaptivePlus' ? 'adaptivePlus' : 'adaptive';
+  project.trainingQuality = GENERATIONS.includes(ui.export3d?.splatQuality) ? ui.export3d.splatQuality : 'adaptive';
   project.savedQuality = key?.split('+')[0];
   project.splatShorten = !!key?.endsWith('+short');
 }

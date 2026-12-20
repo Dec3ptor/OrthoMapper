@@ -384,6 +384,10 @@ export const SPLATS = {
   // Adaptive retains Fast fine's image dimensions and splat budget.
   surface: { label: 'Surface refined', adaptive: true, surface: true, side: 2000, steps: 4200, maxN: 1.5e6, init: 0.6, errGrow: true, phone: { side: 1440, steps: 3600, maxN: 3.75e5 } },
   adaptivePlus: { label: 'Adaptive+', adaptive: true, plus: true, surface: true, depth: 0.12, side: 2000, steps: 4200, maxN: 1.5e6, init: 0.6, errGrow: true, phone: { side: 1440, steps: 4200, maxN: 375000 } },
+  // Adaptive+ (photos paged to temporary storage: light on a phone's memory; trains in quarters too)
+  // with surface training (gpusplat.js SURFACE_TRAINING): flat, solid splats lying on the surfaces,
+  // for clean meshes (Save mesh); a stronger depth guide from the points
+  meshReady: { label: 'Surface (for meshes)', adaptive: true, plus: true, surface: true, meshReady: true, depth: 0.2, side: 2000, steps: 4200, maxN: 1.5e6, init: 0.6, errGrow: true, phone: { side: 1440, steps: 4200, maxN: 375000 } },
   adaptive: { label: 'Adaptive', adaptive: true, depth: 0.12, side: 2000, steps: 4200, maxN: 1.5e6, init: 0.6, errGrow: true, phone: { side: 1440, steps: 3600, maxN: 3.75e5 } },
   fastfine: { label: 'Fast fine', side: 2000, steps: 4900, maxN: 1.5e6, init: 0.6, errGrow: true, phone: { side: 1440, steps: 4200, maxN: 3.75e5 } },
   finest: { label: 'Finest', side: 2800, steps: 12000, maxN: 3.5e6, phone: { side: 1800, steps: 10000, maxN: 8e5 } },
@@ -459,7 +463,8 @@ export function fullMade(project, detail = 'medium') {
 
 export async function trainRegion(project,region,progress){
   if(project.splatFile||splatTraining(project))throw Error('Finish training and open the original photo project first.');
-  return trainModel(project,'adaptivePlus',progress,region);
+  // (quarters train as Adaptive+, or with surface training when that is the generation chosen)
+  return trainModel(project,project.trainingQuality==='meshReady'?'meshReady':'adaptivePlus',progress,region);
 }
 async function trainModel(project, quality, onProgress, region=null) {
   const st = await project.gpuStatus();
@@ -506,7 +511,7 @@ async function trainModel(project, quality, onProgress, region=null) {
   let res;
   const session = Q.plus ? newScratchSession() : null;
   try {
-    res = await project.pool.run('splat', { plus: !!Q.plus, pageSession: session?.name, decodedBudget, previewLimit: !region && project.liveSplatPreview === true ? (small ? 32768 : 98304) : 0, views, pts: init, init, side, steps, maxN, extent, box, budget, adaptive: !!Q.adaptive, surface: !!Q.surface, prune: !!Q.prune, errGrow: !!Q.errGrow, depth: project.splatDepth ?? (scan && Q.adaptive ? 0.25 : Q.depth ?? 0), sh: !!(project.splatSH ?? Q.sh), crop: !!region || project.splatCrop !== false, shorten: project.splatShorten === true ? SHORTEN : project.splatShorten || null }, [], (p) => {
+    res = await project.pool.run('splat', { plus: !!Q.plus, pageSession: session?.name, decodedBudget, previewLimit: !region && project.liveSplatPreview === true ? (small ? 32768 : 98304) : 0, views, pts: init, init, side, steps, maxN, extent, box, budget, adaptive: !!Q.adaptive, surface: !!Q.surface, meshReady: !!Q.meshReady, prune: !!Q.prune, errGrow: !!Q.errGrow, depth: project.splatDepth ?? (scan && Q.adaptive ? 0.25 : Q.depth ?? 0), sh: !!(project.splatSH ?? Q.sh), crop: !!region || project.splatCrop !== false, shorten: project.splatShorten === true ? SHORTEN : project.splatShorten || null }, [], (p) => {
       const label = `Training the Gaussian splats (${Q.label.toLowerCase()})`;
       if (typeof p === 'number') onProgress(label, p);
       else if (p?.preview) onProgress(label, p.f, p.preview);

@@ -977,6 +977,28 @@ How (`js/siteDetect.js`, all in the browser, about a second for 750 000 splats):
 It is a first look, not a survey: back yards on higher ground than the estimated ground can read as
 raised, and sizes assume metres unless the model is placed on the map or scaled.
 
+## Surface training and Save mesh
+
+**Generation: Surface (for meshes)** (3D view: the make card or Options) trains splats that lie flat
+on the surfaces, as 2DGS and PGSR do, so they make a clean mesh. It is Adaptive+ with two extra pulls
+in the trainer's update step (`js/gpusplat.js`, `SURFACE_TRAINING`):
+
+- **flat**: from 15% of the steps, each splat's thinnest size is pulled down to a twentieth of its
+  middle one (a disc), so its facing is the surface's;
+- **solid**: after the last opacity reset (from 62%), each splat is pushed to fully solid or clear,
+  so the surface is where the splats are, not a haze through it.
+
+It is as light on memory as Adaptive+ (photos wait in temporary storage, the phone budget is the
+same, and **big sites can train in quarters**), at about the same speed.
+
+**Save mesh (.glb)** (Options, splats shown) makes a coloured mesh from any splats (`js/splatMesh.js`,
+in a worker): each solid splat is a small oriented disc, the app's full-3D mesher fits a surface
+through them, and each corner takes the colour of the splats around it. The file opens in Blender,
+game engines and other 3D apps (y up, centred; the offset back to the model's metres is in the file's
+extras). From Surface splats it is cleanest; from others (or files from other apps) round splats
+count as facing up, so lawns and trees come out, but rougher. About 15 s for 300 000 splats on a
+laptop, a minute or more for 750 000 on a phone.
+
 ## Shared splat gallery
 
 The splat viewer can show a gallery anyone can share splats to (no sign-in) and open from: **⇪ Share

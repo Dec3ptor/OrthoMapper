@@ -649,8 +649,9 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
     if (mode === 'splats') {
       const other = shown ? splatKeyName(shown.skey) : null;
       $('v3MakeTitle').textContent = 'Photoreal';
-      const plus = splatQuality.get() === 'adaptivePlus';
-      const text = plus ? 'Adaptive+ checks neighbouring surfaces and keeps training pixels lossless after decoding. Large jobs use temporary storage and may take longer.'
+      const q = splatQuality.get(), plus = q === 'adaptivePlus';
+      const text = q === 'meshReady' ? 'Surface (for meshes) trains flat, solid splats that lie on the surfaces, for a clean mesh (Options → Save mesh). Light on memory like Adaptive+: photos wait in temporary storage, and big sites can train in quarters.'
+        : plus ? 'Adaptive+ checks neighbouring surfaces and keeps training pixels lossless after decoding. Large jobs use temporary storage and may take longer.'
         : 'Make splats from your ' + (scan ? 'scan' : 'photos') + ' using Adaptive.';
       $('v3MakeText').textContent = text + (project.mobile ? ' Keep the app open while it runs.' : '');
       $('v3MakeGo').textContent = 'Make splats';
@@ -669,13 +670,14 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
     const m = model.mesh, P = model.points, Z = view.show === 'splats' ? G?.splats : null;
     liveToggle.disabled = making?.what === 'splats';
     $('v3SavePly').hidden = !Z || !!making;
+    const mb = $('v3SaveMesh'); if (mb) mb.hidden = !Z || !!making;
     const q = splatQuality.get();
     for (const id of ['makeQuality','trainingQuality']) {
       const select = $(id);
       select.disabled = !!making || !!splatTraining(getProject());
       if (select.value !== q) select.value = q;
     }
-    $('v3Rebuild').hidden = !Z || Z.skey !== wantKey() || !['adaptive','adaptivePlus'].includes(q) || !!getProject().splatFile || !!making;
+    $('v3Rebuild').hidden = !Z || Z.skey !== wantKey() || !['adaptive','adaptivePlus','meshReady'].includes(q) || !!getProject().splatFile || !!making;
     $('surfaceViews').hidden = !Z?.surface;
     let what;
     if (Z && model.scan?.file) what = `${model.scan.name}: ${fmt(Z.n)} splats`;
@@ -1170,6 +1172,42 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
     onDownload(setStatus, 'splats');
   });
   $('v3Save')?.addEventListener('click', () => onSave?.((t) => setStatus(t)));
+  // ---------------- the splats as a mesh ----------------
+  // A surface through the solid splats, coloured from them (splatMesh.js, off the page), saved as a
+  // .glb for other 3D apps: cleanest from the Surface (for meshes) generation, whose splats are flat.
+  const meshBtn = document.createElement('button');
+  meshBtn.id = 'v3SaveMesh'; meshBtn.className = 'btn small'; meshBtn.hidden = true; meshBtn.textContent = 'Save mesh (.glb)';
+  meshBtn.title = 'A coloured mesh through the splats, for Blender, games and other 3D apps. Cleanest from Generation: Surface (for meshes)';
+  $('v3SavePly').after(meshBtn);
+  let meshing = null;
+  meshBtn.addEventListener('click', () => {
+    const z = G?.splats;
+    if (!z?.S || making || meshing || view.show !== 'splats') return;
+    showOpts(false);
+    const n = z.trained, S = z.S.slice(0, n * SF);
+    const base = String(getProject()?.splatFile?.name || getProject()?.name || 'model').replace(/\.[a-z0-9]+$/i, '').replace(/[^\w.-]+/g, '_') || 'model';
+    const w = meshing = new Worker(new URL('./splatMeshWorker.js', import.meta.url), { type: 'module' });
+    meshBtn.disabled = true;
+    const done = () => { w.terminate(); meshing = null; meshBtn.disabled = false; };
+    setStatus('Making the mesh…');
+    w.onmessage = async ({ data }) => {
+      if (data.progress != null) { setStatus(`Making the mesh… ${Math.round(data.progress * 100)}%`); return; }
+      done();
+      if (data.error) { setStatus(`The mesh could not be made: ${data.error}`); return; }
+      const M = data.mesh;
+      if (!M.nt) { setStatus('No surface found in these splats.'); return; }
+      const { gltfAxes } = await import('./splatMesh.js');
+      const { writeGLB } = await import('./meshio.js');
+      const A = gltfAxes(M.pos);
+      const blob = writeGLB({ pos: A.pos, idx: M.idx, rgba: M.rgba, name: base, extras: { offset: A.offset, from: 'splats', triangles: M.nt } });
+      const url = URL.createObjectURL(blob), a = document.createElement('a');
+      a.href = url; a.download = `${base}_mesh.glb`; document.body.append(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 60000);
+      setStatus(`Saved the mesh: ${M.nt.toLocaleString()} triangles (${(blob.size / 1048576).toFixed(1)} MB).`);
+    };
+    w.onerror = (e) => { done(); setStatus(`The mesh could not be made: ${e.message || 'the worker failed'}`); };
+    w.postMessage({ S, n, maxTris: getProject()?.mobile ? 3e5 : 6e5 }, [S.buffer]);
+  });
   $('v3Close').addEventListener('click', () => close());
 
   // ---------------- the Edges setting ----------------

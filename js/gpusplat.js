@@ -22,6 +22,8 @@ import { samplePreview, SF, SH1, HF, densify, pruneLowest, logit, learningRates,
 
 const TILE = 16, QPAIRS = 64, BLOCK = 4096, SB = 2048, SLOT = 256;
 
+// surface training: a splat's thinnest size pulled to this share of its middle one (see SURFACE_TRAINING)
+export const FLAT = 0.05;
 const PRELUDE = /* wgsl */ `
 struct U {
   r0: vec4<f32>, r1: vec4<f32>, r2: vec4<f32>, // the camera's rotation (world → camera) by rows; w: f, cx, cy
@@ -32,7 +34,8 @@ struct U {
   lr1: vec4<f32>, // colour, 1 − β1^t, 1 − β2^t, mode (0 train, 1 keep the gradients)
   x0: vec4<f32>,  // how many times smaller the photo is than its full size, ln(the most stretch), depth guide: weight, tolerance
   x1: vec4<u32>,  // depth guide: this photo's blocks' start, blocks across, down, block size (px, full size)
-  x2: vec4<f32>,  // x: depth guide: the tolerance in metres (the points' error); y: the far fade's start (flag 64)
+  x2: vec4<f32>,  // x: depth guide: the tolerance in metres (the points' error); y: the far fade's start (flag 64);
+                  // z: surface training's flattening a step (ln size), w: its opacity push a step (logit)
 };
 const NEAR = 0.2;
 // against aliasing (splat.js): the 3D filter, Σ + s² I with s² = MIP3 / ν² (ν: the most pixels a metre
@@ -40,6 +43,8 @@ const NEAR = 0.2;
 // then the 2D blur, + DILATE px²
 const MIP3 = 0.2;
 const DILATE = 0.3;
+// surface training: the thinnest size at most this (ln) below the middle one (a twentieth)
+const FLAT_RATIO = ${Math.log(FLAT).toFixed(6)};
 // the 3D filter's factor for the opacity, squared: Π e² / (e² + s²)
 fn k3of(e: vec3<f32>, s2: f32) -> f32 {
   if (s2 <= 0.0) { return 1.0; }
@@ -1246,6 +1251,24 @@ fn update(@builtin(global_invocation_id) gid: vec3<u32>) {
     let top = md + u.x0.y;
     if (mx > top) { if (sz.x == mx) { sz.x = top; } else if (sz.y == mx) { sz.y = top; } else { sz.z = top; } }
   }
+  // surface training (as 2DGS, PGSR, Gaussian surfels): each splat's thinnest size pulled down a
+  // little each time a photo sees it, to a twentieth of its middle one (a flat disc lying on the
+  // surface, its facing a surface normal: a constant pull, an L1 penalty on the ln size, that the
+  // photos can still push back against); later, its opacity pushed away from half (solid or gone:
+  // no haze for a mesh to wrap)
+  if (u.x2.z > 0.0) {
+    let mx = max(sz.x, max(sz.y, sz.z)); let mn = min(sz.x, min(sz.y, sz.z)); let md = sz.x + sz.y + sz.z - mx - mn;
+    let thin = md + FLAT_RATIO;
+    if (mn > thin) {
+      let to = max(thin, mn - u.x2.z);
+      if (sz.x == mn) { sz.x = to; } else if (sz.y == mn) { sz.y = to; } else { sz.z = to; }
+    }
+  }
+  if (u.x2.w > 0.0) {
+    var po = S[4u * i];
+    po.w = clamp(po.w + select(-u.x2.w, u.x2.w, po.w > 0.0), -9.0, 9.0);
+    S[4u * i] = po;
+  }
   // the 3D filter's ν: the most pixels a metre any photo has given it (at the photos' full size)
   if ((u.cnt.z & 8u) != 0u) { sz.w = max(sz.w, f * u.x0.x / Z); }
   S[4u * i + 1u] = sz;
@@ -1526,6 +1549,8 @@ export class SplatGPU {
     }
     if (grid) { u.set([this.depthAt[v], grid.gw, grid.gh, grid.B], 36); f.set([this.depth.tolM || 0], 40); }
     f[41] = this.viewFit ? +this.viewFit : 0;
+    // (surface training, while training only)
+    f[42] = mode === 0 ? this.flatRate || 0 : 0; f[43] = mode === 0 ? this.solidRate || 0 : 0;
     this.depthOn = !!grid;
     this.device.queue.writeBuffer(this.u, 0, b);
   }
@@ -1875,6 +1900,25 @@ class MiniCache {
 }
 
 /** Speedy-Splat's pruning (trainSplats' prune, the Speedy splats' quality): see there. */
+/**
+ * Surface training (trainSplats meshReady): for splats that make clean meshes. flat: how far (ln size)
+ * a splat's thinnest size is pulled down each time a photo sees it, to FLAT of its middle size, from
+ * flatFrom of the steps; solid: how far (logit) its opacity is pushed away from a half each time,
+ * from solidFrom (after the last opacity reset at 60%); each ramping in over a tenth of the steps.
+ */
+export const SURFACE_TRAINING = { flat: 0.01, flatFrom: 0.15, solid: 0.003, solidFrom: 0.62 };
+export function surfaceRates(o, t, steps) {
+  const ramp = (from) => Math.max(0, Math.min(1, (t / steps - from) / 0.1));
+  return { flat: (o.flat ?? 0) * ramp(o.flatFrom ?? 0.15), solid: (o.solid ?? 0) * ramp(o.solidFrom ?? 0.62) };
+}
+/** One splat's surface-training step on the CPU (as the GPU's update; for tests): S at o. */
+export function surfaceStep(S, o, flat, solid) {
+  if (flat > 0) {
+    const sz = [S[o + 4], S[o + 5], S[o + 6]], mx = Math.max(...sz), mn = Math.min(...sz), md = sz[0] + sz[1] + sz[2] - mx - mn, floor = md + Math.log(FLAT);
+    if (mn > floor) S[o + 4 + sz.indexOf(mn)] = Math.max(floor, mn - flat);
+  }
+  if (solid > 0) S[o + 3] = Math.max(-9, Math.min(9, S[o + 3] + (S[o + 3] > 0 ? solid : -solid)));
+}
 export const PRUNE = { soft: 0.3, softAt: [0.2, 0.3, 0.4], hard: 0.3, hardAt: [0.65, 0.75, 0.85], regrow: false };
 
 /**
@@ -1903,7 +1947,7 @@ export const PRUNE = { soft: 0.3, softAt: [0.2, 0.3, 0.4], hard: 0.3, hardAt: [0
  * shFrom of the way; returned as H, HF floats a splat).
  * Returns { S, H, n, loss, backward, note, timing } (note: how it went on after a try failed, or '').
  */
-export async function trainSplats(views, S0, n0, { steps = 3000, extent = 10, maxN = 1e6, box = null, onProgress = () => {}, rnd = Math.random, bg = 0, waits = [1000, 3000, 6000, 10000], careful = false, backward = null, raster = 'shared', sort = 'gpu', ssim = true, absgs = false, coarse = true, coarseMin = 320, exposure = true, prune = null, errGrow = false, mip3 = true, stretch = 10, depth = null, sh = false, shFrom = 0.3, adaptive = false, surface = null, shorten = null, onPreview = null, previewLimit = 98304 } = {}) {
+export async function trainSplats(views, S0, n0, { steps = 3000, extent = 10, maxN = 1e6, box = null, onProgress = () => {}, rnd = Math.random, bg = 0, waits = [1000, 3000, 6000, 10000], careful = false, backward = null, raster = 'shared', sort = 'gpu', ssim = true, absgs = false, coarse = true, coarseMin = 320, exposure = true, prune = null, errGrow = false, mip3 = true, stretch = 10, depth = null, sh = false, shFrom = 0.3, adaptive = false, surface = null, shorten = null, meshReady = null, onPreview = null, previewLimit = 98304 } = {}) {
   const lr0 = learningRates(extent), lr = Float32Array.from(lr0), until = Math.floor(0.6 * steps);
   // Speedy-Splat's pruning (prune: PRUNE, or null for none): at each step of the schedule (a
   // fraction of the steps, to the nearest 100th step), each splat scored over the views (48 at most,
@@ -1963,6 +2007,9 @@ export async function trainSplats(views, S0, n0, { steps = 3000, extent = 10, ma
           // from 35% onward, including the entire final refinement.
           g.coarseTiles = adaptive && t <= 0.35 * steps ? (t <= 0.1 * steps ? 3 : 1) : 0;
           g.shOn = sh && t > shFrom * steps;
+          // surface training (meshReady: SURFACE_TRAINING): splats flattened from flatFrom of the way,
+          // opacities made decisive from solidFrom (after the last opacity reset), both ramping in
+          if (meshReady) { const r = surfaceRates(meshReady, t, steps); g.flatRate = r.flat; g.solidRate = r.solid; }
           await g.step(v, { t, lr, time: timed ? timing : null, scale: scaleAt(t), dw: depthAt(t) });
           // One snapshot in flight. Never copy optimiser or gradient buffers.
           // Skip the opacity reset while the colours recover.

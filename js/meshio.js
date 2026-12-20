@@ -11,7 +11,7 @@ const pad4 = (n) => (n + 3) & ~3;
  * Float32Array (u, v; v down the image) or null; image: Uint8Array (JPEG or PNG) or null. The
  * material is unlit (the photos already hold the light), for viewers that know KHR_materials_unlit.
  */
-export function writeGLB({ pos, idx, uv = null, image = null, mime = 'image/jpeg', name = 'model', extras = null }) {
+export function writeGLB({ pos, idx, uv = null, image = null, mime = 'image/jpeg', name = 'model', extras = null, rgba = null }) {
   const n = pos.length / 3, min = [Infinity, Infinity, Infinity], max = [-Infinity, -Infinity, -Infinity];
   for (let i = 0; i < n; i++) for (let a = 0; a < 3; a++) { const v = pos[3 * i + a]; if (v < min[a]) min[a] = v; if (v > max[a]) max[a] = v; }
   if (!n) { min.fill(0); max.fill(0); }
@@ -29,6 +29,8 @@ export function writeGLB({ pos, idx, uv = null, image = null, mime = 'image/jpeg
   accessors.push({ bufferView: view(u8(pos), 34962), componentType: 5126, count: n, type: 'VEC3', min, max });
   const attributes = { POSITION: 0 };
   if (uv) { attributes.TEXCOORD_0 = accessors.length; accessors.push({ bufferView: view(u8(uv), 34962), componentType: 5126, count: n, type: 'VEC2' }); }
+  // (a colour a corner: RGBA bytes, 4 so each corner's starts on a 4-byte boundary as glTF wants)
+  if (rgba) { attributes.COLOR_0 = accessors.length; accessors.push({ bufferView: view(u8(rgba), 34962), componentType: 5121, normalized: true, count: n, type: 'VEC4' }); }
   const indices = accessors.length;
   accessors.push({ bufferView: view(u8(idx), 34963), componentType: 5125, count: idx.length, type: 'SCALAR' });
   const pbr = { baseColorFactor: [1, 1, 1, 1], metallicFactor: 0, roughnessFactor: 1 };
