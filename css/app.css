@@ -690,3 +690,16 @@ main[data-view="split"] .map-workspace { display:flex; }
 .om-live [aria-pressed=true],.view3d .v3-bar .sm-start.on {background:#176453;border-color:#79dcc3}
 .om-training #v3Close {opacity:.45}
 .om-objects .sm-row select {max-width:100%}
+
+/* Detect: outlines and labels of buildings, trees, pools and solar panels */
+.sd-open .v3-bar,.sd-open #v3Hint,.sd-open #v3Opts,.sd-open #v3Make {display:none!important}
+.sd-panel .sd-types {display:flex; flex-wrap:wrap; gap:4px; flex:1}
+.sd-chip {display:inline-flex; align-items:center; gap:4px; padding:3px 8px 3px 4px; border:1px solid var(--c); border-radius:999px; font-size:12.5px; white-space:nowrap; color:#e9f3f5}
+.sd-chip input {width:16px; height:16px; min-height:0; margin:0; accent-color:var(--c)}
+.sd-list {list-style:none; margin:4px 0; padding:0; display:grid; gap:4px}
+.sd-list li[hidden] {display:none}
+.sd-list button {display:block; width:100%; text-align:left; border-left:4px solid var(--c)!important; font-weight:600; min-height:0}
+.sd-list li.on button {background:#2b5260}
+.sd-list small {display:block; font-weight:400; color:#c4d6dc; font-size:12px}
+.sd-overlay text {paint-order:stroke; stroke:#0e1c22; stroke-width:2px}
+.sd-panel {max-height:38%}

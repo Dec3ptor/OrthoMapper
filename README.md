@@ -953,6 +953,30 @@ that opens the file. **Save compact (.splat)** (in Options) writes a copy at 32 
 a third of a .ply (the angle-dependent colour is left out). It is written y down, as 3D Gaussian
 splatting's own frame, so other splat viewers show it upright, and this one sets it upright again.
 
+## Detect: outlines and labels from splats
+
+**Detect** (bottom bar of the 3D view, splats shown) finds buildings, trees, pools and solar panels
+in a site seen from above, outlines them over the model and labels them: roof area, size, height,
+roof pitch, which way roof slopes face (models placed on the map), solar area and panel count, tree
+height and crown width, pool area. The list can be filtered by type; tap a thing to pick it out.
+**GeoJSON** saves the outlines (the model's own metres) and **Report** a text summary.
+
+How (`js/siteDetect.js`, all in the browser, about a second for 750 000 splats):
+
+- a 25 cm grid of the top surface; the ground from the lowest open parts of 12 m blocks (blocks that
+  are all roof or canopy take their neighbours' ground); heights are above that ground;
+- **edges**: regions grow from cell to cell until a height step (a wall, an eave) or a colour edge;
+- **the splats themselves**: hard surfaces are made of flat splats all facing the same way, leaves of
+  splats facing every way (measured on a drone splat of houses: roofs agree 0.8–1, leaves 0.6–0.8);
+  with the colour (excess green), and how rough the surface is, this gives each region a leafiness;
+- raised regions are roofs or trees by their leafiness; low ones lawn, paving or water (blue-cyan and
+  flat); dark, flat regions on a roof cut off by colour edges are solar panels;
+- roofs are joined across ridges and measured by their outline; canopies are split into crowns, one
+  per high point.
+
+It is a first look, not a survey: back yards on higher ground than the estimated ground can read as
+raised, and sizes assume metres unless the model is placed on the map or scaled.
+
 ## Shared splat gallery
 
 The splat viewer can show a gallery anyone can share splats to (no sign-in) and open from: **⇪ Share

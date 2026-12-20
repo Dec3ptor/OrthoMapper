@@ -15,6 +15,7 @@ import { heightFn, quantile } from './surface.js';
 import { projectDSM } from './meshdsm.js';
 import { objectPanel } from './objectPanel.js';
 import { measurePanel } from './measurePanel.js';
+import { sitePanel } from './sitePanel.js';
 import { cameraProjection } from './splatMeasure.js';
 import { RAMPS } from './measure.js';
 
@@ -812,6 +813,7 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
   const FEATURES={measure:false,objects:false,liveEnvironment:false};
   const measures=measurePanel(els.root,FEATURES.measure?measurementScene:()=>null);
   const objects=objectPanel(els.root,FEATURES.objects?measurementScene:()=>null);
+  const site=sitePanel(els.root,measurementScene,{name:()=>getProject()?.splatFile?.name||getProject()?.name||'model'});
   function regionContext(){
     const p=getProject(),g=G,z=g?.splats;
     if(!open||!model||view.show!=='splats'||p.splatFile||!z?.S||making||pointView||videoBusy||pe.open||vid.preview||vid.timer)return null;
@@ -836,7 +838,7 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
   const editing=()=>measures.active()||objects.active()||regions.active()||environment.active();
   els.root.querySelector('.v3-bar').addEventListener('click',e=>{if(e.target.closest('.sm-start')){showOpts(false);draw();}});
   els.root.addEventListener('click',e=>{if(e.target.closest('.sm-panel'))draw();});
-  function drawPanels(){measures.draw();objects.draw();regions.draw();environment.visibility(FEATURES.liveEnvironment&&!pointView&&!!model&&!making);}
+  function drawPanels(){site.draw();measures.draw();objects.draw();regions.draw();environment.visibility(FEATURES.liveEnvironment&&!pointView&&!!model&&!making);}
   function attachPointView(v) {
     pointView = v;
     v.onDraw = drawPanels;
@@ -1063,7 +1065,8 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
   canvas.addEventListener('wheel', (ev) => { ev.preventDefault(); if (videoBusy) return; if (pe.open) pathMoved(); zoom(Math.exp(ev.deltaY * (ev.deltaMode === 1 ? 0.05 : 0.0015))); clampView(); draw(); }, { passive: false });
   window.addEventListener('keydown', (ev) => {
     if (!open || ev.key !== 'Escape') return;
-    if(environment.active())environment.close();
+    if(site.active())site.close();
+    else if(environment.active())environment.close();
     else if(regions.active())regions.close();
     else if (objects.active()) objects.close();
     else if (measures.active()) measures.close();
@@ -1768,7 +1771,7 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
     showOpts(false); $('v3Make').hidden = true;
     stopPreview(); stopRec(false); vid.cancel = true; showVideo(false);
     if (pe.open) { pe.open = false; stopPathPlay(); $('v3Path').hidden = true; els.root.classList.remove('v3-pathing'); drawPathOverlay(); }
-    regions.close();environment.off();objects.close(); measures.close(); pointView = null;
+    site.close();regions.close();environment.off();objects.close(); measures.close(); pointView = null;
     open = false; loading++;
     els.root.hidden = true;
     document.body.classList.remove('v3-open');
