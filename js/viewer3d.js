@@ -807,11 +807,11 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
       }
     };
   }
-  // Switched off for now: measuring splats and the live environment (sky, weather, backdrop).
+  // Switched off for now: measuring splats, surfaces & objects, and the live environment (sky, weather, backdrop).
   // Set to true to bring them back.
-  const FEATURES={measure:false,liveEnvironment:false};
+  const FEATURES={measure:false,objects:false,liveEnvironment:false};
   const measures=measurePanel(els.root,FEATURES.measure?measurementScene:()=>null);
-  const objects=objectPanel(els.root,measurementScene);
+  const objects=objectPanel(els.root,FEATURES.objects?measurementScene:()=>null);
   function regionContext(){
     const p=getProject(),g=G,z=g?.splats;
     if(!open||!model||view.show!=='splats'||p.splatFile||!z?.S||making||pointView||videoBusy||pe.open||vid.preview||vid.timer)return null;
