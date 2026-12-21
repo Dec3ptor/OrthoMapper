@@ -149,25 +149,43 @@ export function ownWords(text) {
     .map((s) => ({ word: /^(a|an|the)\s/.test(s) || /s$/.test(s) ? s : `a ${s}`, name: s[0].toUpperCase() + s.slice(1), kind: 'any', merge: false }));
 }
 
+const RUN = 'orthomapper.aiRun', LIGHT = 'orthomapper.aiLight';
+const store = { get: (k) => { try { return localStorage.getItem(k); } catch { return null; } }, set: (k, v) => { try { if (v == null) localStorage.removeItem(k); else localStorage.setItem(k, v); } catch { /* ignore */ } } };
+
+/**
+ * The light way (a smaller picture, the CPU, fewer points and a cap on things): on phones and
+ * tablets, on devices with little memory, and anywhere after a run that never finished (the
+ * browser closed the page for want of memory). { light, crashed }.
+ */
+export function aiWay() {
+  const ua = navigator.userAgent || '', phone = /iPhone|iPad|iPod|Android|Mobile/.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1);
+  const crashed = !!store.get(RUN);
+  if (crashed) { store.set(RUN, null); store.set(LIGHT, '1'); }
+  return { light: phone || (navigator.deviceMemory || 8) <= 4 || store.get(LIGHT) === '1', crashed };
+}
+
 /**
  * Run it: the picture from the splats, the AI in a worker, the result. scene: { S, n, visible };
- * onProgress(stage, f, info). Resolves to aiResult()'s, with .device.
+ * onProgress(stage, f, info). Resolves to aiResult()'s, with .device and .light.
  */
-export function detectAI(scene, { k = 1, words = '', lib = TRANSFORMERS, onProgress = () => {}, side = 1024 } = {}) {
-  const top = topImage(scene.S, scene.n, { side, visible: scene.visible });
+export function detectAI(scene, { k = 1, words = '', lib = TRANSFORMERS, onProgress = () => {}, light = false } = {}) {
+  const top = topImage(scene.S, scene.n, { side: light ? 768 : 1024, visible: scene.visible });
   const vocab = [...VOCAB, ...ownWords(words).filter((o) => !VOCAB.some((v) => v.word === o.word))];
   return new Promise((resolve, reject) => {
     const worker = new Worker(new URL('./aiDetectWorker.js', import.meta.url), { type: 'module' });
+    // (set while it runs: still set at the next start means the page was closed in the middle)
+    store.set(RUN, String(Date.now()));
+    const end = () => { worker.terminate(); store.set(RUN, null); };
     worker.onmessage = ({ data }) => {
       if (data.progress) { onProgress(data.stage, data.f, data); return; }
-      worker.terminate();
+      end();
       if (data.error) { reject(new Error(data.error)); return; }
       const r = aiResult(top, data, { k, vocab });
-      r.device = data.device;
+      r.device = data.device; r.light = !!data.light;
       resolve(r);
     };
-    worker.onerror = (e) => { worker.terminate(); reject(new Error(e.message || 'The AI could not start')); };
-    let device = 'auto'; try { device = localStorage.getItem('orthomapper.aiDevice') || 'auto'; } catch { /* ignore */ }
-    worker.postMessage({ lib, device, image: { rgba: top.rgba, w: top.w, h: top.h }, words: vocab.map((v) => v.word) });
+    worker.onerror = (e) => { end(); reject(new Error(e.message || 'The AI could not start')); };
+    const device = store.get('orthomapper.aiDevice') || 'auto';
+    worker.postMessage({ lib, device, light, image: { rgba: top.rgba, w: top.w, h: top.h }, words: vocab.map((v) => v.word) });
   });
 }

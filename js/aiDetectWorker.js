@@ -5,22 +5,24 @@
 
 const MODELS = { sam: 'Xenova/slimsam-77-uniform', clip: 'Xenova/clip-vit-base-patch16' };
 const TEMPLATES = ['an aerial photo of {}.', 'a satellite image of {}.', '{}, seen from directly above.'];
-let T = null, sam = null, clip = null, device = 'wasm';
+let T = null, sam = null, device = 'wasm';
 const t0 = performance.now();
 const say = (stage, f = null, extra = {}) => self.postMessage({ progress: true, stage, f, t: Math.round(performance.now() - t0), ...extra });
 
-async function load(lib, want = 'auto') {
+const files = {};
+const progress_callback = (p) => {
+  if (p.status === 'progress' && p.total) { files[p.file] = [p.loaded, p.total]; let a = 0, b = 0; for (const [l, t] of Object.values(files)) { a += l; b += t; } say('download', a / b, { mb: b / 1048576 }); }
+};
+
+// One model in memory at a time (a phone's tab has little): SAM, then CLIP's text half, then its
+// picture half, each let go before the next.
+async function loadSam(lib, want = 'auto') {
   if (!T) {
     T = await import(lib);
     T.env.allowLocalModels = false;
   }
-  if (sam) return;
-  const files = {};
-  const progress_callback = (p) => {
-    if (p.status === 'progress' && p.total) { files[p.file] = [p.loaded, p.total]; let a = 0, b = 0; for (const [l, t] of Object.values(files)) { a += l; b += t; } say('download', a / b, { mb: b / 1048576 }); }
-  };
-  // the big picture model on the GPU when the browser has one here, else (or if that fails) the
-  // CPU, smaller (int8)
+  // the picture model on the GPU when the browser has one here (and this is not the light way),
+  // else, or if that fails, the CPU, smaller (int8)
   let gpu = false;
   if (want !== 'wasm') try { gpu = !!(await navigator.gpu?.requestAdapter()); } catch { gpu = false; }
   const samOn = async (dev) => T.SamModel.from_pretrained(MODELS.sam, { dtype: dev === 'webgpu' ? 'fp32' : 'q8', device: dev, progress_callback });
@@ -28,16 +30,11 @@ async function load(lib, want = 'auto') {
   if (gpu) try { model = await samOn('webgpu'); device = 'webgpu'; } catch { model = null; }
   if (!model) { model = await samOn('wasm'); device = 'wasm'; }
   sam = { model, processor: await T.AutoProcessor.from_pretrained(MODELS.sam, { progress_callback }) };
-  clip = {
-    vision: await T.CLIPVisionModelWithProjection.from_pretrained(MODELS.clip, { dtype: 'q8', device: 'wasm', progress_callback }),
-    text: await T.CLIPTextModelWithProjection.from_pretrained(MODELS.clip, { dtype: 'q8', device: 'wasm', progress_callback }),
-    tokenizer: await T.AutoTokenizer.from_pretrained(MODELS.clip, { progress_callback }),
-    processor: await T.AutoProcessor.from_pretrained(MODELS.clip, { progress_callback }),
-  };
 }
+const free = async (m) => { try { await m?.dispose?.(); } catch { /* ignore */ } };
 
 /** Every thing SAM finds: { mw, mh, sx, sy, masks: [{ x0, y0, x1, y1, bits (bbox, row by row), score, area }] }. */
-async function segment(img, { grid = 32, batch = 48 } = {}) {
+async function segment(img, { grid = 32, batch = 48, maxMasks = 250 } = {}) {
   const { w, h, rgba } = img;
   const rgb = new Uint8ClampedArray(w * h * 3);
   for (let k = 0; k < w * h; k++) { rgb[3 * k] = rgba[4 * k]; rgb[3 * k + 1] = rgba[4 * k + 1]; rgb[3 * k + 2] = rgba[4 * k + 2]; }
@@ -69,21 +66,28 @@ async function segment(img, { grid = 32, batch = 48 } = {}) {
       let hi = 0, lo = 0;
       for (let v = 0; v < lh; v++) for (let u = 0; u < lw; u++) { const L = M[base + v * W4 + u]; if (L > 1) hi++; if (L > -1) lo++; }
       if (!lo || hi / lo < 0.88) continue;
-      // doubled (bilinear), cut at 0, in its box
-      const bits = new Uint8Array(mw * mh); let x0 = mw, y0 = mh, x1 = -1, y1 = -1, area = 0;
-      for (let y = 0; y < mh; y++) {
+      // its box on the decoder's grid (a cell more round), then doubled (bilinear) and cut at 0 there
+      let a0 = lw, b0 = lh, a1 = -1, b1 = -1;
+      for (let v = 0; v < lh; v++) for (let u = 0; u < lw; u++) if (M[base + v * W4 + u] > 0) { if (u < a0) a0 = u; if (u > a1) a1 = u; if (v < b0) b0 = v; if (v > b1) b1 = v; }
+      if (a1 < 0) continue;
+      const X0 = Math.max(0, 2 * a0 - 2), X1 = Math.min(mw - 1, 2 * a1 + 3), Y0 = Math.max(0, 2 * b0 - 2), Y1 = Math.min(mh - 1, 2 * b1 + 3);
+      if ((X1 - X0 + 1) * (Y1 - Y0 + 1) < 24) continue;
+      const tw = X1 - X0 + 1, bits0 = new Uint8Array(tw * (Y1 - Y0 + 1));
+      let x0 = mw, y0 = mh, x1 = -1, y1 = -1, area = 0;
+      for (let y = Y0; y <= Y1; y++) {
         const fy = Math.min(lh - 1, Math.max(0, (y + 0.5) / 2 - 0.5)), v0 = Math.floor(fy), v1 = Math.min(lh - 1, v0 + 1), ty = fy - v0;
-        for (let x = 0; x < mw; x++) {
+        for (let x = X0; x <= X1; x++) {
           const fx = Math.min(lw - 1, Math.max(0, (x + 0.5) / 2 - 0.5)), u0 = Math.floor(fx), u1 = Math.min(lw - 1, u0 + 1), tx = fx - u0;
           const L = (1 - ty) * ((1 - tx) * M[base + v0 * W4 + u0] + tx * M[base + v0 * W4 + u1]) + ty * ((1 - tx) * M[base + v1 * W4 + u0] + tx * M[base + v1 * W4 + u1]);
-          if (L > 0) { bits[y * mw + x] = 1; area++; if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
+          if (L > 0) { bits0[(y - Y0) * tw + x - X0] = 1; area++; if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
         }
       }
       if (area < 24 || area > 0.85 * mw * mh) continue;
       const bw = x1 - x0 + 1, bh = y1 - y0 + 1, box = new Uint8Array(bw * bh);
-      for (let y = 0; y < bh; y++) box.set(bits.subarray((y0 + y) * mw + x0, (y0 + y) * mw + x1 + 1), y * bw);
+      for (let y = 0; y < bh; y++) box.set(bits0.subarray((y0 - Y0 + y) * tw + x0 - X0, (y0 - Y0 + y) * tw + x1 - X0 + 1), y * bw);
       cands.push({ x0, y0, x1, y1, bits: box, score: score * (hi / lo), area });
     }
+    for (const t of [out.pred_masks, out.iou_scores, input_points, input_labels]) t?.dispose?.();
     say('outline', Math.min(1, (s + B) / pts.length));
   }
   // the same thing found from several points: keep the best of masks that mostly agree
@@ -99,25 +103,35 @@ async function segment(img, { grid = 32, batch = 48 } = {}) {
       if (both / (c.area + k.area - both) > 0.7) { dup = true; break; }
     }
     if (!dup) keep.push(c);
-    if (keep.length >= 250) break;
+    if (keep.length >= maxMasks) break;
   }
   // (a mask cell is 2 of SAM's pixels: fx, fy of the picture's)
   return { mw, mh, fx: (2 * w) / rw, fy: (2 * h) / rh, masks: keep };
 }
 
 /** Each mask's words, likeliest first: [[word, p], …] (CLIP on the masked crop). */
-async function name(img, seg, words) {
+async function name(img, seg, words, { batch = 8 } = {}) {
   const { w, h, rgba } = img;
-  // the words' embeddings, averaged over a few phrasings
+  // the words' embeddings, averaged over a few phrasings (CLIP's text half, then let go)
   const texts = words.flatMap((wd) => TEMPLATES.map((t) => t.replace('{}', wd)));
-  const tok = clip.tokenizer(texts, { padding: true, truncation: true });
-  const te = (await clip.text(tok)).text_embeds, D = te.dims[1], E = new Float32Array(words.length * D);
+  const tokenizer = await T.AutoTokenizer.from_pretrained(MODELS.clip, { progress_callback });
+  const textModel = await T.CLIPTextModelWithProjection.from_pretrained(MODELS.clip, { dtype: 'q8', device: 'wasm', progress_callback });
+  let D = 0, TE = null;
+  for (let q = 0; q < texts.length; q += 32) {
+    const te = (await textModel(tokenizer(texts.slice(q, q + 32), { padding: true, truncation: true }))).text_embeds;
+    D = te.dims[1]; TE ??= new Float32Array(texts.length * D); TE.set(te.data, q * D); te.dispose?.();
+  }
+  await free(textModel);
+  const E = new Float32Array(words.length * D);
   for (let i = 0; i < words.length; i++) {
-    for (let t = 0; t < TEMPLATES.length; t++) { const r = (i * TEMPLATES.length + t) * D; let n2 = 0; for (let d = 0; d < D; d++) n2 += te.data[r + d] ** 2; const s = 1 / Math.sqrt(n2); for (let d = 0; d < D; d++) E[i * D + d] += te.data[r + d] * s; }
+    for (let t = 0; t < TEMPLATES.length; t++) { const r = (i * TEMPLATES.length + t) * D; let n2 = 0; for (let d = 0; d < D; d++) n2 += TE[r + d] ** 2; const s = 1 / Math.sqrt(n2); for (let d = 0; d < D; d++) E[i * D + d] += TE[r + d] * s; }
     let n2 = 0; for (let d = 0; d < D; d++) n2 += E[i * D + d] ** 2; const s = 1 / Math.sqrt(n2); for (let d = 0; d < D; d++) E[i * D + d] *= s;
   }
   const out = [];
-  const { fx, fy } = seg, BATCH = 8;
+  const { fx, fy } = seg, BATCH = batch;
+  // CLIP's picture half
+  const vision = await T.CLIPVisionModelWithProjection.from_pretrained(MODELS.clip, { dtype: 'q8', device: 'wasm', progress_callback });
+  const processor = await T.AutoProcessor.from_pretrained(MODELS.clip, { progress_callback });
   const cropOf = (m) => {
     const bw = m.x1 - m.x0 + 1;
     // the crop: its box and a fifth more around, square, at least 40 pixels; outside the mask faded
@@ -136,26 +150,30 @@ async function name(img, seg, words) {
   };
   for (let q = 0; q < seg.masks.length; q += BATCH) {
     const part = seg.masks.slice(q, q + BATCH);
-    const pv = await clip.processor(part.map(cropOf));
-    const ie = (await clip.vision(pv)).image_embeds.data;
+    const pv = await processor(part.map(cropOf));
+    const emb = (await vision(pv)).image_embeds, ie = emb.data;
     for (let b = 0; b < part.length; b++) {
       let n2 = 0; for (let d = 0; d < D; d++) n2 += ie[b * D + d] ** 2; const s = 1 / Math.sqrt(n2);
       const logits = words.map((_, i) => { let dot = 0; for (let d = 0; d < D; d++) dot += ie[b * D + d] * s * E[i * D + d]; return 100 * dot; });
       const mx = Math.max(...logits), ex = logits.map((l) => Math.exp(l - mx)), sum = ex.reduce((a, c) => a + c, 0);
       out.push(words.map((wd, i) => [wd, ex[i] / sum]).sort((a, c) => c[1] - a[1]));
     }
+    emb.dispose?.(); pv.pixel_values?.dispose?.();
     say('name', Math.min(1, (q + part.length) / seg.masks.length));
   }
+  await free(vision);
   return out;
 }
 
 self.onmessage = async ({ data }) => {
   try {
+    const light = !!data.light;
     say('load', 0);
-    await load(data.lib, data.device);
-    const seg = await segment(data.image, { grid: device === 'webgpu' ? 32 : 24, ...data.options });
-    const names = await name(data.image, seg, data.words);
+    await loadSam(data.lib, light ? 'wasm' : data.device);
+    const seg = await segment(data.image, light ? { grid: 20, batch: 12, maxMasks: 150 } : { grid: device === 'webgpu' ? 32 : 24 });
+    await free(sam.model); sam = null;
+    const names = await name(data.image, seg, data.words, { batch: light ? 4 : 8 });
     const masks = seg.masks.map((m, i) => ({ ...m, names: names[i] }));
-    self.postMessage({ done: true, mw: seg.mw, mh: seg.mh, fx: seg.fx, fy: seg.fy, masks, device }, masks.map((m) => m.bits.buffer));
+    self.postMessage({ done: true, mw: seg.mw, mh: seg.mh, fx: seg.fx, fy: seg.fy, masks, device, light }, masks.map((m) => m.bits.buffer));
   } catch (e) { self.postMessage({ error: e.message || String(e) }); }
 };

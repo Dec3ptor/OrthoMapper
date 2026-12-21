@@ -974,7 +974,11 @@ metres) and **Report** a text summary. Two ways, picked at the top of the panel:
   thing on the ground not a tree or roof; pieces of a lawn, road or roof that touch become one;
 - both models are open and run in the browser with Transformers.js (the picture model on the GPU
   where the browser allows, else the CPU). They are downloaded once from Hugging Face (about
-  150 MB) and kept by the browser; the picture of the site never leaves the device.
+  150 MB) and kept by the browser; the picture of the site never leaves the device;
+- **on phones** (and devices with little memory) it runs the lighter way: a smaller picture
+  (768 pixels), the CPU, fewer prompt points and at most 150 things, with one model in memory at a
+  time. If a run is ever cut off (the browser closing the page for want of memory), the next run
+  says so and uses the lighter way from then on.
 
 **Quick: buildings, trees, pools** (`js/siteDetect.js`; no download, about a second for 750 000 splats)
 
