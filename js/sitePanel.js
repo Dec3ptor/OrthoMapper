@@ -49,7 +49,7 @@ export function sitePanel(root, getScene, { name = () => 'model', save = null } 
     start.hidden = !getScene();
   }
   start.onclick = () => run(false);
-  const STAGE = { load: 'Starting the AI…', look: 'Looking at the picture…', outline: 'Outlining things', name: 'Naming them' };
+  const STAGE = { load: 'Starting the AI…', look: 'Looking at the picture…', outline: 'Outlining things', name: 'Naming them (each seen from above and from three sides)' };
   function run(again) {
     const scene = getScene();
     if (!scene || busy) return;

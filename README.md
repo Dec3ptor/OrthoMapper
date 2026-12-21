@@ -960,7 +960,7 @@ outlines them over the model and names them, with their area, size and height. T
 filtered by type; tap a thing to pick it out. **GeoJSON** saves the outlines (the model's own
 metres) and **Report** a text summary. Two ways, picked at the top of the panel:
 
-**AI: anything** (the default; `js/aiDetect.js`, `js/aiDetectWorker.js`, `js/topImage.js`)
+**AI: anything** (the default; `js/aiDetect.js`, `js/aiDetectWorker.js`, `js/topImage.js`, `js/objectViews.js`)
 
 - the splats are drawn from straight above as a camera far overhead would see them (each splat's
   footprint blended by opacity, so faint layered splats add up as in the viewer), with the height
@@ -969,7 +969,14 @@ metres) and **Report** a text summary. Two ways, picked at the top of the panel:
   prompt points as in its "everything" mode; overlapping duplicates are dropped;
 - **CLIP** (ViT-B/16) names each outline from about 50 words for what a drone sees around houses,
   streets, farms and parks (roof, tree, lawn, pool, driveway, car, boat, trampoline, solar panels,
-  shed, court…) and **your own words** ("Also look for…", comma separated);
+  shed, court…) and **your own words** ("Also look for…", comma separated). It names each thing
+  **in 3D**: the splats near it are drawn close up from straight above, at the splats' full detail
+  (not at the size it has in the picture of the whole site), with everything not part of it faded to
+  grey and anything higher than its top cut away (a tree over a car, a taller roof next door). Where
+  CLIP is not sure from above (its likeliest word under 60%, or under three times the next), the
+  thing is also drawn from three sides at 40° (as a drone passing round it) and the four views'
+  answers are averaged, as 3D open-vocabulary methods such as OpenMask3D pool views: from the side a
+  car shows windows and wheels, a tree its trunk, a shed its walls;
 - the **splats' heights** then check the names: a thing standing 5 m up is not a lawn, a flat
   thing on the ground not a tree or roof; pieces of a lawn, road or roof that touch become one;
 - both models are open and run in the browser with Transformers.js (the picture model on the GPU

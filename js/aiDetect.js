@@ -162,6 +162,37 @@ export function aiWay() {
   return { crashed, careful: store.get(CAREFUL) === '1' };
 }
 
+/**
+ * Where each mask stands in the world, for drawing it from the splats: { X0, Y0, X1, Y1 (its box),
+ * zg (the ground under it), zt (its top: the 95th percentile of the surface in it) }, or null.
+ */
+export function objectBoxes(top, seg, k = 1) {
+  const { w, h, px, x0, y1, z } = top, { fx, fy } = seg;
+  const G = groundModel(z, w, h, px, k);
+  return seg.masks.map((m) => {
+    const bw = m.x1 - m.x0 + 1, zs = [], gs = [];
+    for (let v = m.y0; v <= m.y1; v++) for (let u = m.x0; u <= m.x1; u++) {
+      if (!m.bits[(v - m.y0) * bw + u - m.x0]) continue;
+      const p = Math.min(h - 1, Math.floor((v + 0.5) * fy)) * w + Math.min(w - 1, Math.floor((u + 0.5) * fx));
+      if (Number.isFinite(z[p])) zs.push(z[p]);
+      if (Number.isFinite(G[p])) gs.push(G[p]);
+    }
+    if (!zs.length) return null;
+    zs.sort((a, b) => a - b); gs.sort((a, b) => a - b);
+    const zt = zs[Math.floor(0.95 * (zs.length - 1))], zg = Math.min(gs.length ? gs[gs.length >> 1] : zs[0], zt);
+    return { X0: x0 + m.x0 * fx * px, X1: x0 + (m.x1 + 1) * fx * px, Y0: y1 - (m.y1 + 1) * fy * px, Y1: y1 - m.y0 * fy * px, zg, zt };
+  });
+}
+
+/** The splats the picture was drawn from (shown, not faint), packed for the namer's worker. */
+function packSplats(S, n, visible, minOpacity = 0.02) {
+  const keep = [];
+  for (let i = 0; i < n; i++) { const o = i * 16; if (1 / (1 + Math.exp(-S[o + 3])) >= minOpacity && visible(i) && Number.isFinite(S[o] + S[o + 1] + S[o + 2])) keep.push(i); }
+  const P = new Float32Array(keep.length * 16);
+  keep.forEach((i, j) => P.set(S.subarray(i * 16, i * 16 + 16), j * 16));
+  return { S: P, n: keep.length };
+}
+
 /** One job in a worker of its own, closed after (that hands its memory back). */
 function job(msg, transfer, onProgress) {
   return new Promise((resolve, reject) => {
@@ -191,10 +222,13 @@ export async function detectAI(scene, { k = 1, words = '', lib = TRANSFORMERS, o
   try {
     const seg = await job({ job: 'sam', lib, device, careful, image }, [], onProgress);
     const bits = seg.masks.map((m) => m.bits);
-    const { names } = await job({ job: 'clip', lib, careful, image, words: vocab.map((v) => v.word), seg: { fx: seg.fx, fy: seg.fy, masks: seg.masks } }, [], onProgress);
+    // CLIP names each from four views drawn from the splats (above and three sides)
+    const boxes = objectBoxes(top, seg, k), splats = packSplats(scene.S, scene.n, scene.visible || (() => true));
+    const { names, views, ms } = await job({ job: 'clip', lib, careful, image, keep: +(store.get('orthomapper.aiViews') || 0), words: vocab.map((v) => v.word), seg: { fx: seg.fx, fy: seg.fy, masks: seg.masks }, boxes, splats, geo: { x0: top.x0, y1: top.y1, px: top.px } }, [splats.S.buffer], onProgress);
     seg.masks.forEach((m, i) => { m.bits = bits[i]; m.names = names[i]; });
     const r = aiResult(top, seg, { k, vocab });
-    r.device = seg.device;
+    r.device = seg.device; r.ms = ms;
+    if (views) { globalThis.__aiViews = views.map((v) => ({ v: v.pics, above: v.above, names: names[v.i].slice(0, 3) })); globalThis.__aiMs = ms; } // (only when asked for, for checking)
     // it finished: the normal batches again next time
     store.set(CAREFUL, null);
     return r;

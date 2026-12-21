@@ -3,10 +3,14 @@
 // each one against a list of words. Both are open models run in the browser by Transformers.js;
 // they are downloaded once (from Hugging Face) and kept by the browser.
 
+import { splatGrid, gather, objectCameras, drawObject } from './objectViews.js';
+
 // SAM: our copy (models/), the same model with its attention worked through in slices, the same
 // result with about a sixth of the memory (see models/README.md); CLIP from Hugging Face.
 const MODELS = { sam: 'slimsam-77-uniform-sliced', clip: 'Xenova/clip-vit-base-patch16' };
+// how the words are put for a picture from straight above, and for one from the side at an angle
 const TEMPLATES = ['an aerial photo of {}.', 'a satellite image of {}.', '{}, seen from directly above.'];
+const SIDE = ['a photo of {}.', 'a drone photo of {}.', 'a 3D model of {}.'];
 let T = null, device = 'wasm';
 const t0 = performance.now();
 const say = (stage, f = null, extra = {}) => self.postMessage({ progress: true, stage, f, t: Math.round(performance.now() - t0), ...extra });
@@ -122,26 +126,37 @@ async function segment(sam, img, { grid = 32, batch = 8, maxMasks = 250 } = {}) 
   return { mw, mh, fx: (2 * w) / rw, fy: (2 * h) / rh, masks: keep };
 }
 
-/** Each mask's words, likeliest first: [[word, p], …] (CLIP on the masked crop). */
-async function name(img, seg, words, { batch = 8 } = {}) {
-  const { w, h, rgba } = img;
-  // the words' embeddings, averaged over a few phrasings (CLIP's text half, then let go)
-  const texts = words.flatMap((wd) => TEMPLATES.map((t) => t.replace('{}', wd)));
-  const tokenizer = await T.AutoTokenizer.from_pretrained(MODELS.clip, { progress_callback });
-  const textModel = await T.CLIPTextModelWithProjection.from_pretrained(MODELS.clip, { dtype: 'q8', device: 'wasm', progress_callback });
+/** The words' text embeddings for a set of phrasings, each averaged over them: Float32Array (words × D). */
+async function textEmbeddings(textModel, tokenizer, words, templates) {
+  const texts = words.flatMap((wd) => templates.map((t) => t.replace('{}', wd)));
   let D = 0, TE = null;
   for (let q = 0; q < texts.length; q += 32) {
     const te = (await textModel(tokenizer(texts.slice(q, q + 32), { padding: true, truncation: true }))).text_embeds;
     D = te.dims[1]; TE ??= new Float32Array(texts.length * D); TE.set(te.data, q * D); te.dispose?.();
   }
-  await free(textModel);
-  const E = new Float32Array(words.length * D);
+  const E = new Float32Array(words.length * D), nt = templates.length;
   for (let i = 0; i < words.length; i++) {
-    for (let t = 0; t < TEMPLATES.length; t++) { const r = (i * TEMPLATES.length + t) * D; let n2 = 0; for (let d = 0; d < D; d++) n2 += TE[r + d] ** 2; const s = 1 / Math.sqrt(n2); for (let d = 0; d < D; d++) E[i * D + d] += TE[r + d] * s; }
+    for (let t = 0; t < nt; t++) { const r = (i * nt + t) * D; let n2 = 0; for (let d = 0; d < D; d++) n2 += TE[r + d] ** 2; const s = 1 / Math.sqrt(n2); for (let d = 0; d < D; d++) E[i * D + d] += TE[r + d] * s; }
     let n2 = 0; for (let d = 0; d < D; d++) n2 += E[i * D + d] ** 2; const s = 1 / Math.sqrt(n2); for (let d = 0; d < D; d++) E[i * D + d] *= s;
   }
-  const out = [];
-  const { fx, fy } = seg, BATCH = batch;
+  return { E, D };
+}
+
+/**
+ * Each mask's words, likeliest first: [[word, p], …]. CLIP on pictures of it: with the splats
+ * (`splats`: { S, n }, `boxes`: each mask's { X0, Y0, X1, Y1, zg, zt } in the world, `geo`: the site
+ * picture's { x0, y1, px }), four drawn from the splats (above and three sides, objectViews.js),
+ * their probabilities averaged; else the masked crop of the site picture.
+ */
+async function name(img, seg, words, { batch = 8, splats = null, boxes = null, geo = null, keep = 0 } = {}) {
+  const { w, h, rgba } = img;
+  // the words' embeddings (CLIP's text half, then let go)
+  const tokenizer = await T.AutoTokenizer.from_pretrained(MODELS.clip, { progress_callback });
+  const textModel = await T.CLIPTextModelWithProjection.from_pretrained(MODELS.clip, { dtype: 'q8', device: 'wasm', progress_callback });
+  const { E, D } = await textEmbeddings(textModel, tokenizer, words, TEMPLATES);
+  const ES = splats ? (await textEmbeddings(textModel, tokenizer, words, SIDE)).E : null;
+  await free(textModel);
+  const { fx, fy } = seg;
   // CLIP's picture half
   const vision = await T.CLIPVisionModelWithProjection.from_pretrained(MODELS.clip, { dtype: 'q8', device: 'wasm', progress_callback });
   const processor = await T.AutoProcessor.from_pretrained(MODELS.clip, { progress_callback });
@@ -161,19 +176,97 @@ async function name(img, seg, words, { batch = 8 } = {}) {
     }
     return new T.RawImage(crop, S, S, 3);
   };
-  for (let q = 0; q < seg.masks.length; q += BATCH) {
-    const part = seg.masks.slice(q, q + BATCH);
-    const pv = await processor(part.map(cropOf));
-    const emb = (await vision(pv)).image_embeds, ie = emb.data;
-    for (let b = 0; b < part.length; b++) {
-      let n2 = 0; for (let d = 0; d < D; d++) n2 += ie[b * D + d] ** 2; const s = 1 / Math.sqrt(n2);
-      const logits = words.map((_, i) => { let dot = 0; for (let d = 0; d < D; d++) dot += ie[b * D + d] * s * E[i * D + d]; return 100 * dot; });
-      const mx = Math.max(...logits), ex = logits.map((l) => Math.exp(l - mx)), sum = ex.reduce((a, c) => a + c, 0);
-      out.push(words.map((wd, i) => [wd, ex[i] / sum]).sort((a, c) => c[1] - a[1]));
+  // the splats near each thing, drawn from four sides
+  let grid = null;
+  if (splats) grid = splatGrid(splats.S, splats.n, Math.max(geo.px * 16, 1e-6));
+  // (which: 'top', the view from above; 'sides', the three at an angle)
+  const pick3 = (cams, which) => (which === 'top' ? cams.slice(0, 1) : cams.slice(1));
+  const viewsOf = (m, b, which) => {
+    const { S } = splats, { x0, y1, px } = geo, bw = m.x1 - m.x0 + 1;
+    const hh = Math.max(0, b.zt - b.zg), cellW = Math.max(fx, fy) * px;
+    const rho = Math.max(4 * cellW, 0.5 * Math.hypot(b.X1 - b.X0, b.Y1 - b.Y0, hh));
+    const target = [(b.X0 + b.X1) / 2, (b.Y0 + b.Y1) / 2, (b.zg + b.zt) / 2];
+    const tol = Math.max(0.1 * hh, cellW);
+    // (nothing above its top: a tree over a car, a taller roof next door, cut away as in a section)
+    let ids = gather(grid, S, [b.X0 - 0.6 * rho, b.Y0 - 0.6 * rho, b.X1 + 0.6 * rho, b.Y1 + 0.6 * rho]).filter((i) => S[i * 16 + 2] <= b.zt + tol);
+    const member = (i) => {
+      const z = S[i * 16 + 2];
+      if (z < b.zg - tol || z > b.zt + tol) return false;
+      const u = Math.floor((S[i * 16] - x0) / px / fx) - m.x0, v = Math.floor((y1 - S[i * 16 + 1]) / px / fy) - m.y0;
+      return u >= 0 && v >= 0 && u < bw && v <= m.y1 - m.y0 && !!m.bits[v * bw + u];
+    };
+    // (a big thing, a lawn or a road: every k-th splat, each grown to cover as much: the same look, quicker)
+    const CAP = 120000;
+    let Sx = S;
+    if (ids.length > CAP) {
+      const k = ids.length / CAP, grow = 0.5 * Math.log(k);
+      const pick = []; for (let t = 0; t < ids.length; t += k) pick.push(ids[Math.floor(t)]);
+      Sx = new Float32Array(pick.length * 16);
+      pick.forEach((i, j) => { Sx.set(S.subarray(i * 16, i * 16 + 16), j * 16); for (let q = 4; q < 7; q++) Sx[j * 16 + q] += grow; });
+      const inside = pick.map(member);
+      ids = pick.map((_, j) => j);
+      return pick3(objectCameras(target, rho), which).map((cam) => new T.RawImage(drawObject(Sx, ids, (j) => inside[j], cam), cam.w, cam.h, 3));
     }
-    emb.dispose?.(); pv.pixel_values?.dispose?.();
-    say('name', Math.min(1, (q + part.length) / seg.masks.length));
+    return pick3(objectCameras(target, rho), which).map((cam) => new T.RawImage(drawObject(Sx, ids, member, cam), cam.w, cam.h, 3));
+  };
+  const probs = (ie, b, Ew) => {
+    let n2 = 0; for (let d = 0; d < D; d++) n2 += ie[b * D + d] ** 2; const s = 1 / Math.sqrt(n2);
+    const logits = words.map((_, i) => { let dot = 0; for (let d = 0; d < D; d++) dot += ie[b * D + d] * s * Ew[i * D + d]; return 100 * dot; });
+    const mx = Math.max(...logits), ex = logits.map((l) => Math.exp(l - mx)), sum = ex.reduce((a, c) => a + c, 0);
+    return ex.map((e) => e / sum);
+  };
+  // CLIP's embeddings of a list of pictures, a batch at a time (rows of D)
+  const embed = async (pics) => {
+    const t1 = performance.now(), out = new Float32Array(pics.length * D);
+    for (let q = 0; q < pics.length; q += batch) {
+      const pv = await processor(pics.slice(q, q + batch));
+      const emb = (await vision(pv)).image_embeds;
+      out.set(emb.data, q * D);
+      emb.dispose?.(); pv.pixel_values?.dispose?.();
+    }
+    name.clipMs = (name.clipMs || 0) + performance.now() - t1;
+    return out;
+  };
+  const N = seg.masks.length, P = Array.from({ length: N }, () => null);
+  let done = 0, work = 2.5 * N; // (the work: a picture each, then three more for about half)
+  const drawn = (m, b, which) => { const t0 = performance.now(), r = viewsOf(m, b, which); name.drawMs = (name.drawMs || 0) + performance.now() - t0; return r; };
+  // 1. each thing close up from straight above (drawn from the splats; else the site picture's crop)
+  for (let q = 0; q < N; q += batch) {
+    const ids = []; for (let i = q; i < Math.min(N, q + batch); i++) ids.push(i);
+    const pics = ids.map((i) => (splats && boxes?.[i] ? drawn(seg.masks[i], boxes[i], 'top')[0] : cropOf(seg.masks[i])));
+    const ie = await embed(pics);
+    ids.forEach((i, j) => { P[i] = probs(ie, j, E); });
+    done += ids.length; say('name', Math.min(1, done / work));
   }
+  // 2. the things it is not sure of from above (the likeliest word under 60%, or under three times the
+  //    next): from three sides as well, the four views' probabilities averaged (the sides with the
+  //    photo phrasings)
+  const unsure = [];
+  if (splats) for (let i = 0; i < N; i++) {
+    if (!boxes?.[i]) continue;
+    const s2 = [...P[i]].sort((a, c) => c - a);
+    if (s2[0] < 0.6 || s2[0] < 3 * s2[1]) unsure.push(i);
+  }
+  work = done + 3 * unsure.length;
+  const per = 3, step = Math.max(1, Math.floor(batch / per));
+  for (let q = 0; q < unsure.length; q += step) {
+    const ids = unsure.slice(q, q + step), pics = [];
+    for (const i of ids) pics.push(...drawn(seg.masks[i], boxes[i], 'sides'));
+    // (for checking: the first `keep` such things' four pictures and what the view from above said)
+    for (const [j, i] of ids.entries()) if ((name.kept?.length || 0) < keep) {
+      const top = drawn(seg.masks[i], boxes[i], 'top')[0];
+      (name.kept ??= []).push({ i, above: words.map((wd, k) => [wd, P[i][k]]).sort((a, c) => c[1] - a[1]).slice(0, 3), pics: [top, ...pics.slice(j * per, j * per + per)].map((p) => ({ data: p.data, w: p.width, h: p.height })) });
+    }
+    const ie = await embed(pics);
+    ids.forEach((i, j) => {
+      const sum = Float64Array.from(P[i]);
+      for (let r = 0; r < per; r++) { const p = probs(ie, j * per + r, ES); for (let k = 0; k < words.length; k++) sum[k] += p[k]; }
+      P[i] = Array.from(sum, (v) => v / (per + 1));
+    });
+    done += 3 * ids.length; say('name', Math.min(1, done / work));
+  }
+  name.unsure = unsure.length;
+  const out = P.map((p) => words.map((wd, i) => [wd, p[i]]).sort((a, c) => c[1] - a[1]));
   await free(vision);
   return out;
 }
@@ -194,8 +287,8 @@ self.onmessage = async ({ data }) => {
       self.postMessage({ done: true, ...seg, device }, seg.masks.map((m) => m.bits.buffer));
     } else {
       await start(data.lib, 'wasm');
-      const names = await name(data.image, data.seg, data.words, { batch: careful ? 2 : 8 });
-      self.postMessage({ done: true, names });
+      const names = await name(data.image, data.seg, data.words, { batch: careful ? 4 : 8, splats: data.splats, boxes: data.boxes, geo: data.geo, keep: data.keep || 0 });
+      self.postMessage({ done: true, names, views: name.kept || null, ms: { draw: Math.round(name.drawMs || 0), clip: Math.round(name.clipMs || 0), things: data.seg.masks.length, sides: name.unsure || 0 } });
     }
   } catch (e) { self.postMessage({ error: e.message || String(e) }); }
 };
