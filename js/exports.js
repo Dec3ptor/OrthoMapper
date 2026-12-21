@@ -10,7 +10,7 @@ import { yprFromRotation } from './camera.js';
 import { decodeTile } from './tiles.js';
 import { writeLAS } from './las.js';
 import { writeGLB, writeOBJ, writeMTL, writePLY, writeSTL, writeXYZ } from './meshio.js';
-import { model3D, fullSolid, resolveMethod, splatModel } from './model3d.js';
+import { model3D, fullSolid, resolveMethod, splatModel, eachTiledPart } from './model3d.js';
 import { SF, writeSplatPLY } from './splat.js';
 import { closeSolid } from './mesh.js';
 
@@ -375,7 +375,7 @@ export async function exportSplats(project, { quality = 'standard' } = {}, onPro
   const r = project.recon, fr = project.splatFile?.placed ? project.splatFile.frame : project.ds.frame;
   const frame = new LocalFrame(fr.lat0, fr.lon0, fr.h0 || 0);
   const zone = utmZone(frame.lat0, frame.lon0), south = frame.lat0 < 0, abs = !!r?.gcp?.transform, epsg = utmEpsg(zone, south);
-  const { S, n, H } = await splatModel(project, quality, onProgress);
+  const res = await splatModel(project, quality, onProgress), { S, n, H } = res;
   onProgress('Writing the file', 0);
   let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
   for (let i = 0; i < n; i++) { const x = S[i * SF], y = S[i * SF + 1]; if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
@@ -390,9 +390,21 @@ export async function exportSplats(project, { quality = 'standard' } = {}, onPro
     body[b] = o[0] - E0; body[b + 1] = o[1] - N0; body[b + 2] = o[2];
   };
   const notes = coordNotes(zone, south, abs, [E0, N0]);
-  const blob = writeSplatPLY(S, n, { position, turn, k, H: H || null, comments: ['Gaussian splats from OrthoMapper', ...notes, 'axes: x east, y north, z up'] });
+  const comments = ['Gaussian splats from OrthoMapper', ...notes, 'axes: x east, y north, z up'];
+  let blob, count = n;
+  if (res.tiles && !res.tiles.full && res.tiles.stored) {
+    // super detail merged for showing: every splat, area by area from storage, one header for all
+    const parts = [], total = res.tiles.total, withH = !!H;
+    let k0 = 0;
+    await eachTiledPart(res, ({ S: A, n: m, H: AH }) => {
+      const at = (i, body, b) => { f(A[i * SF], A[i * SF + 1], A[i * SF + 2], o); body[b] = o[0] - E0; body[b + 1] = o[1] - N0; body[b + 2] = o[2]; };
+      parts.push(writeSplatPLY(A, m, { position: at, turn, k, H: withH ? AH : null, comments, header: !k0, total }));
+      k0 += m; onProgress('Writing the file', k0 / total);
+    });
+    blob = new Blob(parts, { type: 'application/octet-stream' }); count = total;
+  } else blob = writeSplatPLY(S, n, { position, turn, k, H: H || null, comments });
   download(blob, `${baseName(project)}_gaussian_splats_utm${zone}${south ? 'S' : 'N'}.ply`);
-  return { n, size: blob.size, zone, south, epsg, offset: [E0, N0], abs };
+  return { n: count, size: blob.size, zone, south, epsg, offset: [E0, N0], abs };
 }
 
 const fmtInt = (v) => Math.round(v).toLocaleString('en-GB');

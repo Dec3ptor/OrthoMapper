@@ -40,7 +40,7 @@ L.control.scale({ imperial: false, maxWidth: 160 }).addTo(map);
 const logLines = [];
 const CRUMB = 'om.buildRunning', LOWMEM = 'om.lowMem', PROC = 'om.processing', PHOTOCAP = 'om.photoCap'; // see crumbCheck
 // shown in each build's log and in the report after a crash, to tell which version of the app ran
-const APP_VERSION = '2026-12-21-mesh';
+const APP_VERSION = '2026-12-21-super';
 let project = newProject();
 let viewer3d = null; // the 3D view (set up further down)
 let preset = localStorage.getItem('om.preset') || 'high';
@@ -1734,7 +1734,7 @@ const KEPT3D = ['meshFormat', 'meshMethod', 'meshDetail', 'cloudFormat'];
 try { const o = JSON.parse(localStorage.getItem(EXPORT3D) || '{}'); for (const id of KEPT3D) if (o[id] && [...$(id).options].some((op) => op.value === o[id])) $(id).value = o[id]; } catch {}
 const save3d = () => { try { localStorage.setItem(EXPORT3D, JSON.stringify(Object.fromEntries(KEPT3D.map((id) => [id, $(id).value])))); } catch {} };
 for (const id of KEPT3D) $(id).addEventListener('change', save3d);
-const GENERATIONS = ['adaptive', 'adaptivePlus', 'meshReady'];
+const GENERATIONS = ['adaptive', 'adaptivePlus', 'meshReady', 'superDetail'];
 // Only reuse a legacy preset while its saved result is valid. Never train it.
 function activeQuality() {
   if (project.savedQuality && splatMade(project, project.savedQuality, !!project.splatShorten)) return project.savedQuality;

@@ -8,7 +8,8 @@ import {regionPanel} from './regionPanel.js';
 // drawing off-screen and copying each picture to an ordinary canvas: slower, but it works. A
 // software GPU (Chrome with graphics acceleration off, or a headless browser) starts that way.
 import { hasWebGPU } from './gpu.js';
-import { model3D, modelPoints, modelSurface, resolveMethod, splatModel, splatMade, splatTraining, fullMade, splatKey, splatKeyName, SPLATS, DETAIL } from './model3d.js';
+import { model3D, modelPoints, modelSurface, resolveMethod, splatModel, splatMade, splatTraining, fullMade, splatKey, splatKeyName, SPLATS, DETAIL, superPlan, superDetailOf, showMost, readTiledArea } from './model3d.js';
+import { joinParts } from './areas.js';
 import { SF, SH1, HF, splatData, depthOrder, tidySplats } from './splat.js';
 import { MOVES, cameraPath, recordedPath, videoSize, pickEncoder, encodeMP4, recordFrames, viewEye, viewFrom, shotPath, evenTimes, pathFromMove, fovOfMM, mmOfFov } from './video.js';
 import { heightFn, quantile } from './surface.js';
@@ -561,6 +562,7 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
         if (making?.key === key) making = null;
         // (another kind chosen meanwhile, or a new model: these are kept, shown when chosen)
         if (!dev || G !== g || model?.origin !== origin || wantKey() !== key) { updateCard(); describe(); return; }
+        nearby.key = ''; nearby.parts.clear();
         uploadSplats(sp,origin,key);
       })
       .catch((e) => {
@@ -650,7 +652,7 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
       const other = shown ? splatKeyName(shown.skey) : null;
       $('v3MakeTitle').textContent = 'Photoreal';
       const q = splatQuality.get(), plus = q === 'adaptivePlus';
-      const text = q === 'meshReady' ? 'Surface (for meshes) trains flat, solid splats that lie on the surfaces, for a clean mesh (Options → Save mesh). Light on memory like Adaptive+: photos wait in temporary storage, and big sites can train in quarters.'
+      const text = q === 'superDetail' ? superText(project) : q === 'meshReady' ? 'Surface (for meshes) trains flat, solid splats that lie on the surfaces, for a clean mesh (Options → Save mesh). Light on memory like Adaptive+: photos wait in temporary storage, and big sites can train in quarters.'
         : plus ? 'Adaptive+ checks neighbouring surfaces and keeps training pixels lossless after decoding. Large jobs use temporary storage and may take longer.'
         : 'Make splats from your ' + (scan ? 'scan' : 'photos') + ' using Adaptive.';
       $('v3MakeText').textContent = text + (project.mobile ? ' Keep the app open while it runs.' : '');
@@ -662,6 +664,16 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
     $('v3MakeText').textContent = `Walls and the sides of things, from the photos. Not made yet (${(DETAIL[detail.get()]?.label || detail.get()).toLowerCase()} detail): it takes a few minutes${project.mobile ? ', more on a phone' : ''}. Showing the quick height-map surface until then.`;
     $('v3MakeGo').textContent = 'Make full 3D';
     $('v3MakeAlt').textContent = 'Not now';
+  }
+
+  /** Super detail's plan in words: how many areas, how much detail, roughly how long. */
+  function superText(project) {
+    let P = null;
+    try { P = superPlan(project); } catch { /* (not aligned yet) */ }
+    const base = 'Super detail splits the site into areas and trains each from the photos cropped to it, so each gets the photos\' detail and its own splats. Finished areas are kept, so if the page closes it carries on from the next one.';
+    if (!P) return base;
+    const m = P.secs / 60, time = m >= 90 ? `${Math.round(m / 6) / 10} hours` : `${Math.max(1, Math.round(m))} minutes`;
+    return `Super detail: ${P.areas.length} area${P.areas.length > 1 ? 's' : ''} (${P.nx} × ${P.ny}), each trained from the photos cropped to it: about ${P.gain.toFixed(1)} times the detail of one generation, ${(P.t * 100).toFixed(1)} cm a pixel${P.capped ? ` (lowered to keep within ${P.maxAreas} areas)` : ''}. Roughly ${time}${P.small ? ' on this phone' : ''}. Finished areas are kept, so if the page closes it carries on from the next one.`;
   }
 
   /** The status line: what is shown, in a few words (and what is being made, when the card is not up). */
@@ -677,13 +689,15 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
       select.disabled = !!making || !!splatTraining(getProject());
       if (select.value !== q) select.value = q;
     }
-    $('v3Rebuild').hidden = !Z || Z.skey !== wantKey() || !['adaptive','adaptivePlus','meshReady'].includes(q) || !!getProject().splatFile || !!making;
+    $('v3Rebuild').hidden = !Z || Z.skey !== wantKey() || !['adaptive','adaptivePlus','meshReady','superDetail'].includes(q) || !!getProject().splatFile || !!making;
     $('surfaceViews').hidden = !Z?.surface;
+    const sdo = $('superDetailOption');
+    if (sdo) { sdo.hidden = q !== 'superDetail'; const sel = $('superDetail'); sel.disabled = !!making || !!splatTraining(getProject()); sel.value = superDetailOf(getProject()); }
     let what;
     if (Z && model.scan?.file) what = `${model.scan.name}: ${fmt(Z.n)} splats`;
     else if (Z) what = Z.mode === 'confidence' ? 'Confidence · orange low / cyan high'
       : Z.mode === 'completion' ? `Visual completion · ${fmt(Z.n-Z.trained)} inferred`
-      : `${splatKeyName(Z.skey)}: ${fmt(Z.trained)}`;
+      : `${splatKeyName(Z.skey)}: ${fmt(Z.trained)}${tiledShown() ? ` shown of ${fmt(tiledShown().res.tiles.total)}${Z.nearby ? ` (full detail in the ${Z.nearby} area${Z.nearby > 1 ? 's' : ''} nearest the centre)` : ''}` : ''}`;
     else if (view.show === 'points' || !m) what = P ? `${fmt(P.n)} ${model.scan?.file ? 'splat middles' : model.kind === 'scan' ? 'LiDAR points' : P.full ? '3D points' : P.dense ? 'dense points' : 'tie points'}` : '';
     else if (model.kind === 'file') what = `${getProject().splatFile?.name || '3D model'}: ${fmt(m.nt)} triangles`;
     else what = model.kind === 'full' ? `Full 3D: ${fmt(m.nt)} triangles` : `Height map${quickInstead ? ' (quick)' : model.fromModel ? ' from the full 3D model' : ''}: ${fmt(m.nt)} triangles, ${fmt(m.step * 100)} cm grid`;
@@ -846,8 +860,55 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
     v.onDraw = drawPanels;
     drawPanels();
   }
+  // ---- super detail: full detail near the view, the rest merged (model3d.js trainTiled) ----
+  const nearby = { timer: 0, key: '', parts: new Map(), busy: false };
+  function tiledShown() {
+    const z = G?.splats, res = z && getProject().cache3d?.splats?.[z.skey]?.res;
+    return res?.tiles && !res.tiles.full && res.tiles.stored ? { z, res } : null;
+  }
+  function nearbyDetail() {
+    if (!tiledShown() || making) return;
+    clearTimeout(nearby.timer);
+    nearby.timer = setTimeout(() => { refreshNearby().catch((e) => console.warn('Super detail near the view:', e)); }, 700);
+  }
+  /**
+   * The areas nearest the view's centre in full (as many as fit what the device shows: showMost),
+   * the others as merged at training; swapped in when the view stops moving somewhere new.
+   */
+  async function refreshNearby() {
+    const t = tiledShown();
+    if (!t || nearby.busy || making || !open || view.show !== 'splats' || videoBusy || pe.open || vid.timer || editing()) return;
+    const { z, res } = t, T = res.tiles, origin = model.origin, key = z.skey, g = G;
+    const x = view.target[0] + origin[0], y = view.target[1] + origin[1];
+    const away = (id) => { const [x0, y0, x1, y1] = T.own[id]; return Math.hypot(Math.max(x0 - x, 0, x - x1), Math.max(y0 - y, 0, y - y1)); };
+    const ids = T.counts.map((c, id) => id).filter((id) => T.counts[id] > T.shown[id]).sort((a, b) => away(a) - away(b));
+    let total = res.n; const near = new Set();
+    for (const id of ids) { const extra = T.counts[id] - T.shown[id]; if (total + extra > showMost(getProject())) break; total += extra; near.add(id); }
+    const k = [...near].sort((a, b) => a - b).join(',') + '|' + res.n;
+    if (k === nearby.key) return;
+    if (!near.size && !nearby.key) { nearby.key = k; return; } // (the merged splats are already up)
+    nearby.busy = true;
+    try {
+      for (const id of [...nearby.parts.keys()]) if (!near.has(id)) nearby.parts.delete(id);
+      for (const id of near) if (!nearby.parts.has(id)) { const a = await readTiledArea(res, id); if (!a) throw Error('a stored area is missing'); nearby.parts.set(id, a); }
+      if (G !== g || tiledShown()?.res !== res) return;
+      const parts = [];
+      let at = 0;
+      for (let id = 0; id < T.counts.length; id++) {
+        const m = T.shown[id];
+        parts.push(near.has(id) ? nearby.parts.get(id) : { S: res.S.subarray(at * SF, (at + m) * SF), n: m, H: res.H ? res.H.subarray(at * HF, (at + m) * HF) : null });
+        at += m;
+      }
+      const sp = joinParts(parts);
+      if (sp.n * SF * 4 > dev.limits.maxStorageBufferBindingSize) return;
+      uploadSplats({ ...sp, loss: res.loss }, origin, key);
+      G.splats.nearby = near.size;
+      nearby.key = k;
+    } finally { nearby.busy = false; }
+  }
   function draw() {
     if (!open || videoBusy) return;
+    nearbyDetail();
     els.root.dataset.drawing = 1; // until the picture is on screen (for tests)
     if (pending) return;
     pending = true;
@@ -1125,6 +1186,14 @@ export function initViewer3d({ els, getProject, detail, method, splatQuality = {
     if (open && dev) { loadSplats(); updateCard(); draw(); }
   });
   // the card's buttons
+  $('superDetail')?.addEventListener('change', (e) => {
+    if (making) return;
+    try { localStorage.setItem('orthomapper.superDetail', e.target.value); } catch { /* (private mode) */ }
+    getProject().superDetail = e.target.value;
+    if (G?.splats && G.splats.skey === 'superDetail') { dropSplats(G.splats); G.splats = null; }
+    splatDismissed = false;
+    if (open && dev) { loadSplats(); updateCard(); draw(); }
+  });
   $('v3Rebuild').addEventListener('click', () => {
     showOpts(false);
     loadSplats({ make: true, rebuild: true });

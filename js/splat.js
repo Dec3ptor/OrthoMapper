@@ -781,11 +781,11 @@ const gauss = (rnd) => Math.sqrt(-2 * Math.log(1 - rnd())) * Math.cos(2 * Math.P
  * write (Float32Array, 3 per splat; the splats' own when null); turn: angle (radians, about z) and k:
  * scale from the splats' frame to the file's.
  */
-export function writeSplatPLY(S, n, { P = null, position = null, turn = 0, k = 1, comments = [], H = null } = {}) {
+export function writeSplatPLY(S, n, { P = null, position = null, turn = 0, k = 1, comments = [], H = null, header = true, total = n } = {}) {
   const names = ['x', 'y', 'z', 'nx', 'ny', 'nz', 'f_dc_0', 'f_dc_1', 'f_dc_2', ...(H ? Array.from({ length: 9 }, (_, j) => `f_rest_${j}`) : []), 'opacity', 'scale_0', 'scale_1', 'scale_2', 'rot_0', 'rot_1', 'rot_2', 'rot_3'];
-  const head = ['ply', 'format binary_little_endian 1.0', ...comments.map((c) => 'comment ' + c.replace(/[\r\n]/g, ' ')), `element vertex ${n}`,
+  const head = ['ply', 'format binary_little_endian 1.0', ...comments.map((c) => 'comment ' + c.replace(/[\r\n]/g, ' ')), `element vertex ${total}`,
     ...names.map((p) => `property float ${p}`), 'end_header', ''].join('\n');
-  const np = names.length, hb = new TextEncoder().encode(head), block = Math.min(n, 8192), out = new Float32Array(np * block), parts = [hb];
+  const np = names.length, hb = new TextEncoder().encode(head), block = Math.min(n, 8192), out = new Float32Array(np * block), parts = header ? [hb] : [];
   const cw = Math.cos(turn / 2), sw = Math.sin(turn / 2), lk = Math.log(k), Ht = H && turn ? turnSH(H, n, turn) : H;
   const body = H ? new Float32Array(17) : out;
   for (let i = 0; i < n; i++) {

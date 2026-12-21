@@ -1043,6 +1043,40 @@ The file opens in Blender, game engines and other 3D apps (y up, centred; the of
 model's metres is in the file's extras). Surface splats still give the cleanest mesh; other splats
 (or files from other apps) work too, with softer edges.
 
+## Super detail (splats in areas)
+
+**Generation: Super detail (in areas)** (3D view: the make card or Options) trains the site in areas,
+one after another, instead of all at once (`js/areas.js`, `js/model3d.js` `trainTiled`):
+
+- **Each area from the photos cropped to it.** Only the photos that see an area well are used, each
+  cut down to the area (and a margin round it) before it is scaled to the training size, so an area
+  gets up to the photos' own pixels a metre, and its own splat budget. Splitting further than the
+  photos' own detail adds nothing, so that is where the planner stops.
+- **Sized by the device, not a fixed limit.** How big an area is comes from the detail asked for
+  (Options → Super detail: the photos' full detail, 4 times or 2 times one generation) and how many
+  splats one training can hold in this device's memory. A phone gets more, smaller areas for the
+  same detail rather than less detail (at most 36 areas: past that the detail is lowered).
+- **A denser start** on a computer (the high-detail 3D points), so the first splats sit closer to the
+  surface.
+- **Photo places corrected while training.** The alignment leaves each photo a little off (a pixel
+  or so). At this detail that shows as doubled edges, so each area's training also moves each photo
+  by a small correction (its centre and turn, by the same gradients that move the splats), from 15%
+  to 90% of the steps; the corrections' mean is taken off after each round of the photos, so the
+  scene keeps its place on the map. The log gives the corrections (cm and degrees).
+- **Kept as it goes.** Each finished area is stored in the browser (Cache Storage), so a run stopped
+  part way (the page closed, a crash) carries on from the next area when started again. Only the
+  latest run's areas are kept.
+- **Shown near the view in full.** When all of it fits what the device can show at once (about 6
+  million splats on a computer, 1.5 million on a phone) it is shown whole. Otherwise each area is
+  merged for showing (the splats in small cubes merged into one Gaussian each, keeping their spread,
+  colour and cover), and the areas nearest the view's centre are swapped in at full detail when the
+  view stops moving. **Download splats** writes every splat, area by area from storage, in the same
+  map coordinates as any other generation.
+
+The make card says how many areas, how much more detail, and roughly how long (each area takes about
+as long as one generation; the estimate learns from the last areas trained on the device). It is
+slow by design: for a final, detailed result, not a first look.
+
 ## Shared splat gallery
 
 The splat viewer can show a gallery anyone can share splats to (no sign-in) and open from: **⇪ Share

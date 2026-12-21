@@ -17,7 +17,8 @@ import { enabledImages } from './dataset.js';
 import { mapLimit } from './pool.js';
 import { newScratchSession, removeScratch } from './scratch.js';
 import { regionCloud } from './regions.js';
-import { timingText } from './splat.js';
+import { timingText, SF, HF } from './splat.js';
+import { siteBox, photoDetail, planTiles, areaSplats, areaCloud, areaViews, ownSplats, joinParts, mergeSplats, hashText } from './areas.js';
 
 /** Mesh detail: the triangle budget, and for full 3D the depth maps' size (long side, pixels). */
 export const DETAIL = {
@@ -388,6 +389,8 @@ export const SPLATS = {
   // with surface training (gpusplat.js SURFACE_TRAINING): flat, solid splats lying on the surfaces,
   // for clean meshes (Save mesh); a stronger depth guide from the points
   meshReady: { label: 'Surface (for meshes)', adaptive: true, plus: true, surface: true, meshReady: true, depth: 0.2, side: 2000, steps: 4200, maxN: 1.5e6, init: 0.6, errGrow: true, phone: { side: 1440, steps: 4200, maxN: 375000 } },
+  // the site in areas, each trained as Adaptive+ from the photos cropped to it (areas.js, trainTiled)
+  superDetail: { label: 'Super detail', tiled: true, adaptive: true, plus: true, surface: true, depth: 0.12, side: 2000, steps: 4200, maxN: 1.5e6, init: 0.6, errGrow: true, phone: { side: 1440, steps: 4200, maxN: 375000 } },
   adaptive: { label: 'Adaptive', adaptive: true, depth: 0.12, side: 2000, steps: 4200, maxN: 1.5e6, init: 0.6, errGrow: true, phone: { side: 1440, steps: 3600, maxN: 3.75e5 } },
   fastfine: { label: 'Fast fine', side: 2000, steps: 4900, maxN: 1.5e6, init: 0.6, errGrow: true, phone: { side: 1440, steps: 4200, maxN: 3.75e5 } },
   finest: { label: 'Finest', side: 2800, steps: 12000, maxN: 3.5e6, phone: { side: 1800, steps: 10000, maxN: 8e5 } },
@@ -416,17 +419,17 @@ export function splatModel(project, quality = 'standard', onProgress = () => {},
   // (a phone scan's splats: from its frames and LiDAR points, scanio.js; else the aligned photos')
   const src = project.scan || project.recon;
   const short = project.splatShorten ? 1 : 0, key = splatKey(quality, short), cap = project.photoCap || 0;
-  const done = project.cache3d?.splats?.[key];
-  if (!rebuild && done && done.r === src && (done.cap ?? cap) === cap && (done.short ?? short) === short) return Promise.resolve(done.res);
+  const done = project.cache3d?.splats?.[key], sd = SPLATS[quality].tiled ? superDetailOf(project) : null;
+  if (!rebuild && done && done.r === src && (done.cap ?? cap) === cap && (done.short ?? short) === short && (done.detail ?? null) === sd) return Promise.resolve(done.res);
   // (one training at a time: a second ask, from the view or a download, waits for the first)
   const c = project.cache3d?.splatRun;
   if (c && !c.done && c.r === src && c.quality === quality && c.cap === cap && c.short === short) { c.listeners.add(onProgress); return c.p; }
   const run = { r: src, quality, cap, short, listeners: new Set([onProgress]) };
   // (another quality asked for while one trains: after it, never two at once)
   const before = c?.p ? c.p.catch(() => {}) : Promise.resolve();
-  run.p = before.then(() => trainModel(project, quality, (what, f, preview) => { for (const fn of run.listeners) fn(what, f, preview); })).then((res) => {
+  run.p = before.then(() => (SPLATS[quality].tiled ? trainTiled : trainModel)(project, quality, (what, f, preview) => { for (const fn of run.listeners) fn(what, f, preview); })).then((res) => {
     if ((project.scan || project.recon) === run.r) {
-      ((project.cache3d ||= {}).splats ||= {})[key] = { r: run.r, res, cap, short };
+      ((project.cache3d ||= {}).splats ||= {})[key] = { r: run.r, res, cap, short, detail: sd };
     }
     return res;
   });
@@ -444,7 +447,7 @@ export function splatModel(project, quality = 'standard', onProgress = () => {},
 export function splatMade(project, quality, short = !!project.splatShorten) {
   if (project.splatFile?.placed) return true;
   const src = project.scan || project.recon, cap = project.photoCap || 0, sh = short ? 1 : 0, d = project.cache3d?.splats?.[splatKey(quality, sh)];
-  return !!(src && d && d.r === src && (d.cap ?? cap) === cap && (d.short ?? sh) === sh);
+  return !!(src && d && d.r === src && (d.cap ?? cap) === cap && (d.short ?? sh) === sh && (d.detail ?? null) === (SPLATS[quality]?.tiled ? superDetailOf(project) : null));
 }
 /** The splats training now: { quality, short (0 or 1), listeners, p } or null. */
 export function splatTraining(project) {
@@ -476,10 +479,14 @@ async function trainModel(project, quality, onProgress, region=null) {
   // (a phone scan: its LiDAR points and frames)
   const scan = project.scan, cc = project.cache3d?.cloud, ak = '|' + areaKey(scan ? null : project.areaENU?.() || null);
   const sourceCloud = scan ? scan.cloud : cc && cc.r === project.recon && cc.key.endsWith(ak) ? cc.cloud : await fullCloud(project, 'medium', onProgress);
-  const cloud=region?regionCloud(sourceCloud,region):sourceCloud;
-  const side = Math.min(D.side, project.photoCap || Infinity), steps = project.splatSteps || D.steps, maxN = region ? (small ? 275000 : 700000) : D.maxN, budget = project.splatBudget ?? (small ? PHOTO_BUDGET.phone : PHOTO_BUDGET.other);
-  const ims = scan ? scan.views : await photos3D(project, 'Training Gaussian splats', false), ds = project.ds;
-  const views = scan ? scan.views.map((v) => ({ file: v.file, K: v.K, R: v.R, C: v.C })) : ims.map((im) => ({ file: project.files.get(im.id), K: ds.cameras[im.cam].K, R: im.R, C: im.C }));
+  const cloud = region?.own ? areaCloud(sourceCloud, region) : region ? regionCloud(sourceCloud, region) : sourceCloud;
+  if (region?.own && cloud.n < 64) throw Error('Too few points in this area.');
+  const side = Math.min(D.side, project.photoCap || Infinity), steps = project.splatSteps || D.steps, maxN = region?.maxN || (region ? (small ? 275000 : 700000) : D.maxN), budget = project.splatBudget ?? (small ? PHOTO_BUDGET.phone : PHOTO_BUDGET.other);
+  let ims = scan ? scan.views : await photos3D(project, 'Training Gaussian splats', false), ds = project.ds;
+  let views = scan ? scan.views.map((v) => ({ file: v.file, K: v.K, R: v.R, C: v.C })) : ims.map((im) => ({ file: project.files.get(im.id), K: ds.cameras[im.cam].K, R: im.R, C: im.C }));
+  // (an area of a super detail run: only the photos that see it well)
+  if (region?.own) { const keep = areaViews(views, cloud, region); ims = keep.map((i) => ims[i]); views = keep.map((i) => views[i]); }
+  if (region?.own && views.length < 2) throw Error('Too few photos see this area.');
   // the scene's size: how far the cameras are spread (or the points, for one spot)
   let cx = 0, cy = 0, cz = 0;
   for (const im of ims) { cx += im.C[0] / ims.length; cy += im.C[1] / ims.length; cz += im.C[2] / ims.length; }
@@ -511,7 +518,7 @@ async function trainModel(project, quality, onProgress, region=null) {
   let res;
   const session = Q.plus ? newScratchSession() : null;
   try {
-    res = await project.pool.run('splat', { plus: !!Q.plus, pageSession: session?.name, decodedBudget, previewLimit: !region && project.liveSplatPreview === true ? (small ? 32768 : 98304) : 0, views, pts: init, init, side, steps, maxN, extent, box, budget, adaptive: !!Q.adaptive, surface: !!Q.surface, meshReady: !!Q.meshReady, prune: !!Q.prune, errGrow: !!Q.errGrow, depth: project.splatDepth ?? (scan && Q.adaptive ? 0.25 : Q.depth ?? 0), sh: !!(project.splatSH ?? Q.sh), crop: !!region || project.splatCrop !== false, shorten: project.splatShorten === true ? SHORTEN : project.splatShorten || null }, [], (p) => {
+    res = await project.pool.run('splat', { plus: !!Q.plus, pageSession: session?.name, decodedBudget, previewLimit: !region && project.liveSplatPreview === true ? (small ? 32768 : 98304) : 0, views, pts: init, init, side, steps, maxN, extent, box, budget, adaptive: !!Q.adaptive, surface: !!Q.surface, meshReady: !!Q.meshReady, prune: !!Q.prune, errGrow: !!Q.errGrow, depth: project.splatDepth ?? (scan && Q.adaptive ? 0.25 : Q.depth ?? 0), sh: !!(project.splatSH ?? Q.sh), crop: !!region || project.splatCrop !== false, shorten: project.splatShorten === true ? SHORTEN : project.splatShorten || null, poses: project.splatPoses ?? !!region?.own }, [], (p) => {
       const label = `Training the Gaussian splats (${Q.label.toLowerCase()})`;
       if (typeof p === 'number') onProgress(label, p);
       else if (p?.preview) onProgress(label, p.f, p.preview);
@@ -537,11 +544,160 @@ async function trainModel(project, quality, onProgress, region=null) {
     const { removed, flattened, fill } = res.surface;
     project.log?.(`Surface refinement: ${removed} weak splats removed, ${flattened} thickness adjustments, ${fill.length / 16} optional gap fills. Confidence estimates use the sampled camera views.`);
   }
+  const ps = res.timing?.poses;
+  if (ps?.photos) project.log?.(`Photo places corrected while training (${ps.photos} photos): on average ${(ps.meanM * 100).toFixed(1)} cm and ${ps.meanDeg.toFixed(3)}°, at most ${(ps.maxM * 100).toFixed(1)} cm and ${ps.maxDeg.toFixed(3)}°.`);
   const tt = timingText(res.timing);
   if (tt) project.log?.(`Gaussian splats' timings: ${tt}.`);
   return res;
 }
 const SF_BYTES = 64;
+
+// ---------------- super detail: the site in areas (areas.js) ----------------
+
+/** The super detail asked for: 'full' (the photos' own detail), 'x4' or 'x2'. */
+export function superDetailOf(project) {
+  const v = project.superDetail || globalThis.localStorage?.getItem('orthomapper.superDetail');
+  return v === 'x2' || v === 'x4' ? v : 'full';
+}
+// (seconds an area took last time, for the estimate; a first guess before any)
+const AREA_SECS = 'orthomapper.areaSecs';
+const areaSecs = (small) => +(globalThis.localStorage?.getItem(AREA_SECS + (small ? '.phone' : '')) || (small ? 900 : 300));
+// how many splats can be shown at once (more are merged for showing; the full areas stay stored)
+export const SHOW_MOST = { phone: 1.5e6, other: 6e6 };
+/** How many splats this device shows at once (super detail: half merged for the whole site, half full detail near the view). */
+export const showMost = (project) => project.splatShowMost || ((project.mobile || project.lowMem) ? SHOW_MOST.phone : SHOW_MOST.other);
+const AREA_STORE = 'om-areas-v1';
+
+/**
+ * The super detail plan for this project (areas.js planTiles): from the 3D points made already (else
+ * the tie points), the aligned photos, the device's memory and the detail asked for. Returns the
+ * plan with { secs (a rough time for all), small } added, or null (no alignment).
+ */
+export function superPlan(project, cloud = null) {
+  const small = project.mobile || project.lowMem, Q = SPLATS.superDetail, D = small ? Q.phone : Q;
+  const src = project.scan || project.recon;
+  if (!src) return null;
+  const pts = cloud || (project.scan ? project.scan.cloud : project.cache3d?.cloud?.r === project.recon ? project.cache3d.cloud.cloud : project.recon.points);
+  if (!pts?.n) return null;
+  const views = project.scan ? project.scan.views.map((v) => ({ K: v.K, R: v.R, C: v.C }))
+    : enabledImages(project.ds).filter((im) => im.aligned).map((im) => ({ K: project.ds.cameras[im.cam].K, R: im.R, C: im.C }));
+  if (views.length < 2) return null;
+  const box = siteBox(pts), middle = [(box[0] + box[3]) / 2, (box[1] + box[4]) / 2, (box[2] + box[5]) / 2];
+  const sides = views.map((v) => Math.max(v.K.w, v.K.h)).sort((a, b) => a - b);
+  const side = Math.min(D.side, project.photoCap || Infinity);
+  const plan = planTiles(box, { detail: superDetailOf(project), side, g: photoDetail(views, middle), photoSide: sides[sides.length >> 1], maxN: areaSplats(project.memMB || (small ? 2048 : 8192), D.maxN, small), maxAreas: project.superMaxAreas || 36 });
+  return { ...plan, box, side, small, secs: plan.areas.length * areaSecs(small) };
+}
+
+/** The stored areas' storage (the browser's Cache Storage) and each area's address there. */
+async function areaStore(sigText) {
+  if (!globalThis.caches) return null;
+  const cache = await caches.open(AREA_STORE), base = new URL(`./areas-v1/${sigText}/`, globalThis.location?.href || 'http://localhost/').href;
+  return { cache, base, url: (id, part = 's') => `${base}${id}.${part}` };
+}
+async function readArea(store, id) {
+  const r = await store.cache.match(store.url(id));
+  if (!r) return null;
+  const S = new Float32Array(await r.arrayBuffer());
+  if (!S.length || S.length % SF) return null;
+  const h = await store.cache.match(store.url(id, 'h'));
+  const H = h ? new Float32Array(await h.arrayBuffer()) : null;
+  return { S, n: S.length / SF, H: H && H.length === HF * (S.length / SF) ? H : null };
+}
+
+/**
+ * Super detail: the site in areas (superPlan), each trained as Adaptive+ from only the photos that
+ * see it, cropped to it, and its own splats kept and stored as it finishes (so a run stopped part
+ * way, by a closed page or a crash, carries on from the next area). Shown whole when the total fits
+ * what the device can show, else merged for showing (areas.js mergeSplats) with the full areas kept
+ * in storage (for downloads; res.tiles says where). Returns as trainModel, with { tiles }.
+ */
+async function trainTiled(project, quality, onProgress) {
+  const small = project.mobile || project.lowMem;
+  // a denser start on a computer: the splats' first places closer to the surface
+  const cloud = project.scan ? project.scan.cloud : await fullCloud(project, small ? 'medium' : 'high', (w, f, ...x) => onProgress(w, 0.06 * (f || 0), ...x));
+  const plan = superPlan(project, cloud);
+  if (!plan) throw Error('Super detail needs aligned photos.');
+  const N = plan.areas.length, detail = superDetailOf(project), at = (k, f = 0) => 0.06 + (0.94 * (k + f)) / N;
+  const ims = project.scan ? project.scan.views : enabledImages(project.ds).filter((im) => im.aligned);
+  const r3 = (v) => Math.round(v * 100);
+  const sigText = hashText(JSON.stringify({ v: 1, detail, side: plan.side, steps: project.splatSteps || 0, sh: !!project.splatSH, short: !!project.splatShorten, n: cloud.n,
+    cams: ims.map((im) => [im.id ?? im.file?.name ?? '', ...(im.C || []).map(r3)]), areas: plan.areas.map((a) => a.own.map((v) => (Number.isFinite(v) ? r3(v) : 0))) }));
+  const store = await areaStore(sigText).catch(() => null);
+  // (only the latest run's areas are kept: older ones let go)
+  if (store) for (const req of await store.cache.keys()) if (!req.url.startsWith(store.base)) await store.cache.delete(req);
+  const most = showMost(project), keepEach = Math.floor((0.5 * most) / N);
+  const shown = [], counts = [];
+  let stored = !!store, total = 0, t0 = performance.now(), trained = 0, resumed = 0, loss = 0;
+  const label = (k, what) => {
+    const left = trained ? ((performance.now() - t0) / trained) * (N - k) : areaSecs(small) * (N - k);
+    const m = Math.round(left / (trained ? 60000 : 60));
+    return `Area ${k + 1} of ${N}: ${what}${m >= 1 ? ` (about ${m >= 90 ? `${Math.round(m / 6) / 10} h` : `${m} min`} left)` : ''}`;
+  };
+  for (let k = 0; k < N; k++) {
+    const area = { ...plan.areas[k], maxN: plan.maxN };
+    let part = store ? await readArea(store, area.id).catch(() => null) : null;
+    if (part) resumed++;
+    else {
+      const t = performance.now();
+      onProgress(label(k, 'starting'), at(k));
+      let res;
+      try {
+        res = await trainModel(project, 'adaptivePlus', (what, f) => onProgress(label(k, what.replace(/^Training the Gaussian splats.*$/, 'training')), at(k, f || 0)), area);
+      } catch (e) {
+        // (an area with too little in it: nothing of its own)
+        if (/Too few/.test(e?.message || '')) { counts.push(0); shown.push({ S: new Float32Array(0), n: 0, H: null }); continue; }
+        throw e;
+      }
+      part = ownSplats(res.S, res.n, area.own, res.H || null);
+      loss += res.loss || 0;
+      trained++;
+      const secs = (performance.now() - t) / 1000;
+      try { globalThis.localStorage?.setItem(AREA_SECS + (small ? '.phone' : ''), String(Math.round(0.5 * areaSecs(small) + 0.5 * secs))); } catch { /* (private mode) */ }
+      if (store && stored) {
+        try {
+          await store.cache.put(store.url(area.id), new Response(new Blob([part.S])));
+          if (part.H) await store.cache.put(store.url(area.id, 'h'), new Response(new Blob([part.H])));
+        } catch { stored = false; project.log?.('Super detail: the browser\'s storage is full, so the areas are kept only as shown (merged where there are too many to show).'); }
+      }
+    }
+    counts.push(part.n); total += part.n;
+    shown.push(mergeSplats(part.S, part.n, keepEach, part.H));
+  }
+  if (!total) throw Error('No area had enough in it to train.');
+  let J = joinParts(shown), full = J.n === total;
+  // (all of it fits what can be shown: the full areas back from storage)
+  if (!full && total <= most && store && stored) {
+    const all = [];
+    for (let k = 0; k < N; k++) all.push(counts[k] ? await readArea(store, plan.areas[k].id) : { S: new Float32Array(0), n: 0, H: null });
+    if (all.every(Boolean)) { J = joinParts(all); full = true; for (let k = 0; k < N; k++) shown[k] = all[k]; }
+  }
+  const res = { S: J.S, n: J.n, H: J.H, loss: trained ? loss / trained : 0, trained: J.n, tiles: { sig: sigText, stored, full, total, counts, shown: shown.map((p) => p.n), nx: plan.nx, ny: plan.ny, own: plan.areas.map((a) => a.own.map((v) => Math.max(-1e9, Math.min(1e9, v)))), t: plan.t, gain: plan.gain } };
+  project.log?.(`Super detail: ${N} areas (${plan.nx} × ${plan.ny}), ${total.toLocaleString('en-GB')} splats at ${(plan.t * 100).toFixed(1)} cm a training pixel (${plan.gain.toFixed(1)} times one training over the whole site${plan.capped ? `; lowered to keep within ${plan.maxAreas} areas` : ''})${resumed ? `, ${resumed} areas from an earlier run` : ''}${full ? '' : `; ${J.n.toLocaleString('en-GB')} shown (merged), the full areas kept for downloads`}.`);
+  return res;
+}
+
+/** One area of a super detail result, in full from storage: { S, n, H } or null. */
+export async function readTiledArea(res, id) {
+  const store = res.tiles?.stored ? await areaStore(res.tiles.sig) : null;
+  return store ? readArea(store, id) : null;
+}
+
+/**
+ * Every splat of a super detail result, area by area (from storage where they were merged for
+ * showing): calls fn({ S, n, H }) for each. Else the result as it is.
+ */
+export async function eachTiledPart(res, fn) {
+  if (!res.tiles || res.tiles.full || !res.tiles.stored) { await fn({ S: res.S, n: res.n, H: res.H || null }); return; }
+  const store = await areaStore(res.tiles.sig);
+  for (let id = 0; id < res.tiles.counts.length; id++) {
+    if (!res.tiles.counts[id]) continue;
+    const part = await readArea(store, id);
+    if (!part) throw Error('A stored area is missing (browser storage cleared?): generate super detail again.');
+    await fn(part);
+  }
+}
+
 
 /**
  * Keep the screen on (the Screen Wake Lock) until the function returned is called; taken again when
