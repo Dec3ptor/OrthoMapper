@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { splatPoints, meshSplats, gltfAxes } from '../js/splatMesh.js';
+import { splatPoints, surfacePoints, meshSplats, gltfAxes } from '../js/splatMesh.js';
 import { quatFromZ } from '../js/splat.js';
 import { surfaceStep, surfaceRates, SURFACE_TRAINING, FLAT } from '../js/gpusplat.js';
 import { writeGLB, readGLB } from '../js/meshio.js';
@@ -75,4 +75,21 @@ test('flat splats become a mesh of the yard and the shed, coloured from the spla
     assert.equal(acc.type, 'VEC4'); assert.equal(acc.componentType, 5121); assert.equal(acc.normalized, true); assert.equal(acc.count, M.nv);
     assert.ok(json.accessors[0].max[1] > 2.3 && json.accessors[0].max[1] < 2.8, 'the shed stands 2.5 m up the y axis');
   });
+});
+
+test('see-through splats (most of a real surface run) still make the whole surface', () => {
+  // the yard's splats each only 30 % solid, so too faint alone, though together they hide what is under them
+  const { S, n } = shed();
+  for (let i = 0; i < n; i++) if (S[16 * i + 2] < 0.01) S[16 * i + 3] = Math.log(0.3 / 0.7);
+  const P = splatPoints(S, n), Q = surfacePoints(S, n);
+  // splat by splat the yard has gone; as it looks, it is there
+  const yard = (p, k, o) => Math.abs(p[3 * k + 2] + o) < 0.1 && (Math.abs(p[3 * k]) > 3 || Math.abs(p[3 * k + 1]) > 3);
+  let a = 0, b = 0;
+  for (let k = 0; k < P.n; k++) if (yard(P.xyz, k, P.origin[2])) a++;
+  for (let k = 0; k < Q.n; k++) if (yard(Q.xyz, k, Q.origin[2])) b++;
+  assert.ok(a < 0.05 * b && b > 5000, `yard points: ${a} from the splats, ${b} from how they look`);
+  const M = meshSplats(S, n, { maxTris: 40000 });
+  let ground = 0;
+  for (let v = 0; v < M.nv; v++) if (Math.abs(M.pos[3 * v + 2]) < 0.15 && Math.abs(M.pos[3 * v]) > 3 && Math.abs(M.pos[3 * v]) < 5) ground++;
+  assert.ok(ground > 50, `ground in the mesh (${ground} corners)`);
 });

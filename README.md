@@ -1027,12 +1027,21 @@ It is as light on memory as Adaptive+ (photos wait in temporary storage, the pho
 same, and **big sites can train in quarters**), at about the same speed.
 
 **Save mesh (.glb)** (Options, splats shown) makes a coloured mesh from any splats (`js/splatMesh.js`,
-in a worker): each solid splat is a small oriented disc, the app's full-3D mesher fits a surface
-through them, and each corner takes the colour of the splats around it. The file opens in Blender,
-game engines and other 3D apps (y up, centred; the offset back to the model's metres is in the file's
-extras). From Surface splats it is cleanest; from others (or files from other apps) round splats
-count as facing up, so lawns and trees come out, but rougher. About 15 s for 300 000 splats on a
-laptop, a minute or more for 750 000 on a phone.
+in a worker). It meshes **what the splats look like**, not the splats one by one (as 2DGS does): the
+splats are drawn from nine viewpoints (straight down and eight sides at 45°), and in each picture
+every pixel's surface point is where the light through it is half used up (the median depth), on the
+disc it falls on, facing the disc's way. Those points, with their colours, go to the app's full-3D
+mesher (a signed distance on a voxel grid about one picture pixel across, its zero level cut out,
+holes filled, simplified to the triangle budget: 600 000, 300 000 on a phone), and each corner takes
+the colour of the points around it.
+
+This matters because real surfaces are made of many see-through splats: on a real Surface run only
+about a sixth of the splats end up solid, so a mesher that keeps only solid splats (the first version
+of this) gets bits of roof and no ground. Meshing how they look gets the lawns, road, pools and
+roofs. About 25 s for a street of 375 000 splats on a laptop (peak about 460 MB), longer on a phone.
+The file opens in Blender, game engines and other 3D apps (y up, centred; the offset back to the
+model's metres is in the file's extras). Surface splats still give the cleanest mesh; other splats
+(or files from other apps) work too, with softer edges.
 
 ## Shared splat gallery
 
