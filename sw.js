@@ -1,5 +1,5 @@
 // Offline app shell: cache-first for the app's own files; map tiles and everything else go to the network.
-const CACHE = 'orthomapper-v107-ailight';
+const CACHE = 'orthomapper-v108-aimem';
 const SHELL = [
   './', 'index.html', 'viewer.html', 'js/compact.js', 'js/review.js', 'js/pointPreview.js', 'css/app.css', 'css/viewer.css', 'js/splatviewer.js', 'js/splatsources.js', 'js/gallery.js', 'manifest.webmanifest', 'icons/icon.svg', 'icons/icon-192.png',
   'vendor/leaflet/leaflet.js', 'vendor/leaflet/leaflet.css',
@@ -16,6 +16,8 @@ self.addEventListener('activate', (e) => {
 self.addEventListener('fetch', (e) => {
   const url = new URL(e.request.url);
   if (e.request.method !== 'GET' || url.origin !== location.origin) return;
+  // the AI models (tens of MB): the browser and Transformers.js keep those, not a second copy here
+  if (url.pathname.includes('/models/')) return;
   // network first so updates arrive, asking the server even when the browser holds a copy (GitHub
   // Pages lets it keep one for 10 minutes); the cache is the fallback for offline use
   const req = e.request.mode === 'navigate' ? new Request(e.request.url, { cache: 'no-cache', credentials: 'same-origin' }) : new Request(e.request, { cache: 'no-cache' });

@@ -3,9 +3,11 @@
 // each one against a list of words. Both are open models run in the browser by Transformers.js;
 // they are downloaded once (from Hugging Face) and kept by the browser.
 
-const MODELS = { sam: 'Xenova/slimsam-77-uniform', clip: 'Xenova/clip-vit-base-patch16' };
+// SAM: our copy (models/), the same model with its attention worked through in slices, the same
+// result with about a sixth of the memory (see models/README.md); CLIP from Hugging Face.
+const MODELS = { sam: 'slimsam-77-uniform-sliced', clip: 'Xenova/clip-vit-base-patch16' };
 const TEMPLATES = ['an aerial photo of {}.', 'a satellite image of {}.', '{}, seen from directly above.'];
-let T = null, sam = null, device = 'wasm';
+let T = null, device = 'wasm';
 const t0 = performance.now();
 const say = (stage, f = null, extra = {}) => self.postMessage({ progress: true, stage, f, t: Math.round(performance.now() - t0), ...extra });
 
@@ -14,27 +16,38 @@ const progress_callback = (p) => {
   if (p.status === 'progress' && p.total) { files[p.file] = [p.loaded, p.total]; let a = 0, b = 0; for (const [l, t] of Object.values(files)) { a += l; b += t; } say('download', a / b, { mb: b / 1048576 }); }
 };
 
-// One model in memory at a time (a phone's tab has little): SAM, then CLIP's text half, then its
-// picture half, each let go before the next.
-async function loadSam(lib, want = 'auto') {
-  if (!T) {
-    T = await import(lib);
-    T.env.allowLocalModels = false;
-  }
-  // the picture model on the GPU when the browser has one here (and this is not the light way),
-  // else, or if that fails, the CPU, smaller (int8)
+// Safari and every iPhone browser (WebKit): WebKit 26's compiler runs away on ONNX Runtime's
+// WebGPU-ready builds (memory grows until iOS closes the page), but not on its plain one.
+const webkit = (() => { const ua = navigator.userAgent || ''; return /iPhone|iPad|iPod/.test(ua) || (/AppleWebKit/.test(ua) && !/Chrome|Chromium|Edg|OPR|Android/.test(ua)); })();
+
+/** Transformers.js, and which device this worker runs on: the GPU if wanted and there, else the CPU. */
+async function start(lib, want = 'auto') {
+  T = await import(lib);
   let gpu = false;
-  if (want !== 'wasm') try { gpu = !!(await navigator.gpu?.requestAdapter()); } catch { gpu = false; }
-  const samOn = async (dev) => T.SamModel.from_pretrained(MODELS.sam, { dtype: dev === 'webgpu' ? 'fp32' : 'q8', device: dev, progress_callback });
+  if (want !== 'wasm' && !webkit) try { gpu = !!(await navigator.gpu?.requestAdapter()); } catch { gpu = false; }
+  const onnx = T.env.backends.onnx;
+  if (!gpu && onnx?.versions?.web) {
+    // the CPU only: ONNX Runtime's plain build (smaller, and the one WebKit is happy with)
+    const base = `https://cdn.jsdelivr.net/npm/onnxruntime-web@${onnx.versions.web}/dist/`;
+    onnx.wasm.wasmPaths = { mjs: base + 'ort-wasm-simd-threaded.mjs', wasm: base + 'ort-wasm-simd-threaded.wasm' };
+  }
+  return gpu;
+}
+
+async function loadSam(lib, want) {
+  const gpu = await start(lib, want);
+  T.env.allowLocalModels = true; T.env.allowRemoteModels = false;
+  T.env.localModelPath = new URL('../models/', import.meta.url).href;
+  const samOn = async (dev) => T.SamModel.from_pretrained(MODELS.sam, { dtype: 'fp32', device: dev, progress_callback });
   let model = null;
   if (gpu) try { model = await samOn('webgpu'); device = 'webgpu'; } catch { model = null; }
   if (!model) { model = await samOn('wasm'); device = 'wasm'; }
-  sam = { model, processor: await T.AutoProcessor.from_pretrained(MODELS.sam, { progress_callback }) };
+  return { model, processor: await T.AutoProcessor.from_pretrained(MODELS.sam, { progress_callback }) };
 }
 const free = async (m) => { try { await m?.dispose?.(); } catch { /* ignore */ } };
 
 /** Every thing SAM finds: { mw, mh, sx, sy, masks: [{ x0, y0, x1, y1, bits (bbox, row by row), score, area }] }. */
-async function segment(img, { grid = 32, batch = 48, maxMasks = 250 } = {}) {
+async function segment(sam, img, { grid = 32, batch = 8, maxMasks = 250 } = {}) {
   const { w, h, rgba } = img;
   const rgb = new Uint8ClampedArray(w * h * 3);
   for (let k = 0; k < w * h; k++) { rgb[3 * k] = rgba[4 * k]; rgb[3 * k + 1] = rgba[4 * k + 1]; rgb[3 * k + 2] = rgba[4 * k + 2]; }
@@ -165,15 +178,24 @@ async function name(img, seg, words, { batch = 8 } = {}) {
   return out;
 }
 
+// Two jobs, each in a worker of its own that the page closes after (a worker's WebAssembly memory
+// only ever grows, so closing it is the way to hand the memory back between the two models):
+//   sam: { image } → { mw, mh, fx, fy, masks (bits transferred) }
+//   clip: { image, seg, words } → { names }
+// Batches are small (memory goes with the batch, the result does not); smaller still after a crash.
 self.onmessage = async ({ data }) => {
   try {
-    const light = !!data.light;
+    const careful = !!data.careful;
     say('load', 0);
-    await loadSam(data.lib, light ? 'wasm' : data.device);
-    const seg = await segment(data.image, light ? { grid: 20, batch: 12, maxMasks: 150 } : { grid: device === 'webgpu' ? 32 : 24 });
-    await free(sam.model); sam = null;
-    const names = await name(data.image, seg, data.words, { batch: light ? 4 : 8 });
-    const masks = seg.masks.map((m, i) => ({ ...m, names: names[i] }));
-    self.postMessage({ done: true, mw: seg.mw, mh: seg.mh, fx: seg.fx, fy: seg.fy, masks, device, light }, masks.map((m) => m.bits.buffer));
+    if (data.job === 'sam') {
+      const sam = await loadSam(data.lib, data.device);
+      const seg = await segment(sam, data.image, { grid: device === 'webgpu' ? 32 : 24, batch: careful ? 4 : device === 'webgpu' ? 16 : 8 });
+      await free(sam.model);
+      self.postMessage({ done: true, ...seg, device }, seg.masks.map((m) => m.bits.buffer));
+    } else {
+      await start(data.lib, 'wasm');
+      const names = await name(data.image, data.seg, data.words, { batch: careful ? 2 : 8 });
+      self.postMessage({ done: true, names });
+    }
   } catch (e) { self.postMessage({ error: e.message || String(e) }); }
 };

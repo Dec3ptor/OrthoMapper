@@ -973,12 +973,17 @@ metres) and **Report** a text summary. Two ways, picked at the top of the panel:
 - the **splats' heights** then check the names: a thing standing 5 m up is not a lawn, a flat
   thing on the ground not a tree or roof; pieces of a lawn, road or roof that touch become one;
 - both models are open and run in the browser with Transformers.js (the picture model on the GPU
-  where the browser allows, else the CPU). They are downloaded once from Hugging Face (about
-  150 MB) and kept by the browser; the picture of the site never leaves the device;
-- **on phones** (and devices with little memory) it runs the lighter way: a smaller picture
-  (768 pixels), the CPU, fewer prompt points and at most 150 things, with one model in memory at a
-  time. If a run is ever cut off (the browser closing the page for want of memory), the next run
-  says so and uses the lighter way from then on.
+  where the browser allows, else the CPU). SAM comes with the app (`models/`, 40 MB), CLIP from
+  Hugging Face (about 150 MB); both are downloaded once and kept by the browser; the picture of the
+  site never leaves the device;
+- **memory** (phones get the same result as computers): SAM's attention over the whole picture
+  would need two 805 MB tables at once, so the app's copy works through it in 8 slices of rows,
+  which gives the same numbers in about a sixth of the memory (`tools/chunk_sam_attention.py`,
+  `models/README.md`); outlines are worked out a few points at a time; SAM and CLIP each run in a
+  worker of their own that is closed when done (WebAssembly memory is only handed back that way).
+  On Safari and every iPhone browser the AI runs on ONNX Runtime's plain build, which avoids a
+  WebKit 26 bug where memory keeps growing until iOS closes the page. If a run is ever cut off
+  anyway, the next run says so and uses smaller batches (slower, the same result).
 
 **Quick: buildings, trees, pools** (`js/siteDetect.js`; no download, about a second for 750 000 splats)
 

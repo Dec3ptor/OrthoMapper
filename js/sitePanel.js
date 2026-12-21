@@ -62,10 +62,10 @@ export function sitePanel(root, getScene, { name = () => 'model', save = null } 
     if (mode.value === 'ai') {
       const way = aiWay();
       out.textContent = 'Drawing the model from above…';
-      $('[data-note]').textContent = way.crashed ? 'Last time the page was closed in the middle (out of memory, most likely), so this runs the lighter way.' : '';
+      $('[data-note]').textContent = way.crashed ? 'Last time the page was closed in the middle (out of memory, most likely), so this run goes more carefully: slower, the same result.' : '';
       setTimeout(() => {
         detectAI(scene, {
-          k, words: words.value, light: way.light,
+          k, words: words.value, careful: way.careful,
           onProgress: (stage, f, info) => {
             out.textContent = stage === 'download'
               ? `Getting the AI models (first time only${info.mb ? `, about ${Math.round(info.mb)} MB` : ''})… ${Math.round(100 * f)}%`
@@ -94,7 +94,7 @@ export function sitePanel(root, getScene, { name = () => 'model', save = null } 
         ? `Roofs ${f(t.roof)} m² · trees ${f(t.tree)} m² · lawn ${f(t.lawn)} m² · pools ${f(t.pool)} m²` + (r.slope.degrees >= 1 ? ` · ground slopes ${r.slope.degrees.toFixed(0)}°${r.slope.towards ? ` to the ${r.slope.towards}` : ''}` : '')
         : 'Nothing found. Detecting works on sites seen from above (drone maps).';
     }
-    $('[data-note]').textContent = (r.types ? `Found by AI from the view from above${r.light ? ' (the lighter way, for phones)' : ''}: check before relying on it.` : 'Automatic and rough: check before relying on it.') + (r.metric ? '' : ' Sizes assume the model is in metres.');
+    $('[data-note]').textContent = (r.types ? 'Found by AI from the view from above: check before relying on it.' : 'Automatic and rough: check before relying on it.') + (r.metric ? '' : ' Sizes assume the model is in metres.');
     $('[data-geo]').disabled = $('[data-txt]').disabled = !r.items.length;
     list.innerHTML = r.items.map((it) => `<li data-id="${it.id}" style="--c:${colourOf(it.type)}"${shown[it.type] ? '' : ' hidden'}><button>${esc(it.name)}<small>${esc(it.lines.join(' · '))}</small></button></li>`).join('');
   }

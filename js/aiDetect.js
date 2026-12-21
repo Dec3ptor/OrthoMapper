@@ -149,43 +149,54 @@ export function ownWords(text) {
     .map((s) => ({ word: /^(a|an|the)\s/.test(s) || /s$/.test(s) ? s : `a ${s}`, name: s[0].toUpperCase() + s.slice(1), kind: 'any', merge: false }));
 }
 
-const RUN = 'orthomapper.aiRun', LIGHT = 'orthomapper.aiLight';
+const RUN = 'orthomapper.aiRun', CAREFUL = 'orthomapper.aiCareful';
 const store = { get: (k) => { try { return localStorage.getItem(k); } catch { return null; } }, set: (k, v) => { try { if (v == null) localStorage.removeItem(k); else localStorage.setItem(k, v); } catch { /* ignore */ } } };
 
 /**
- * The light way (a smaller picture, the CPU, fewer points and a cap on things): on phones and
- * tablets, on devices with little memory, and anywhere after a run that never finished (the
- * browser closed the page for want of memory). { light, crashed }.
+ * Whether the last run was cut short (the browser closed the page in the middle, most likely for
+ * memory): then this run goes carefully (smaller batches: slower, the same result). { crashed, careful }.
  */
 export function aiWay() {
-  const ua = navigator.userAgent || '', phone = /iPhone|iPad|iPod|Android|Mobile/.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1);
   const crashed = !!store.get(RUN);
-  if (crashed) { store.set(RUN, null); store.set(LIGHT, '1'); }
-  return { light: phone || (navigator.deviceMemory || 8) <= 4 || store.get(LIGHT) === '1', crashed };
+  if (crashed) { store.set(RUN, null); store.set(CAREFUL, '1'); }
+  return { crashed, careful: store.get(CAREFUL) === '1' };
+}
+
+/** One job in a worker of its own, closed after (that hands its memory back). */
+function job(msg, transfer, onProgress) {
+  return new Promise((resolve, reject) => {
+    const worker = new Worker(new URL('./aiDetectWorker.js', import.meta.url), { type: 'module' });
+    worker.onmessage = ({ data }) => {
+      if (data.progress) { onProgress(data.stage, data.f, data); return; }
+      worker.terminate();
+      if (data.error) reject(new Error(data.error)); else resolve(data);
+    };
+    worker.onerror = (e) => { worker.terminate(); reject(new Error(e.message || 'The AI could not start')); };
+    worker.postMessage(msg, transfer);
+  });
 }
 
 /**
- * Run it: the picture from the splats, the AI in a worker, the result. scene: { S, n, visible };
- * onProgress(stage, f, info). Resolves to aiResult()'s, with .device and .light.
+ * Run it: the picture from the splats, then SAM's outlines and CLIP's names (each in its own
+ * worker, one after the other), the result. scene: { S, n, visible }; onProgress(stage, f, info).
+ * Resolves to aiResult()'s, with .device.
  */
-export function detectAI(scene, { k = 1, words = '', lib = TRANSFORMERS, onProgress = () => {}, light = false } = {}) {
-  const top = topImage(scene.S, scene.n, { side: light ? 768 : 1024, visible: scene.visible });
+export async function detectAI(scene, { k = 1, words = '', lib = TRANSFORMERS, onProgress = () => {}, careful = false } = {}) {
+  const top = topImage(scene.S, scene.n, { side: 1024, visible: scene.visible });
   const vocab = [...VOCAB, ...ownWords(words).filter((o) => !VOCAB.some((v) => v.word === o.word))];
-  return new Promise((resolve, reject) => {
-    const worker = new Worker(new URL('./aiDetectWorker.js', import.meta.url), { type: 'module' });
-    // (set while it runs: still set at the next start means the page was closed in the middle)
-    store.set(RUN, String(Date.now()));
-    const end = () => { worker.terminate(); store.set(RUN, null); };
-    worker.onmessage = ({ data }) => {
-      if (data.progress) { onProgress(data.stage, data.f, data); return; }
-      end();
-      if (data.error) { reject(new Error(data.error)); return; }
-      const r = aiResult(top, data, { k, vocab });
-      r.device = data.device; r.light = !!data.light;
-      resolve(r);
-    };
-    worker.onerror = (e) => { end(); reject(new Error(e.message || 'The AI could not start')); };
-    const device = store.get('orthomapper.aiDevice') || 'auto';
-    worker.postMessage({ lib, device, light, image: { rgba: top.rgba, w: top.w, h: top.h }, words: vocab.map((v) => v.word) });
-  });
+  const image = { rgba: top.rgba, w: top.w, h: top.h };
+  const device = store.get('orthomapper.aiDevice') || 'auto';
+  // (set while it runs: still set at the next start means the page was closed in the middle)
+  store.set(RUN, String(Date.now()));
+  try {
+    const seg = await job({ job: 'sam', lib, device, careful, image }, [], onProgress);
+    const bits = seg.masks.map((m) => m.bits);
+    const { names } = await job({ job: 'clip', lib, careful, image, words: vocab.map((v) => v.word), seg: { fx: seg.fx, fy: seg.fy, masks: seg.masks } }, [], onProgress);
+    seg.masks.forEach((m, i) => { m.bits = bits[i]; m.names = names[i]; });
+    const r = aiResult(top, seg, { k, vocab });
+    r.device = seg.device;
+    // it finished: the normal batches again next time
+    store.set(CAREFUL, null);
+    return r;
+  } finally { store.set(RUN, null); }
 }
